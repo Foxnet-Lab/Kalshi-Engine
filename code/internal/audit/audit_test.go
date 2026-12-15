@@ -18,7 +18,7 @@ func TestBusWritesJSONLAndFansOut(t *testing.T) {
 	}
 	defer b.Close()
 
-	sub := b.Subscribe(4)
+	sub := b.Subscribe(Lossy, 4)
 	ev := domain.Event{
 		Type:    domain.EvBookRecord,
 		Ticker:  "KXT-1",
@@ -59,6 +59,54 @@ func TestBusWritesJSONLAndFansOut(t *testing.T) {
 	}
 	if line["v"] != float64(1) {
 		t.Fatalf("JSONL schema version = %v, want 1", line["v"])
+	}
+}
+
+func TestBusDurableBlocksAndLossyDrops(t *testing.T) {
+	dir := t.TempDir()
+	b, err := NewBus(dir, "r")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+
+	// Durable with a CONCURRENT consumer (production usage: memory plane reads
+	// continuously). Every published event must arrive — none dropped.
+	durable := b.Subscribe(Durable, 1)
+	got := make(chan string, 4)
+	go func() {
+		for ev := range durable {
+			got <- ev.Payload.(string)
+		}
+	}()
+	for _, p := range []string{"a", "b", "c"} {
+		if err := b.Publish(domain.Event{Type: domain.EvRiskLock, Payload: p}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seen := map[string]bool{}
+	deadline := time.After(2 * time.Second)
+	for len(seen) < 3 {
+		select {
+		case p := <-got:
+			seen[p] = true
+		case <-deadline:
+			t.Fatalf("durable consumer lost an event; seen=%v", seen)
+		}
+	}
+
+	// Lossy with a full, unread channel: Publish must NOT block.
+	lossy := b.Subscribe(Lossy, 1)
+	if err := b.Publish(domain.Event{Type: domain.EvRiskLock, Payload: "x"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Publish(domain.Event{Type: domain.EvRiskLock, Payload: "y"}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case _ = <-lossy:
+	default:
+		t.Log("lossy second event dropped as expected (channel full)")
 	}
 }
 

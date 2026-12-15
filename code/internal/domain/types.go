@@ -77,8 +77,8 @@ type Directive struct {
 	Args        map[string]any
 	RequestedBy string
 	Effective   bool
-	RequestID   string // proposed|affirmed|expired lifecycle owner; see DirectivePayload
-	Status      string
+	RequestID   string // threads a proposal across TUI/socket/--confirm (§17.5)
+	Status      string // append-only: proposed|affirmed|expired (§17.5, no mutation)
 }
 
 // RiskState is the durable risk ledger view consumed by Decide/DecideExit (§6/§7).
@@ -252,17 +252,20 @@ type WSStatePayload struct {
 }
 
 // BookUpdatePayload is the observability event (TUI/AGENTS, NOT audited).
+// YesBid/NoBid are *float64 (nil = absent) — B4: an absent side must not
+// collapse to a real 0¢ level in the record (byte-for-byte capture-and-return,
+// §12.9.4 / I7).
 type BookUpdatePayload struct {
-	Seq    int64   `json:"seq"`
-	YesBid float64 `json:"yes_bid"`
-	YesAsk float64 `json:"yes_ask"`
-	NoBid  float64 `json:"no_bid"`
-	NoAsk  float64 `json:"no_ask"`
-	Mid    float64 `json:"mid"`
-	Spread float64 `json:"spread"`
-	Depth  float64 `json:"depth"`
-	Stale  bool    `json:"stale"`
-	Source string  `json:"source"` // ws|rest
+	Seq    int64    `json:"seq"`
+	YesBid *float64 `json:"yes_bid"`
+	YesAsk float64  `json:"yes_ask"`
+	NoBid  *float64 `json:"no_bid"`
+	NoAsk  float64  `json:"no_ask"`
+	Mid    float64  `json:"mid"`
+	Spread float64  `json:"spread"`
+	Depth  float64  `json:"depth"`
+	Stale  bool     `json:"stale"`
+	Source string   `json:"source"` // ws|rest
 }
 
 // BookRecordPayload is the audit + memory record emitted by the hub's single

@@ -1,0 +1,20 @@
+{
+  "cursor": "",
+  "markets": [
+    {
+      "ticker": "KXT-1",
+      "series_ticker": "KXT",
+      "status": "open",
+      "yes_bid": "0.55",
+      "yes_ask": "0.60",
+      "no_bid": "0.39",
+      "no_ask": "0.44",
+      "last_price": "0.58",
+      "volume": 12345,
+      "open_interest": 678,
+      "liquidity": 990,
+      "close_time": "2026-12-14T00:00:00Z",
+      "average_price_24h": "0.57"
+    }
+  ]
+}

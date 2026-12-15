@@ -2,6 +2,12 @@
 // stream (§14). The bus is the single source of agent communication: one event,
 // fans out to the JSONL writer, the TUI, the memory plane, and the copilot.
 // One append-only JSONL per UTC day: audit/2026-12-14.jsonl.
+//
+// Delivery classes (review D-item): LOSSY subscribers (TUI/observers) get a
+// drop-if-full send — their lag must never block the bus. DURABLE subscribers
+// (memory plane, copilot trail) are delivered synchronously: Publish blocks on
+// a durable consumer, so a book.record/fill can never be dropped (I7/I9
+// completeness). Durable consumers must be fast (WAL writes, not queries).
 package audit
 
 import (
@@ -15,72 +21,102 @@ import (
 	"kalshi-v2/internal/domain"
 )
 
+// SubKind selects the delivery contract for a subscriber.
+type SubKind int
+
+const (
+	// Lossy: drop-if-full; for TUI/observability (a stale frame is fine).
+	Lossy SubKind = iota
+	// Durable: synchronous delivery (publisher blocks); for memory/copilot trail.
+	Durable
+)
+
+type subscriber struct {
+	ch   chan domain.Event
+	kind SubKind
+}
+
 // Bus fans every event to registered subscribers and the day JSONL writer.
 type Bus struct {
-	mu      sync.RWMutex
-	subs    []chan domain.Event
-	dir     string // audit dir, e.g. ~/.kalshi/logs/audit
-	runID   string
-	dayFile string
-	day     string
-	f       *os.File
+	mu        sync.Mutex
+	subs      []subscriber
+	dir       string // audit dir, e.g. ~/.kalshi/logs/audit
+	runID     string
+	files     map[string]*os.File // day -> handle (small LRU: current + previous)
+	order     []string
+	writes    int // fsync cadence counter
+	closeOnce sync.Once
 }
 
 func NewBus(dir, runID string) (*Bus, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
-	b := &Bus{dir: dir, runID: runID}
+	b := &Bus{dir: dir, runID: runID, files: map[string]*os.File{}}
 	if err := b.openDay(time.Now().UTC()); err != nil {
 		return nil, err
 	}
 	return b, nil
 }
 
-// openDay (re)opens the JSONL for the given UTC day; rolls over at UTC midnight.
+// openDay returns the JSONL handle for the given UTC day, caching current +
+// previous so an out-of-order event timestamp cannot churn the fd cache.
 func (b *Bus) openDay(t time.Time) error {
 	day := t.Format("2006-01-02")
-	if b.f != nil && b.day == day {
+	if _, ok := b.files[day]; ok {
 		return nil
 	}
-	if b.f != nil {
-		_ = b.f.Close()
+	if len(b.files) >= 2 {
+		for _, d := range b.order[:len(b.order)-1] { // evict the oldest beyond the newest
+			if d != b.order[len(b.order)-1] {
+				_ = b.files[d].Close()
+				delete(b.files, d)
+				break
+			}
+		}
 	}
 	path := filepath.Join(b.dir, day+".jsonl")
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
 		return err
 	}
-	b.f = f
-	b.day = day
-	b.dayFile = path
+	b.files[day] = f
+	b.order = append(b.order, day)
 	return nil
 }
 
 func (b *Bus) Close() error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.f != nil {
-		return b.f.Close()
-	}
+	b.closeOnce.Do(func() {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		for _, f := range b.files {
+			_ = f.Sync()
+			_ = f.Close()
+		}
+		b.files = map[string]*os.File{}
+	})
 	return nil
 }
 
-// Subscribe registers a subscriber channel (buffered); the bus never blocks on
-// a slow subscriber — oversized buffers drop the event (TUI/observers).
-func (b *Bus) Subscribe(buf int) chan domain.Event {
+// Subscribe registers a subscriber channel with a delivery class (Lossy vs
+// Durable, §12.9.4/§17 — see package doc).
+func (b *Bus) Subscribe(kind SubKind, buf int) chan domain.Event {
 	ch := make(chan domain.Event, buf)
 	b.mu.Lock()
-	b.subs = append(b.subs, ch)
+	b.subs = append(b.subs, subscriber{ch: ch, kind: kind})
 	b.mu.Unlock()
 	return ch
 }
 
-// Publish writes the event to the day JSONL and fans out to subscribers.
+// Publish writes the event to the day JSONL (fsync-batched), then delivers:
+// Durable subscribers block (never drop); Lossy subscribers drop-if-full.
+// Delivery happens OUTSIDE the mutex so a slow durable consumer cannot stall
+// the audit write or other subscribers; the blocked publisher is the
+// backpressure (agents publish from their own goroutines; the durable consumer
+// — memory plane / copilot trail — must be reading continuously).
 // Consumer code must tolerate schema v bumps (skip unknown fields, log raw).
 func (b *Bus) Publish(ev domain.Event) error {
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	if ev.V == 0 {
 		ev.V = 1
 	}
@@ -90,22 +126,40 @@ func (b *Bus) Publish(ev domain.Event) error {
 	if ev.RunID == "" {
 		ev.RunID = b.runID
 	}
-	// Roll the day file at UTC midnight.
 	if err := b.openDay(ev.TS); err != nil {
-		return fmt.Errorf("audit rollover: %w", err)
+		b.mu.Unlock()
+		return fmt.Errorf("audit day-open: %w", err)
 	}
 	line, err := json.Marshal(ev)
 	if err != nil {
+		b.mu.Unlock()
 		return err
 	}
-	// Envelope + payload to the JSONL; memory persists the same event.
-	if _, err := b.f.Write(append(line, '\n')); err != nil {
-		return err
+	f := b.files[ev.TS.Format("2006-01-02")]
+	if _, err := f.Write(append(line, '\n')); err != nil {
+		b.mu.Unlock()
+		return fmt.Errorf("audit write: %w", err)
 	}
-	for _, ch := range b.subs {
+	b.writes++
+	fsyncNow := b.writes%64 == 0
+	subs := make([]subscriber, len(b.subs))
+	copy(subs, b.subs)
+	b.mu.Unlock()
+
+	// §18.6 crash-story expects the audit to survive a kill -9; batch-fsync.
+	if fsyncNow {
+		b.mu.Lock()
+		_ = b.files[ev.TS.Format("2006-01-02")].Sync()
+		b.mu.Unlock()
+	}
+	for _, s := range subs {
+		if s.kind == Durable {
+			s.ch <- ev // synchronous; publisher blocks until a durable consumer takes it
+			continue
+		}
 		select {
-		case ch <- ev:
-		default: // slow consumer: drop, never block the bus
+		case s.ch <- ev:
+		default: // lossy: drop, never block the bus
 		}
 	}
 	return nil

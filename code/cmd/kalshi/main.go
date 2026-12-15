@@ -8,10 +8,12 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"flag"
 	"fmt"
+	"net/url"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"kalshi-v2/internal/audit"
@@ -20,35 +22,47 @@ import (
 
 func main() {
 	var (
-		base      = flag.String("base", "https://external-api.demo.kalshi.co", "REST base; must contain trade-api/v2 (§18.3)")
+		base      = flag.String("base", "https://external-api.demo.kalshi.co", "REST base — scheme+host only, empty path (§12.1/§18.3); the client owns the /trade-api/v2 prefix")
 		keyID     = flag.String("key-id", os.Getenv("KALSHI_KEY_ID"), "API key id (KALSHI-ACCESS-KEY)")
 		keyFile   = flag.String("key-file", os.Getenv("KALSHI_KEY_FILE"), "private-key PEM path (Ed25519 PKCS#8 or RSA)")
 		dryRun    = flag.Bool("dry-run", true, "I8: paper default; live requires --dry-run=false + --allow-real")
 		allowReal = flag.Bool("allow-real", false, "required (with --dry-run=false) for live")
 		auditDir  = flag.String("audit-dir", defaultHome()+"/.kalshi/logs/audit", "JSONL audit stream dir (§14)")
-		skipNet   = flag.Bool("no-net", false, "skip network boot checks (CI/offline): contract + costs are skipped")
+		skipNet   = flag.Bool("no-net", false, "skip network boot checks (CI/offline): contract + costs are skipped, credentials not required")
 	)
 	flag.Parse()
 
-	if !strings.Contains(*base, "trade-api/v2") {
-		fmt.Fprintf(os.Stderr, "boot fail: --base must contain 'trade-api/v2' (§18.5)\n")
+	// §18.3/§18.5: --base is scheme+host with an EMPTY path — the client appends
+	// /trade-api/v2/... itself (§12.1). A path-bearing base is a boot fail.
+	if err := validateBase(*base); err != nil {
+		fmt.Fprintf(os.Stderr, "boot fail: --base %q: %v\n", *base, err)
 		os.Exit(1)
 	}
 	if !*dryRun && !*allowReal {
 		fmt.Fprintf(os.Stderr, "boot fail: live requires --dry-run=false AND --allow-real (§18.5 gating table)\n")
 		os.Exit(1)
 	}
-	if *keyID == "" || *keyFile == "" {
-		fmt.Fprintf(os.Stderr, "boot fail: --key-id and --key-file required (§18.2: creds from flags/env only)\n")
-		os.Exit(1)
-	}
 
-	bus, err := audit.NewBus(*auditDir, "m0-run")
+	runID := newRunID()
+	bus, err := audit.NewBus(*auditDir, runID)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "boot fail: audit bus: %v\n", err)
 		os.Exit(1)
 	}
 	defer bus.Close()
+
+	// --no-net (offline CI): no credentials required, no network.
+	if *skipNet {
+		fmt.Printf("kalshi-v2 M0 · base=%s · dry-run=%v · run=%s\n", *base, *dryRun, runID)
+		fmt.Println("  network checks skipped (--no-net): contract validation + endpoint costs deferred")
+		fmt.Println("M0 partial: types + audit bus compile; contract checks must run against a live API.")
+		return
+	}
+
+	if *keyID == "" || *keyFile == "" {
+		fmt.Fprintf(os.Stderr, "boot fail: --key-id and --key-file required (§18.2: creds from flags/env only; use --no-net for offline)\n")
+		os.Exit(1)
+	}
 
 	cl, err := exchange.New(exchange.Config{
 		BaseURL: *base,
@@ -62,31 +76,57 @@ func main() {
 	}
 
 	ctx := context.Background()
-	fmt.Printf("kalshi-v2 M0 · base=%s · dry-run=%v\n", *base, *dryRun)
-
-	if *skipNet {
-		fmt.Println("  network checks skipped (--no-net): contract validation + endpoint costs deferred")
-		fmt.Println("M0 partial: types + audit bus compile; contract checks must run against demo.")
-		return
-	}
+	fmt.Printf("kalshi-v2 M0 · base=%s · dry-run=%v · run=%s\n", *base, *dryRun, runID)
 
 	// §12.6 boot contract validation — every read field asserted, never silent-zero.
-	if err := cl.ValidateContract(ctx); err != nil {
+	deferred, err := cl.ValidateContract(ctx)
+	if err != nil {
 		fmt.Fprintf(os.Stderr, "boot fail: %v\n", err)
 		os.Exit(1)
 	}
-	fmt.Println("  §12.6 contract validation: OK (markets/positions/settlements/balance/orders shapes asserted)")
+	fmt.Println("  §12.6 contract validation: OK")
+	for _, d := range deferred {
+		fmt.Printf("    deferred (empty group at boot, re-checked next boot): %s\n", d)
+	}
 
 	// §12.3 endpoint-cost table — schedule against tokens, not req/s.
 	if err := cl.FetchEndpointCosts(ctx); err != nil {
 		fmt.Fprintf(os.Stderr, "boot fail: endpoint_costs: %v\n", err)
 		os.Exit(1)
 	}
-	fmt.Printf("  endpoint_costs: table built (%d endpoints); e.g. GET %s = %d tokens\n",
-		len(cl.Costs()), "/trade-api/v2/markets", cl.Cost("GET", "/trade-api/v2/markets"))
+	fmt.Printf("  endpoint_costs: %d endpoints, default_cost=%d; e.g. GET /trade-api/v2/markets = %d tokens\n",
+		len(cl.Costs()), cl.DefaultCost(), cl.Cost("GET", "/trade-api/v2/markets"))
 
-	_ = filepath.Base(*auditDir) // (audit dir already created by NewBus)
 	fmt.Println("M0 OK: types + audit bus + signed client boot-validate against the API.")
+}
+
+// validateBase enforces §18.3/§18.5: scheme http(s), host present, path EMPTY.
+func validateBase(b string) error {
+	u, err := url.Parse(b)
+	if err != nil {
+		return err
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return fmt.Errorf("scheme must be http(s), got %q", u.Scheme)
+	}
+	if u.Host == "" {
+		return fmt.Errorf("host required")
+	}
+	if u.Path != "" && u.Path != "/" {
+		return fmt.Errorf("path must be empty (the client owns the /trade-api/v2 prefix); got %q", u.Path)
+	}
+	if strings.Contains(b, "trade-api/v2") {
+		return fmt.Errorf("the base must NOT include /trade-api/v2 (client appends it)")
+	}
+	return nil
+}
+
+// newRunID generates a per-process run id (§14: per process — two concurrent
+// runs must not share one, or replay attribution corrupts).
+func newRunID() string {
+	b := make([]byte, 4)
+	_, _ = rand.Read(b)
+	return "r-" + hex.EncodeToString(b)
 }
 
 func defaultHome() string {
