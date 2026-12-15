@@ -1,7 +1,7 @@
 # Kalshi Engine v2 — Ground-Up Rebuild Specification
 
 **Date:** 2026-12-14
-**Status:** v1.8 — decisions locked (Go single binary · spec lives here · paper-first sequencing); normative exchange contract (§12, checked 2026-12-14, incl. §12.9 book streaming & buffering, §12.10 token budget governor), configuration contract (§18), replay harness (§19.1), sports entity/facts schema (§15.7), resilience & degraded modes (§18.7)
+**Status:** v1.9 — decisions locked (Go single binary · spec lives here · paper-first sequencing). **v1.9 review pass applied 2026-12-14 (per `docs/BUILD-SPEC-V2-CRITIQUE.md`):** §6.1 ExitChain (`DecideExit` E1–E5), correlated event/series caps + I6 extension (B5), risk-file ownership table — single writer per store (B1), underwriter budget = approved placements only (B2), immutable cap floor + `--cap-override --ack-risk` (G7), replay positive-control fixtures (B4), vector/analog append-only carve-out (G1), seeded-calibration weights + bin shrinkage (G2), unified demo/live gating table (G3), fee boot-validation + taker-worst-case + maker-rebate policy (G4), demo-parity pre-M4 spike + prod read-only scale validation (G5/G6), §18.6 hardening (shutdown, audit retention, tier discovery, fill authority, read-only `--ask`). Normative exchange contract (§12, checked 2026-12-14, incl. §12.9 book streaming & buffering, §12.10 token budget governor), configuration contract (§18), replay harness (§19.1), sports entity/facts schema (§15.7), resilience & degraded modes (§18.7).
 **Target codebase:** new `kalshi-v2` module (engine source to live under `Foxnet-Lab` — per operator decision, code will live in the `Kalshi-Engine` repo under `code/` when scaffolding begins; this file is its spec)
 
 ## 1. Mandate
@@ -21,7 +21,7 @@ Everything is free to reorganize. The only hard constraints are the invariants i
 | I3 | The decision pipeline is a **pure function of (state, book, signal)** — deterministic, replayable | "Can't prove the fixes" |
 | I4 | The underwriter **advises with a budget**; vetoes are counted and non-exhaustive; the engine survives underwriter outage | ~4,800 vetoes froze trading for ~15h |
 | I5 | Every fill enters a **lifecycle with exit conditions** | Buy-and-hold-to-settlement; $1.48 dead MLB 2027 money |
-| I6 | **No martingale**: adverse move > 5¢ vs last fill blocks re-entry without a fresh research pass | RSOATM ladder −$2.91 |
+| I6 | **No martingale**: adverse move > 5¢ vs last fill blocks re-entry without a fresh research pass; the same rule covers re-entry on **any strike of the same series**, so correlated ladders can't dodge it | RSOATM ladder −$2.91 |
 | I7 | **Audit is self-sufficient**: any day's actions reconstruct from logs alone | 14 log files, trimmed state — timeline unrecoverable without the exchange API |
 | I8 | **Paper-first**: binary defaults to simulate; real money requires explicit flags **and** boot-time safety checks | Demo/real confusion, unsafe defaults |
 | I9 | **Memory is immutable and point-in-time**: every market's full life is recorded append-only; inference and research never peek ahead of a timestamp; labels come only from settled outcomes (or post-close tie-outs) | v1 proxy-labeled live snapshots → permanent NO prior poisoned the vector store |
@@ -126,14 +126,36 @@ Decide(state RiskState, m Market, b Book, sig Signal, plan UnderwritePlan) → D
  4. book sane            both sides present · spread sane · depth ≥ min · book fresh (§12.9)
  5. fee-aware edge       net = p_cal − ask − fee(ask), fee = ⌈0.07·P·(1−P)·100⌉/100
  6. risk caps            per-market count ≤ cap · per-market $ ≤ ceiling ·
-                         daily exposure + order ≤ day cap · resting ≤ budget
+                         series/event $ ≤ `--series-cap-dollars` (strike ladders of one
+                         game share it) · daily exposure + order ≤ day cap · resting ≤ budget
  7. anti-martingale      mark vs last_fill_price: |move| > 5¢ → deny unless new pass
  8. size                 half-Kelly, capped by $ ceiling and 15% of equity
- 9. underwriter          advisory: can tighten size/price; veto counted against hourly budget
+ 9. underwriter          advisory: can tighten size/price; **approved placements** counted
+                         against the hourly budget (I4) — vetoes are diagnostics, never a throttle
 10. dry-run/live check   even live mode refuses when risk ledger locked
 ```
 
 Gates 1–8 are pure. Gate 9 is an injected advisor (an LLM call), but its output is logged with the decision so replay injects recorded verdicts. The result of `Decide` is the **only** path to any order — **no copilot action, directive, or injection can place an order that `Decide` would reject** (I10).
+
+### 6.1 Exit gate chain (`DecideExit`) — normative
+
+Exits move the same real money as entries, so they get the same gate discipline. `DecideExit` runs for every lifecycle decision (take-profit, adverse-stop, dead-money, directive-forced pull, settle reconciliation):
+
+```
+DecideExit(state, m, position, book, req) → ExitDecision  // HOLD | PULL | TAKE_PROFIT | ADVERSE_STOP | DEAD_MONEY | SETTLE
+
+ E1 position verified    live held ≥ position.count (reconciled per §7; no exit on phantom state)
+ E2 price sanity         marketable exit never crosses more than `--exit-cross-max-spread`×
+                         spread from mid; otherwise a limit order or HOLD
+ E3 exit-loss floor      a single exit realizes at most `--exit-max-loss` over entry for that
+                         position — no dumping an illiquid book into a catastrophic fill
+ E4 reason recorded      outcome mapped to a lifecycle reason (take_profit|adverse_stop|
+                         dead_money|settle|directive) and emitted to the bus (memory §15.2.5)
+ E5 directive-bound      a copilot/operator "sell T now" still passes E1–E4 — it can request,
+                         never force (I10)
+```
+
+Gates E1–E4 are pure; E5 is a request-routing rule. `DecideExit` is included in the replay determinism hash (§19.1 a5) and exercised by M4 exit acceptance (§19).
 
 ## 7. Risk ledger (`risk/risk.go`)
 
@@ -162,6 +184,8 @@ Gates 1–8 are pure. Gate 9 is an injected advisor (an LLM call), but its outpu
 - **Confidence honesty:** `Confidence = min(verifier_conf, 1 − ECE, 0.85)`.
 - **Freeze/unfreeze:** lane Brier ≥ 0.25 → research-only (publish signals, block orders); unfreezes only after demonstrating re-calibration on a rolling window.
 - **Priors from memory:** before a lane has 20 self-settled samples, the lane seeds its bins from the memory plane's analog base rates (§15.5) — a new domain isn't a blank slate if five similar settled markets exist.
+- **Seeded samples count toward `--min-calibration-n` at a stated weight** (default 5 analog seeds ≈ 1 self-settle, per-domain configurable) — otherwise the memory prior is decorative until 20 self-settles. The gate's `n` = self-settles + weighted seeds, reported per lane on the CALIBRATION tab.
+- **Shrinkage:** bins use add-β smoothing (per-domain default) so a 2-sample bin never reads 0-or-1 — with 20 samples across 10 bins raw positive-rates are noise; β keeps early `p_cal` honest and keeps the ECE-based freeze from flapping.
 - Kills I2: the p=0.95 claim maps through a bucket whose positive-rate is far lower — the edge dies before sizing.
 
 ## 9. Sizing & economics
@@ -172,13 +196,15 @@ Buying YES at price \(P\) with calibrated \(p\): value per contract \(EV = p - P
 
 BUY NO is symmetric on \(1-P\). Fee \(\lceil 0.07P(1-P)\cdot100\rceil/100\) is subtracted **before** the edge gate, not after. v1 made its biggest bets on its least calibrated reads at flat size — this is the explicit fix: **edge magnitude no longer drives size; calibration-adjusted edge does, capped by bankroll.**
 
+**Fee policy (boot-validated, taker-worst-case):** the gate uses the worst-case taker fee; the formula is **fitted at boot against real fills** (`taker_fees_dollars`/`maker_fees_dollars` from a small sample, per §12.6) — an asserted formula that disagrees with observed fees is corrected before trading. Maker fills may carry a rebate where applicable; rebates are recorded in lifecycle P/L but **never assumed at the gate**.
+
 ## 10. Research stack (`research/research.go`)
 
 - Researcher → communicator → verifier, all **structured JSON output** (schema-constrained), every poll tagged with a fresh `ResearchPassID`.
 - Context assembler: one `buildContext(market, book, feeds, memory?)` that injects weather, sports injuries/scores, econ calendar, FX into the researcher prompt — **plus memory-plane analogs** (§15.5): "five similar settled markets with outcomes" for the domain — **plus any operator/copilot-injected facts** (§17.4) that are point-in-time valid at research time. All injected context is recorded on the bus.
 - Model routing: primary model → free-model ladder with per-model cooldowns (worked in v1 — keep).
 - Deterministic rule parser for arithmetic-certain markets stays (free money, zero LLM risk).
-- **Underwriter v2:** status-aware input (real `close_time`/`status` from exchange — v1 fed it `now+2h` guesses, causing "market concluded" misreads), veto taxonomy (`illiquid|thin_edge|status_misread|calibration_reject`), and an hourly placement budget (default 5/hr) that survives restarts.
+- **Underwriter v2:** status-aware input (real `close_time`/`status` from exchange — v1 fed it `now+2h` guesses, causing "market concluded" misreads), veto taxonomy (`illiquid|thin_edge|status_misread|calibration_reject`), and an hourly **approved-placement** budget (default 5/hr) that survives restarts. Vetoes are metered as diagnostics (AGENTS/RATE LIMITS) and **never** consume the budget — I4 budgets trading, not vetoing. Fail-open on `--uw-timeout` leaves static caps + banner, with gate 3 (calibrated-or-silent) still the calibration backstop.
 
 ## 11. Lifecycle (`risk/risk.go` state machine)
 
@@ -187,7 +213,7 @@ Every fill opens a `Position` with three exit paths, plus settle:
 - **Adverse stop:** mark ≤ entry − 5¢ → exit / block re-entry (I6).
 - **Dead money:** edge gone AND > 24h to close → sell into any liquidity (kills MLB-2027-type capital).
 
-Every lifecycle transition (open, add, exit reason, settle) is emitted to the bus so memory records the full trade path per market.
+Every lifecycle transition (open, add, exit reason, settle) is emitted to the bus so memory records the full trade path per market. All exits run through the fixed `DecideExit` gate chain (§6.1) — **a pull is as gated as a buy**.
 
 ## 12. Exchange contract (`exchange/client.go`) — normative
 
@@ -485,6 +511,8 @@ One SQLite database (pure-Go driver, no cgo — keeps the static-binary constrai
 | `copilot_actions` | Every copilot request, response, and directive — so the operator's trail is durable even outside the daily JSONL |
 | `entities` / `entity_aliases` | Canonical entity registry + alias map — §15.7.1 |
 
+**Append-only carve-out (I9):** the no-mutation discipline applies to `market_records`, `facts`, and `copilot_actions`. `vector_records` and `analog_events` are **derived data** — they may be updated and rebuilt (label stamps on settle, index rebuilds, feature-version migrations) without violating I9, because they are derived from, and rebuildable from, the append-only tables and the audit JSONL (§15.6).
+
 ### 15.2 What is captured — the entire pipe, per market
 
 From discovery to closed:
@@ -688,7 +716,7 @@ One config file: `~/.kalshi/config.json` (path overridable with `--config`). Sch
 | `KALSHI_KEY_ID` | API key id (`KALSHI-ACCESS-KEY`) | never logged |
 | `KALSHI_KEY_FILE` | path to private-key PEM (Ed25519 or RSA) | file must be `0600`; alt: `KALSHI_KEY_PEM` inline PEM (avoid in prod) |
 | `KALSHI_BASE` | REST base URL (overrides `--base` default) | validated per §18.5 regardless of source |
-| `KALSHI_ALLOW_DEMO` | `=1` escape hatch permitting demo URL with `--allow-real` | logs a prominent boot warning |
+| `KALSHI_ALLOW_DEMO` | `=1` sets the `--allow-demo` default (the one demo escape hatch, §18.5) | logs a prominent boot warning |
 
 Credentials are read only from these vars / `--key-*` flags / config `credentials` block — **never from a deploy script**, never echoed. No key-looking string may appear in any default or template.
 
@@ -703,17 +731,21 @@ Credentials are read only from these vars / `--key-*` flags / config `credential
 | `--key-id`, `--key-file` | env | API key id / private-key PEM path |
 | `--dry-run` | **true** | simulate placements (I8) |
 | `--allow-real` | false | required (with `--dry-run=false`) for live; both must be explicit |
-| `--allow-demo` | false | permit demo base in live mode (or `KALSHI_ALLOW_DEMO=1`) |
+| `--allow-demo` | false | the one escape hatch for demo base in live mode (`KALSHI_ALLOW_DEMO=1` sets its default); single gating mechanism per §18.5 |
+| `--cap-override` + `--ack-risk` | off | explicitly raise an invariant cap above its hard floor (e.g. `--market-cap-contracts 21 --cap-override --ack-risk`); boots with a prominent banner and re-arms the replay-gate's I1 floor doubt (§18.5) |
 
 **Risk (risk ledger, §7)**
 
 | Flag | Default | Meaning |
 |---|---|---|
 | `--max-daily-loss` | `5.00` | daily exposure cap ($) — day = UTC calendar day |
-| `--market-cap-contracts` | `3` | per-market held-contract cap |
-| `--market-cap-dollars` | `3.00` | per-market $ ceiling |
+| `--market-cap-contracts` | `3` | per-market held-contract cap — **hard floor: effective = min(config, 3)** unless `--cap-override --ack-risk` (I1 floor, non-negotiable by config alone) |
+| `--market-cap-dollars` | `3.00` | per-market $ ceiling; effective per-market cap = `min(dollar_ceiling ÷ price, contract_ceiling)` — min wins, stated |
+| `--series-cap-dollars` | `3.00` | per-series/event $ ceiling — all strike ladders of one game share it (I6/B5) |
 | `--equity-fraction-cap` | `0.15` | max fraction of equity in one order (§9) |
-| `--risk-file` | `~/.kalshi/data/risk_state.json` | durable ledger path |
+| `--exit-max-loss` | `1.00` | per-position $ floor on a single exit (DecideExit E3) — one exit never dumps a position past this |
+| `--exit-cross-max-spread` | `3` | marketable exit price may not cross more than N× the current spread from mid (DecideExit E2) |
+| `--risk-file` | `~/.kalshi/data/risk_state.json` | durable ledger path (engine-owned single writer, §18.6) |
 
 **Pipeline (§6, §8, §11)**
 
@@ -808,17 +840,38 @@ Everything domain-shaped lives in the config file, not code (§16). Shape (abrid
 
 1. Config parses + schema-version known (unknown keys warn).
 2. Credentials present and key file `0600`.
-3. `--base` contains `trade-api/v2`; if live (`--dry-run=false`): `--allow-real` set, base is prod URL, else `KALSHI_ALLOW_DEMO=1` + warning banner.
+3. `--base` contains `trade-api/v2`. **Unified live/demo gating — one mechanism, one table (`--allow-demo` is the only escape hatch; `KALSHI_ALLOW_DEMO=1` only sets its default, never substitutes for `--allow-real`):**
+   | `--dry-run` | base | `--allow-real` | `--allow-demo` | result |
+   |---|---|---|---|---|
+   | true | any | any | any | simulate (no orders sent) — the paper default |
+   | false | prod | required | ignored | **live** |
+   | false | demo | required | required | live-on-demo, prominent banner |
+   | false | prod | missing | any | hard fail: `missing --allow-real` |
+   | false | demo | missing | any | hard fail: `missing --allow-real` |
+   | false | demo | required | missing | hard fail: `missing --allow-demo` |
+   Any other combination hard-fails with a named reason.
 4. Exchange contract validation (§12.6) + endpoint-cost fetch (§12.3).
 5. Risk ledger loads; boot reconcile succeeds — else **trading locked, engine still serves read planes + copilot** (fail-safe, I1).
 6. Memory DB opens WAL; index rebuilds; audit dir writable.
 
 ### 18.6 Runtime safety
 
-- Deploy: one launcher script (template committed, no secrets); engine + sweeper as separate processes sharing `schema.json`, `risk_state.json`, `memory.db` via configured paths.
+- Deploy: one launcher script (template committed, no secrets); engine + sweeper as separate processes. **Store ownership is explicit — no two processes ever share a mutable file:**
+  | Store | Owner | Other processes |
+  |---|---|---|
+  | `risk_state.json` | **engine only (single writer)** | sweeper/copilot: read-only or not at all — never open for write, never boot-reconcile (a sweeper-side network blip must never lock trading) |
+  | `memory.db` | memory plane (multi-writer safe — SQLite WAL) | engine / sweeper / copilot connect freely |
+  | `schema.json` | sweeper (atomic replace) | engine reads; reload via `proxySchemaReload` |
+  | `calibration.json` | engine | read-only elsewhere |
+  Every process holds watcher/reader handles for stores it does not own and **never atomic-renames another owner's file** — this kills the §7 atomic-rename clobber that would otherwise re-introduce I1 as a cross-process race.
 - Headless: TUI auto-off on non-TTY/systemd; stderr + JSONL remain the operator interface; the copilot stays reachable via `--ask`/socket.
 - Memory hygiene: `memory.db` WAL + daily backup; tie-out job on schedule; `--rebuild-index` documented recovery; audit JSONL can rebuild memory (I7).
 - **Restart drill** (scripted, CI-able; v2 release gate component): start → sim fills → `kill -9` → restart → caps hold, exposure restored from exchange truth, no settle-replay.
+- **Graceful shutdown:** a SIGINT/SIGTERM handler performs the final ledger stamp (fsync), flushes/buffers the audit JSONL, restores TUI raw mode, and exits. Crash-safe is built-in (ledger written on every change + 5s, I1); clean shutdown is the polish, and live mode still requires an explicit stop path.
+- **Audit retention:** JSONL rotates per UTC day → gzip → archive (≥ 90 days or configurable); the audit remains the memory rebuild backstop (I7), so retention is budgeted and `disk.full` locks trading before the audit is at risk.
+- **Account tier is discovered, not configured:** read/write budgets and burst sizes derive from the account tier at boot (`/account` / `endpoint_costs`); `config.tier` is only a fallback, so a wrong config value can't silently over-admit (governor §12.10).
+- **Fill authority (no double-count):** `GET /portfolio/orders/{id}` is authoritative for ledger apply; `user_orders`/`fill` WS events reconcile against it — a WS-observed fill is confirmed before it updates `per_ticker.held`.
+- **`--ask`/read-only stores:** headless copilot queries boot the read planes + stores **without** the trading path when `--read-only-stores` is set (reconcile read-only there), so an operator question never triggers placement machinery.
 
 ### 18.7 Resilience & degraded modes (normative)
 
@@ -870,12 +923,12 @@ Rule zero: **fail safe on the write path, degrade gracefully on the read path, n
 | Phase | Deliverable | Exit criteria |
 |---|---|---|
 | M0 | Skeleton: types + exchange contract + audit + event schema | Boot against demo API: schema validation passes, endpoint-cost table built, auth/signing round-trip OK |
-| M1 | Read plane: sweep, WS books + §12.9 book hub, §12.10 governor | 6M-book walk, live books, classified schema; §12.9 acceptance tests pass (load soak, gap injection, WS-kill, staleness); §12.10 governor tests pass (squeeze ladder, starvation probe, hysteresis, recovery ramp) |
+| M1 | Read plane: sweep, WS books + §12.9 book hub, §12.10 governor | scale validation (6M-book walk, live books) runs against **prod read-only** — the read plane observes prod freely (no money, no writes); demo soak covers everything else. §12.9 acceptance tests pass (load soak, gap injection, WS-kill, staleness); §12.10 governor tests pass (squeeze ladder, starvation probe, hysteresis, recovery ramp) |
 | M2 | Research: LLM stack + context | Structured signals with pass IDs |
 | M2b | Memory plane: stores, embed agent, point-in-time queries, analog inference, §15.7 entity schema | Full-pipe capture verified on demo markets; no-lookahead test + §15.7.4 entity tests pass; analog query returns settled analogs + base rates |
 | M2c | Copilot: CONSOLE chat, `--ask`, socket, inform/inject/directive, gate-integrity test | All §17.7 acceptance tests pass on demo (dormancy, read-only, injection, gate-integrity, audit) |
 | M3 | Decision plane: pipeline + risk ledger | Pure `Decide` unit tests; restart drill passes; §18.7 fault-injection suite green |
-| M4 | Write plane: execution + lifecycle | Paper fills, exits fire, anti-martingale blocks; degradation ladder verified in dry-run |
+| M4 | Write plane: execution + lifecycle | **pre-M4 spike:** enumerate `/account/endpoint_costs` on demo and prod(read-only) to confirm the V2 event-order family exists on demo; if demo lacks it, M4 write acceptance runs prod **read-only** + paper fills (no real orders). Paper fills, exits fire through `DecideExit` (§6.1, incl. E2/E3 acceptance), anti-martingale blocks; `DecideExit` included in the determinism hash; degradation ladder verified in dry-run |
 | M5 | Calibration live on paper | Freeze rule triggers on a deliberately bad lane; memory-seeded priors appear for new domains |
 | M6 | Release: replay + soak + small live | Replay of v1 24h CSV blocks both killer trades; 48h demo soak (incl. copilot dormancy soak + governor choke soak); then small live |
 
@@ -887,6 +940,7 @@ The harness (`replay/` package + `cmd` subcommand) is the proof of I3 and the ga
 
 **Inputs**
 - v1 fixtures: `docs/trade-orders-24h.csv`, `docs/trade-settlements-24h.csv`, `docs/raw_exchange_*.json` — plus, from M2 on, our own recorded audit JSONL days (the primary replay source going forward; the v1 CSV is the legacy adapter).
+- **Synthetic calibrated days (fixture-generated — the positive-control set):** a calibration-populated lane (`n ≥ --min-calibration-n`, `p_cal` set, Brier < freeze) with **implied orderbooks hugging each order's price**, replaying (a) the NOAKAMARA stack, (b) the RSOATM ladder, and (c) one clean in-caps order. These fixtures exercise gates 3–8 with real books so the cap/anti-martingale assertions are **non-vacuous** — the v1 raw fixtures alone (no books, no calibration) prove "didn't trade", never "traded correctly up to the caps".
 - A `replay manifest` (JSON): fixture paths, initial `RiskState` (equity $25, fresh ledger), clock mode, expected-assertion set.
 
 **Reconstruction rules (v1 CSV adapter)**
@@ -907,6 +961,7 @@ The harness (`replay/` package + `cmd` subcommand) is the proof of I3 and the ga
 4. **Calibrated-or-silent:** zero orders accepted from lanes with `n < min-calibration-n` (the whole v1 stream qualifies — so the correct v2 replay of v1's day places **zero** orders; the assertions above are the belt, this is the suspenders).
 5. **Determinism (I3):** two runs produce byte-identical decision sequences (golden hash of decisions committed as a fixture).
 6. **Ledger survival:** at each simulated restart boundary, the post-reload `RiskState` equals the pre-kill state exactly.
+7. **Positive control (on the synthetic calibrated day):** a clean calibrated order on a fresh in-caps market IS accepted — the pipeline is a gate chain, not a pass-through to zero (without this, assertions 1–6 would pass vacuously on an engine that refuses everything).
 
 **Output & CI:** the harness emits a JSON report — per-input decisions (gate failed, reason, correlation id), per-assertion pass/fail, exposure timeline — written to the audit stream and to a fixture directory. It runs in CI (`go test ./internal/pipeline/... -tags=replay`) and is the **M6 exit criterion**; small-live approval requires a green replay on both the v1 CSV and the latest recorded soak day.
 
