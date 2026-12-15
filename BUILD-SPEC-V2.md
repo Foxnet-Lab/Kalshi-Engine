@@ -74,8 +74,6 @@ type Market   struct { Ticker, Series, Category string; Status string; CloseAt t
                        Rules string; Strike float64 }      // verified from exchange
 type Book     struct { YesBid, NoBid *float64; YesSize, NoSize float64
                        YesAsk, NoAsk float64; Seq, At time.Time } // asks implied: yes_ask = 1−no_bid
-type Book     struct { YesBid, NoBid *float64; YesSize, NoSize float64
-                       YesAsk, NoAsk float64; Seq, At time.Time } // asks implied: yes_ask = 1−no_bid
 type Signal   struct { Source string; PYesRaw, PYesCal, Confidence float64
                        VerifierLevel, VerifierConf float64; ExpiresAt time.Time
                        ResearchPassID string; Context string }
