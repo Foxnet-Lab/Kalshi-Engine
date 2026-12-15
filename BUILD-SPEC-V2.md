@@ -1,7 +1,7 @@
 # Kalshi Engine v2 — Ground-Up Rebuild Specification
 
 **Date:** 2026-12-14
-**Status:** v1.5 — decisions locked (Go single binary · spec lives here · paper-first sequencing); normative exchange contract (§12, checked 2026-12-14), configuration contract (§18), replay harness (§19.1)
+**Status:** v1.6 — decisions locked (Go single binary · spec lives here · paper-first sequencing); normative exchange contract (§12, checked 2026-12-14), configuration contract (§18), replay harness (§19.1), sports entity/facts schema (§15.7), resilience & degraded modes (§18.7)
 **Target codebase:** new `kalshi-v2` module (engine source to live under `Foxnet-Lab` — per operator decision, code will live in the `Kalshi-Engine` repo under `code/` when scaffolding begins; this file is its spec)
 
 ## 1. Mandate
@@ -50,7 +50,7 @@ Four planes + a cross-cutting event bus + a dormant operator copilot:
               │  fans out to:                                │
               │   • AUDIT JSONL (I7)                        │
               │   • TUI multitab console (§13)              │
-              │   • MEMORY plane (§15)                      │
+              │   • MEMORY PLANE (§15)                      │
               │   • COPILOT (§17, dormant until asked)      │
               └──────────────────────────────────────────────┘
                                 │
@@ -386,10 +386,11 @@ One SQLite database (pure-Go driver, no cgo — keeps the static-binary constrai
 | Table | Purpose |
 |---|---|
 | `market_records` | One immutable row per captured fact about a market: `(ticker, seq, ts, kind, payload_json)` — kinds: `meta`, `context`, `research.read`, `verifier.verdict`, `communicator.estimate`, `book`, `decision`, `trade`, `settle` |
-| `facts` | Ground-truth entity events with source + observed-time: injuries, benched, traded, weather-at-venue, venue, lineups, scores, polls, econ prints… `(domain, entity_type, entity_id, entity_name, at, source, payload_json)` |
+| `facts` | Ground-truth entity events with source + observed-time: injuries, benched, traded, weather-at-venue, venue, lineups, scores, polls, econ prints… — full schema in §15.7 |
 | `vector_records` | Embedded point-in-time feature vectors: `(ticker, vector_version, vec_blob, domain, category, series, close_at, label, label_ts, label_source, tied_out)` |
 | `analog_events` | Every inference served (query fingerprint → analogs used → base rate) — so research enrichment is auditable and replayable |
 | `copilot_actions` | Every copilot request, response, and directive — so the operator's trail is durable even outside the daily JSONL |
+| `entities` / `entity_aliases` | Canonical entity registry + alias map — §15.7.1 |
 
 ### 15.2 What is captured — the entire pipe, per market
 
@@ -440,6 +441,65 @@ Served to research (§10), calibration (§8), **and the copilot (§17)**:
 - A vector is only `tied_out` once settlement matches the authoritative source; `tied_out=false` records are still usable as analogs but flagged in MEMORY tab and excluded from calibration seeds.
 - Retention: full history by default (append-only SQLite, WAL); optional archive beyond 1 year; indices are derived data and freely rebuilt.
 
+### 15.7 Sports entity & facts schema (normative)
+
+The `sports.*` domains are where "historically correct" is hardest: entities get traded, benched, injured, and re-named mid-stream. This subsection fixes the schema so the §15.5 sports example is actually queryable.
+
+#### 15.7.1 Entity registry (`entities` / `entity_aliases`)
+
+```
+entities:      (entity_id PK, domain, type, canonical_name, created_at, merged_into NULL)
+entity_aliases: (alias, domain, entity_id, source)     -- e.g. "A-Kamara" / "Alvin Kamara" / #41 → one id
+```
+
+- **`entity_id` is engine-canonical and stable:** `{domain}:{type}:{slug}` (e.g. `sports.nfl:player:alvin-kamara`, `sports.nfl:team:NO`, `weather.venue:caesars-superdome`). Provider ids (ESPN athleteId, league playerId) are *aliases*, never the primary key — a feed switch never orphans history.
+- **Type set:** `player`, `team`, `venue`, `league`, `official` (referee/ump), `fixture` (a specific game: `{domain}:fixture:{home}-v-{away}-{date}`).
+- **Resolution rule:** feed observation → alias lookup → if no alias matches, create entity with a provisional canonical name + record the alias; if two entities are later found identical, `merged_into` points the junior at the senior and aliases are re-pointed — **no rows deleted** (I9).
+
+#### 15.7.2 Fact rows (`facts`), sports kinds
+
+Every fact: `(fact_id, domain, entity_type, entity_id, kind, at, effective_at, source, source_tier, confidence, supersedes, payload_json)`.
+
+- **`at`** = when the fact became known to the engine (observed_at). **`effective_at`** = when it became true in the world (may be earlier/later: a trade is announced Monday, effective Wednesday). **Point-in-time rule (I9): research at time \(t\) sees facts with `at ≤ t`; roster-eligibility questions additionally filter on `effective_at ≤ t`.** No retro-effect, and no trading on an announced-but-not-effective trade.
+- **`source_tier`:** `official` (league injury/participation report, official transaction log) > `aggregator` (Rotowire-class) > `news` > `operator` (copilot injection, §17.4). Tie-out (§15.6) upgrades only via `official` sources; analog seeding prefers higher tiers but keeps all.
+- **`supersedes`** = `fact_id` of the prior fact it replaces (status-change chains; history preserved).
+
+Sports fact kinds and payload shapes (versioned in `payload_json`, `"k":1`):
+
+| kind | entity_type | payload (JSON) |
+|---|---|---|
+| `injury` | player | `{status: out|doubtful|questionable|ir, body_part, detail, practice: DNP|limited|full, game_status}` |
+| `availability` | player | `{available: bool, reason: bench|rest|suspension|personal, snap_pct_estimate?}` |
+| `transaction` | player | `{tx: trade|sign|release|waive|suspend|activate, from_team?, to_team?, effective_at}` |
+| `roster` | player | `{team_id, role: starter|bench|depth, position, depth_rank}` |
+| `lineup` | player | `{fixture_id, starting: bool, position, announced_at}` |
+| `venue_weather` | venue | `{temp_c, wind_kph, precip_mm, humidity, condition, forecast_for_ts, forecast: bool}` |
+| `fixture` | fixture | `{home_id, away_id, kickoff, venue_id, week, broadcast, postponed?: bool}` |
+| `score` | fixture | `{home, away, period, clock, final: bool, source_seq}` |
+| `stat` | player/team | `{fixture_id, stat: rush_yds|rec_yds|pass_yds|pts|…, value}` — post-game, tie-out source |
+| `odds` | fixture | `{market: spread|total|moneyline, line, book, at}` — external market context, distinct from the Kalshi book path |
+
+Kinds are extendable via the §18.4 config registry (a domain may declare custom kinds + payload schema); unknown `kind`s are stored raw and never crash a consumer.
+
+#### 15.7.3 Queries the pipe actually issues
+
+```go
+// Entity state at time t: latest non-superseded fact per (entity, kind) with at ≤ t
+EntityStateAt(ctx, domain, entityID, kinds []string, t time.Time) []Fact
+// Full context bundle for one market at one research pass
+ContextBundle(ctx, ticker string, t time.Time) []Fact   // players ↔ teams ↔ fixture ↔ venue, resolved from market meta
+// History for replay/backtest: every superseded injury status stays queryable
+EntityHistory(ctx, entityID, kind string, from, to time.Time) []Fact
+```
+
+`ContextBundle` resolution chain: market `ticker` → fixture (via series + close time) → home/away teams → roster + lineup + injury/availability facts for named players (prop markets name the player in the title; title→entity resolution is an alias lookup with a logged confidence — an unresolvable name logs a warning and the market gets **no player-level context**, never a fabricated entity) → venue → venue_weather at kickoff horizon.
+
+#### 15.7.4 Acceptance tests (M2b)
+1. **Announced-vs-effective trade** (`at=Mon`, `effective_at=Wed`): a Tuesday research pass sees the fact but roster queries show the old team; Wednesday shows the new team; a replayed Monday pass shows neither (I9).
+2. **Alias merge:** the same player ingested from two feeds under two names → merge → all historical facts resolve to one entity; nothing deleted.
+3. **Injury chain:** `questionable → DNP → out` over three days → `EntityStateAt` at each day returns exactly that day's status; analog queries in that window never see a later status (no lookahead).
+4. **Prop resolution:** "NOAKAMARA rush yards O/U 41.5" title resolves via alias to `sports.nfl:player:alvin-kamara`; an unresolvable name produces a warning + empty player context, never a guessed entity.
+
 ## 16. Market domains — the full taxonomy (weather → politics)
 
 Kalshi's board spans far more than sports. The memory plane and calibration lanes are keyed by this registry. **The registry is data-driven** (a config table, not hardcoded): each domain defines context feeds, embed feature schema, calibration lane key, and authoritative label source. New domains are added by config, not by code changes.
@@ -465,7 +525,7 @@ Kalshi's board spans far more than sports. The memory plane and calibration lane
 | `financials` | stock/ETF levels, earnings events, S&P moves | analyst estimates, filings, market data | Official filings / prints |
 | `deterministic` | arithmetic-rule markets ("if 1+1=2 …") | none (rule-solver) | Rule evaluation |
 
-Each domain's embed feature schema and label tie-out are defined in the registry; `sports.*` additionally stores player/team entities in the `facts` table so injuries, benches, trades and venue weather are queryable per entity over time.
+Each domain's embed feature schema and label tie-out are defined in the registry; `sports.*` additionally stores player/team entities per §15.7 so injuries, benches, trades and venue weather are queryable per entity over time.
 
 ## 17. Operator copilot — the dormant watcher (`copilot/copilot.go`)
 
@@ -496,7 +556,7 @@ The copilot is the operator's direct line into the whole program: it watches eve
 
 ### 17.4 Injection semantics (point-in-time, audited)
 
-- Injections are facts like any other feed observation: `(domain, entity_type, entity_id, at=now, source="copilot:operator", payload)`, appended to `facts`; later facts supersede earlier ones.
+- Injections are facts like any other feed observation: `(domain, entity_type, entity_id, at=now, source="copilot:operator", source_tier=operator, payload)`, appended to `facts`; later facts supersede earlier ones.
 - The research context assembler picks them up only for passes at/after `at` — no retroactive effect, no lookahead (I9).
 - The operator can ask the copilot to show what an injection *did*: the MEMORY/CONSOLE trail links injection → downstream research passes → any decisions, via the correlation id chain.
 
@@ -616,10 +676,12 @@ Everything domain-shaped lives in the config file, not code (§16). Shape (abrid
     "sports.nfl": {
       "feeds": ["nfl.injuries", "nfl.rosters", "weather.venue", "nfl.pbp"],
       "embed_features": "sports.default.v1",
-      "label_source": "league.pbp"
+      "label_source": "league.pbp",
+      "fact_kinds": ["injury", "availability", "transaction", "roster", "lineup",
+                      "venue_weather", "fixture", "score", "stat", "odds"]
     }
   },
-  "feeds": { "weather.venue": {"kind":"openmeteo", "interval_s":900}, … },
+  "feeds": { "weather.venue": {"kind":"openmeteo", "interval_s":900} },
   "memory": { "vector_version": "1.0", "tieout_schedule": "0 */6 * * *" }
 }
 ```
@@ -640,6 +702,47 @@ Everything domain-shaped lives in the config file, not code (§16). Shape (abrid
 - Memory hygiene: `memory.db` WAL + daily backup; tie-out job on schedule; `--rebuild-index` documented recovery; audit JSONL can rebuild memory (I7).
 - **Restart drill** (scripted, CI-able; v2 release gate component): start → sim fills → `kill -9` → restart → caps hold, exposure restored from exchange truth, no settle-replay.
 
+### 18.7 Resilience & degraded modes (normative)
+
+Rule zero: **fail safe on the write path, degrade gracefully on the read path, never trade on unverifiable state.** Every dependency failure maps to one of three outcomes — *degrade* (component runs reduced, banner raised), *lock* (trading stops, engine keeps observing), or *halt* (process exits) — and every transition is an event on the bus. Silent failure is a bug.
+
+**Error taxonomy** (each class has a code, an owner, and a defined response):
+
+| Class | Examples | Response |
+|---|---|---|
+| `ex.net` | dial fail, TLS, timeout | retry w/ backoff; read-plane cache serves books; **no trading on exchange state staler than `--position-refresh`** |
+| `ex.auth` | 401/403, `header_timestamp_expired` | **lock trading** (fail-safe); clock-skew → re-sync + one retry; never fail-open |
+| `ex.contract` | missing field at §12.6 validation, unexpected shape | **halt at boot**; at runtime: lock trading + banner — never parse-through, never silent-zero |
+| `ex.limit` | 429 | backoff + jitter; budget in tokens, not retries; RATE LIMITS tab shows pressure |
+| `ex.server` | 5xx streak | circuit breaker (below) → lock trading until probe succeeds |
+| `ex.ws` | WS drop, stale `seq` | REST book polling fallback at reduced cadence (token-aware); banner; reconnect per §12.7 |
+| `llm.error` | timeout, malformed JSON, refusal | per-model cooldown, next model in ladder; all models down → **publish-only** (signals continue, no orders attempted — research never blocks the sweep) |
+| `feed.stale` | no update > 2× configured interval | mark stale, exclude from context bundle, banner; analogs still served (point-in-time valid) |
+| `db.write` | ledger/audit/memory write or fsync fail | ledger fail → **immediate trading lock** (I1: never trade on unverifiable state); audit/memory fail → buffer to disk queue, audit JSONL is the durable backstop (I7) |
+| `disk.full` | ENOSPC on any store | lock trading + loud banner + copilot-informable |
+
+**Circuit breakers** — per dependency (exchange REST, WS, each model, each feed): trip after `N` failures in a rolling window (default 5 in 60 s); open = block that dependency; half-open probe every 30 s with a single cheap call. Breaker state transitions emit events and render in AGENTS/OVERVIEW. Breakers **never** auto-unlock trading — only the risk ledger's boot-reconcile path (or an operator directive, still gate-respecting) re-arms placement after an exchange breaker.
+
+**Backoff policy (uniform):** exponential, base 500 ms, ×2, cap 30 s, ±20% jitter — applied per bucket (rate limits), per endpoint (server errors), per model (LLM), per feed. No infinite retry without a breaker above it.
+
+**Degradation ladder (what each failure deactivates, and what remains):**
+
+| Failure | Trading | Research | Read plane | Memory/audit | Copilot |
+|---|---|---|---|---|---|
+| WS down | yes (REST books, slower) | yes | REST-polling fallback | yes | yes |
+| One model down | yes | yes (ladder) | yes | yes | yes |
+| All models down | **no attempts** (nothing to size) | **publish-only** | yes | yes | inform-only (answers from stores, no LLM) |
+| Underwriter down | yes — static caps only + `UNDERWRITER_UNAVAILABLE` banner (I4) | yes | yes | yes | yes |
+| Exchange read errors | **locked** past `--position-refresh` staleness | yes (cached books, marked stale) | last-known + staleness flags | yes | yes |
+| Exchange auth fail | **locked** | yes | yes | yes | yes |
+| Ledger write fail | **locked immediately** | yes | yes | buffer + queue | yes |
+| Memory db fail | yes | yes (no analogs) | yes | buffer to audit (I7 backstop) | degraded answers, says so |
+| TUI crash | yes | yes | yes | yes | yes (headless channels) |
+
+**Hard-lock conditions (trading refuses until resolved; operator-informable, never auto-recovered by a blind retry):** ledger unreconciled or unwritable · auth invalid · runtime contract-validation failure · exchange breaker open · boot safety fail (§18.5) · `disk.full` on the ledger.
+
+**Acceptance tests (M3/M4, fault injection):** for each row of the error taxonomy, inject the failure via a mock/chaos harness and assert (a) the defined response occurred, (b) zero orders were placed while any hard-lock condition held, (c) a banner + bus events made it visible, and (d) recovery restored full function without state loss. A kill switch that never fires and a banner no one sees are both failures here.
+
 ## 19. Test & release plan (paper-first, confirmed)
 
 | Phase | Deliverable | Exit criteria |
@@ -647,10 +750,10 @@ Everything domain-shaped lives in the config file, not code (§16). Shape (abrid
 | M0 | Skeleton: types + exchange contract + audit + event schema | Boot against demo API: schema validation passes, endpoint-cost table built, auth/signing round-trip OK |
 | M1 | Read plane: sweep, WS books, feeds | 6M-book walk, live books, classified schema |
 | M2 | Research: LLM stack + context | Structured signals with pass IDs |
-| M2b | Memory plane: stores, embed agent, point-in-time queries, analog inference | Full-pipe capture verified on demo markets; no-lookahead test passes; analog query returns settled analogs + base rates |
+| M2b | Memory plane: stores, embed agent, point-in-time queries, analog inference, §15.7 entity schema | Full-pipe capture verified on demo markets; no-lookahead test + §15.7.4 entity tests pass; analog query returns settled analogs + base rates |
 | M2c | Copilot: CONSOLE chat, `--ask`, socket, inform/inject/directive, gate-integrity test | All §17.7 acceptance tests pass on demo (dormancy, read-only, injection, gate-integrity, audit) |
-| M3 | Decision plane: pipeline + risk ledger | Pure `Decide` unit tests; restart drill passes |
-| M4 | Write plane: execution + lifecycle | Paper fills, exits fire, anti-martingale blocks |
+| M3 | Decision plane: pipeline + risk ledger | Pure `Decide` unit tests; restart drill passes; §18.7 fault-injection suite green |
+| M4 | Write plane: execution + lifecycle | Paper fills, exits fire, anti-martingale blocks; degradation ladder verified in dry-run |
 | M5 | Calibration live on paper | Freeze rule triggers on a deliberately bad lane; memory-seeded priors appear for new domains |
 | M6 | Release: replay + soak + small live | Replay of v1 24h CSV blocks both killer trades; 48h demo soak (incl. copilot dormancy soak); then small live |
 
