@@ -50,6 +50,47 @@ func fixtureClient(t *testing.T, files map[string]string) *Client {
 	}
 }
 
+// ---------- rate-limit header probe reuses contract-validation headers ----------
+
+// Regression: the §12.6 header probe must NOT re-fetch /portfolio/balance after
+// contract validation already did — balance has its own dedicated 1/s bucket
+// (§12.4), so a second call in the same second 429s (this failed the live boot).
+func TestRateLimitHeaderProbeReusesCapturedHeaders(t *testing.T) {
+	balanceHits := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-RateLimit-Limit", "200")
+		w.Header().Set("X-RateLimit-Remaining", "99")
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(r.URL.Path, "/portfolio/balance") {
+			balanceHits++
+			_, _ = fmt.Fprint(w, `{"balance_dollars": "5.5320"}`)
+			return
+		}
+		_, _ = fmt.Fprint(w, `{}`)
+	}))
+	t.Cleanup(srv.Close)
+	_, priv, _ := ed25519.GenerateKey(rand.Reader)
+	cl := &Client{
+		cfg:         Config{BaseURL: srv.URL},
+		priv:        priv,
+		hc:          srv.Client(),
+		costs:       map[string]int{},
+		defaultCost: 10,
+	}
+
+	// Contract validation fetches balance once (captures its headers).
+	if _, err := cl.check(context.Background(), ContractCheck{Group: "balance", Path: "balance_dollars", Kind: "string"}); err != nil {
+		t.Fatalf("contract balance check: %v", err)
+	}
+	before := balanceHits
+	if err := cl.ValidateRateLimitHeaders(context.Background()); err != nil {
+		t.Fatalf("probe: %v", err)
+	}
+	if balanceHits != before {
+		t.Fatalf("probe made an extra /portfolio/balance call: %d -> %d (dedicated 1/s bucket would 429)", before, balanceHits)
+	}
+}
+
 // ---------- B2: endpoint_costs shape ----------
 
 const endpointCostsDocsShape = `{

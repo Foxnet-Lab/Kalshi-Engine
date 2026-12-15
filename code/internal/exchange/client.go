@@ -24,6 +24,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -59,6 +60,9 @@ type Client struct {
 	defaultCost int            // response default_cost; documented 10 fallback (§12.4)
 	gov         *Governor      // §12.10 — every call acquires tokens; nil = fixture/test mode
 	pub         Publisher      // §12.8 telemetry; nil = disabled
+
+	rlMu  sync.Mutex
+	rlHdr http.Header // last-seen rate-limit headers, captured by get() (probe reuse)
 }
 
 func New(cfg Config) (*Client, error) {
@@ -229,6 +233,10 @@ func (c *Client) get(ctx context.Context, path string, params url.Values) ([]byt
 
 	// §12.8 telemetry: bucket state + rate-limit headers + status + governor wait.
 	c.publishRateLimit(u.Path, resp.Header, resp.StatusCode, cost, waited)
+	// Capture rate-limit headers so the §12.6 header probe can reuse them
+	// (balance has a dedicated 1/s bucket — a second call in the same second
+	// 429s, which is what the probe used to hit and fail the live boot).
+	c.captureRLHeaders(resp.Header)
 
 	if resp.StatusCode == http.StatusUnauthorized {
 		// §12.2/§18.7 ex.auth: header_timestamp_expired → re-sync, never retry.
@@ -416,19 +424,53 @@ func (c *Client) ValidateContract(ctx context.Context) (deferred []string, err e
 	return deferred, nil
 }
 
-// ValidateRateLimitHeaders (§12.6: sample rate-limit headers at boot). The
-// balance endpoint has a dedicated bucket and always describes it in headers;
-// publicly-cacheable market data may carry none (docs), so balance is the
-// probe. Missing X-RateLimit-Limit => hard fail (contract drift).
+// ValidateRateLimitHeaders (§12.6: sample rate-limit headers at boot).
+//
+// PREFERS headers captured during contract validation (zero extra calls) —
+// balance has a dedicated 1/s bucket (§12.4), so a second balance call in the
+// same second 429s; that dedicated-bucket collision is what used to fail the
+// live boot. Missing X-RateLimit-Limit => hard fail (contract drift).
 func (c *Client) ValidateRateLimitHeaders(ctx context.Context) error {
+	if h := c.snapshotRLHeaders(); h.Get("X-RateLimit-Limit") != "" {
+		return nil
+	}
+	// Fallback probe: only when nothing was captured. One call; on 429 (the
+	// dedicated bucket), back off >1s once and retry — never blind-retry.
+	var h http.Header
 	_, h, err := c.get(ctx, "/trade-api/v2/portfolio/balance", nil)
 	if err != nil {
-		return fmt.Errorf("rate-limit header probe: %w", err)
+		if strings.Contains(err.Error(), "429") {
+			time.Sleep(1100 * time.Millisecond)
+			_, h, err = c.get(ctx, "/trade-api/v2/portfolio/balance", nil)
+		}
+		if err != nil {
+			return fmt.Errorf("rate-limit header probe: %w", err)
+		}
 	}
 	if h.Get("X-RateLimit-Limit") == "" {
 		return fmt.Errorf("rate-limit header probe: X-RateLimit-Limit absent on /portfolio/balance — contract drift (§12.6)")
 	}
 	return nil
+}
+
+// captureRLHeaders stores the last-seen rate-limit headers (thread-safe).
+func (c *Client) captureRLHeaders(h http.Header) {
+	if h == nil {
+		return
+	}
+	c.rlMu.Lock()
+	c.rlHdr = h.Clone()
+	c.rlMu.Unlock()
+}
+
+// snapshotRLHeaders returns the last captured rate-limit headers.
+func (c *Client) snapshotRLHeaders() http.Header {
+	c.rlMu.Lock()
+	defer c.rlMu.Unlock()
+	if c.rlHdr == nil {
+		return nil
+	}
+	return c.rlHdr.Clone()
 }
 
 // check fetches the group snapshot and resolves path:
