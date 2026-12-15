@@ -4,11 +4,16 @@
 
 PYTHON := .venv/bin/python
 
-.PHONY: test-go test-qpu test qpu-aer qpu-ibm qpu-setup demo-artifact
+.PHONY: test-go test-go-race test-qpu test qpu-aer qpu-ibm qpu-setup demo-artifact
 
 # --- Go engine (kalshi-v2) ---
 test-go:
 	cd code && go vet ./... && go test -timeout 120s ./...
+
+# Race-enabled Go tests — canonical run is in CI (ubuntu-latest; dev sandboxes
+# with a 39-bit VMA cannot run ThreadSanitizer, CODE-M0.md).
+test-go-race:
+	cd code && go test -race -timeout 300s ./...
 
 # --- Offline QPU worker ---
 qpu-setup:

@@ -61,6 +61,9 @@ type Client struct {
 	gov         *Governor      // §12.10 — every call acquires tokens; nil = fixture/test mode
 	pub         Publisher      // §12.8 telemetry; nil = disabled
 
+	costsTier string // optional `tier` field from endpoint_costs (§18.6 discovery)
+	tierHdr   string // last-seen X-Kalshi-Tier header (caputured by get())
+
 	rlMu  sync.Mutex
 	rlHdr http.Header // last-seen rate-limit headers, captured by get() (probe reuse)
 }
@@ -237,6 +240,10 @@ func (c *Client) get(ctx context.Context, path string, params url.Values) ([]byt
 	// (balance has a dedicated 1/s bucket — a second call in the same second
 	// 429s, which is what the probe used to hit and fail the live boot).
 	c.captureRLHeaders(resp.Header)
+	// Capture X-Kalshi-Tier for §18.6 tier discovery.
+	if v := resp.Header.Get("X-Kalshi-Tier"); v != "" {
+		c.tierHdr = strings.ToLower(strings.TrimSpace(v))
+	}
 
 	if resp.StatusCode == http.StatusUnauthorized {
 		// §12.2/§18.7 ex.auth: header_timestamp_expired → re-sync, never retry.
@@ -302,6 +309,7 @@ type endpointCostsResp struct {
 		Path   string      `json:"path"`
 		Cost   json.Number `json:"cost"`
 	} `json:"endpoint_costs"`
+	Tier string `json:"tier"` // optional: account tier (tier discovery §18.6)
 }
 
 func (c *Client) FetchEndpointCosts(ctx context.Context) error {
@@ -313,12 +321,13 @@ func (c *Client) FetchEndpointCosts(ctx context.Context) error {
 	if err := json.Unmarshal(body, &resp); err != nil {
 		return fmt.Errorf("endpoint_costs parse: %w", err)
 	}
-	if resp.DefaultCost == nil && len(resp.EndpointCosts) == 0 {
+	if resp.DefaultCost == nil && len(resp.EndpointCosts) == 0 && resp.Tier == "" {
 		return fmt.Errorf("endpoint_costs: response missing both default_cost and endpoint_costs — refusing silent defaults (§12.6)")
 	}
 	if resp.DefaultCost != nil {
 		c.defaultCost = *resp.DefaultCost
 	}
+	c.costsTier = strings.ToLower(strings.TrimSpace(resp.Tier))
 	for _, e := range resp.EndpointCosts {
 		raw, err := e.Cost.Int64()
 		if err != nil {
@@ -472,6 +481,12 @@ func (c *Client) snapshotRLHeaders() http.Header {
 	}
 	return c.rlHdr.Clone()
 }
+
+// tierFromCosts returns the tier name from the endpoint_costs response (§18.6).
+func (c *Client) tierFromCosts() string { return c.costsTier }
+
+// snapshotTierHeader returns the last-seen X-Kalshi-Tier header value.
+func (c *Client) snapshotTierHeader() string { return c.tierHdr }
 
 // check fetches the group snapshot and resolves path:
 //

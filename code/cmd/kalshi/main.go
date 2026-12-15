@@ -34,6 +34,10 @@ func main() {
 		qpuFeed   = flag.String("qpu-feed", "", "path to qpu_priors.json artifact (empty = QPU seam disabled; missing/invalid/expired logs a warning and runs 100% classically)")
 		qpuPoll   = flag.Duration("qpu-poll-interval", 30*time.Second, "QPU file poll interval (mtime/SHA-256 dedup)")
 		qpuLane   = flag.String("qpu-lane-mode", "shadow", "QPU lane mode: shadow (score in §8 calibration only) or active (participates in Decide if §8-unfrozen)")
+		tierFlag  = flag.String("tier", "basic", "fallback account tier (§18.6; live discovery wins when available)")
+		wsProbe   = flag.Bool("ws-probe", true, "boot WS + user-ws handshake/subscribe probe (§12.1); WARN-only when offline/M1")
+		wsURL     = flag.String("ws-url", "", "override market-data WS URL (default: derived from --base per §12.1)")
+		userWSURL = flag.String("user-ws-url", "", "override user-ws URL (default: wss://user-ws.kalshi.com/...)")
 	)
 	flag.Parse()
 
@@ -123,6 +127,36 @@ func main() {
 	}
 	fmt.Printf("  endpoint_costs: %d endpoints, default_cost=%d; e.g. GET /trade-api/v2/markets = %d tokens\n",
 		len(cl.Costs()), cl.DefaultCost(), cl.Cost("GET", "/trade-api/v2/markets"))
+
+	// §18.6 tier discovery — governor budgets derive from the account tier.
+	tier, tierErr := cl.DiscoverTier(ctx, *tierFlag)
+	if tierErr != nil {
+		fmt.Printf("  tier: WARN %v\n", tierErr)
+	}
+	cl.SetTier(tier)
+	fmt.Printf("  tier: %s (read %0.f tok/s, write %0.f tok/s, bursts %0.fs/%0.fs)\n",
+		tier.Name, tier.Read, tier.Write, tier.ReadBurstS, tier.WriteBurstS)
+
+	// §12.1 WS + user-ws boot probe (soft: WARN on failure — streaming is M1).
+	if *wsProbe {
+		marketWS, userWS, derr := exchange.DeriveWSURLs(*base)
+		if *wsURL != "" {
+			marketWS = *wsURL
+		}
+		if *userWSURL != "" {
+			userWS = *userWSURL
+		}
+		if derr != nil {
+			fmt.Printf("  ws-probe: WARN %v\n", derr)
+		} else {
+			res, err := cl.ProbeWS(ctx, marketWS, userWS, nil)
+			if err != nil || !res.OK() {
+				fmt.Printf("  ws-probe: WARN %s\n", res.Detail)
+			} else {
+				fmt.Printf("  ws-probe: OK (%s)\n", res.Detail)
+			}
+		}
+	}
 
 	fmt.Println("M0 OK: types + audit bus + signed client boot-validate against the API.")
 }
