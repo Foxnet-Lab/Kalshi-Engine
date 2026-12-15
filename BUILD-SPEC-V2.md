@@ -1,7 +1,7 @@
 # Kalshi Engine v2 — Ground-Up Rebuild Specification
 
 **Date:** 2026-12-14
-**Status:** v1.9 — decisions locked (Go single binary · spec lives here · paper-first sequencing). **v1.9 review pass applied 2026-12-14 (per `docs/BUILD-SPEC-V2-CRITIQUE.md`):** §6.1 ExitChain (`DecideExit` E1–E5), correlated event/series caps + I6 extension (B5), risk-file ownership table — single writer per store (B1), underwriter budget = approved placements only (B2), immutable cap floor + `--cap-override --ack-risk` (G7), replay positive-control fixtures (B4), vector/analog append-only carve-out (G1), seeded-calibration weights + bin shrinkage (G2), unified demo/live gating table (G3), fee boot-validation + taker-worst-case + maker-rebate policy (G4), demo-parity pre-M4 spike + prod read-only scale validation (G5/G6), §18.6 hardening (shutdown, audit retention, tier discovery, fill authority, read-only `--ask`). Normative exchange contract (§12, checked 2026-12-14, incl. §12.9 book streaming & buffering, §12.10 token budget governor), configuration contract (§18), replay harness (§19.1), sports entity/facts schema (§15.7), resilience & degraded modes (§18.7).
+**Status:** v2.0 — decisions locked (Go single binary · spec lives here · paper-first sequencing). **v1.9 review pass** applied 2026-12-14 (per `docs/BUILD-SPEC-V2-CRITIQUE.md`): §6.1 ExitChain (`DecideExit` E1–E5), correlated event/series caps + I6 extension (B5), risk-file ownership table (B1), underwriter budget = approved placements only (B2), immutable cap floor (G7), replay positive-control fixtures (B4), vector/analog append-only carve-out (G1), seeded-calibration weights + shrinkage (G2), unified demo/live gating (G3), fee boot-validation (G4), demo-parity + prod read-only scale validation (G5/G6), §18.6 hardening. **v2.0 correctness pass** applied 2026-12-14 (live-exchange-docs alignment + internal-consistency review): fee model corrected to per-fill `ceil(M·0.07·C·P·(1−P))` to $0.0001 with per-series multiplier and maker-pays (no maker rebate) (F1); V2 order semantics — side = YES leg only, required `time_in_force`/`self_trade_prevention_type`, `reduce_only`=IOC-only, outcome-unknown no-blind-resubmit protocol (F2); book-hub applier seq-based gap detection, no clock-discard, no new-level resnapshot churn, subscription-fixed `update_interval_ms`, conflated-cross tolerance in gate 4 (F3); balance dedicated bucket (F4); recommended `external-api.*` hosts + user-ws fill/order hosts (F5); MLB season example fixed (F6); anti-martingale unified to adverse-move only with `--reentry-min-age` (F7); `--exit-strategy` — no mode disables exits (F8); DecideExit E3 discretionary-only + `--ack-exit-loss` escape (F9); copilot reads P4 (F10); batch split rule + cancel=2/item (F11); v1 `proxySchemaReload` removed (F12); `Book.Seq` is int64 (F13); ledger example made consistent + `--max-daily-exposure` vs `--max-daily-loss` realized-stop split (F14/F15); CONSOLE reachable via `=`/`+` (F16); book-event downsample + audit-volume math (F17). Normative exchange contract (§12, re-checked 2026-12-14 against live docs: API Keys, Rate Limits, API Environments, Orderbook Updates, Create Order V2, Order Errors, Fee Rounding, kalshi.com/fee-schedule), configuration contract (§18), replay harness (§19.1), sports entity/facts schema (§15.7), resilience & degraded modes (§18.7).
 **Target codebase:** new `kalshi-v2` module (engine source to live under `Foxnet-Lab` — per operator decision, code will live in the `Kalshi-Engine` repo under `code/` when scaffolding begins; this file is its spec)
 
 ## 1. Mandate
@@ -99,7 +99,7 @@ One file per package (tests separate). That's the whole build: ~14 logic files v
 type Market   struct { Ticker, Series, Category string; Status string; CloseAt time.Time
                        Rules string; Strike float64 }      // verified from exchange
 type Book     struct { YesBid, NoBid *float64; YesSize, NoSize float64
-                       YesAsk, NoAsk float64; Seq, At time.Time } // asks implied: yes_ask = 1−no_bid
+                       YesAsk, NoAsk float64; Seq int64; At time.Time } // asks implied: yes_ask = 1−no_bid
 type Signal   struct { Source string; PYesRaw, PYesCal, Confidence float64
                        VerifierLevel, VerifierConf float64; ExpiresAt time.Time
                        ResearchPassID string; Context string }
@@ -123,12 +123,20 @@ Decide(state RiskState, m Market, b Book, sig Signal, plan UnderwritePlan) → D
  1. market eligible      status open · verified · not <5min to close
  2. signal fresh         ResearchPassID current · source allowed
  3. calibrated           lane has n≥20 samples · Brier < 0.25 · p = calib.Apply(sig)
- 4. book sane            both sides present · spread sane · depth ≥ min · book fresh (§12.9)
- 5. fee-aware edge       net = p_cal − ask − fee(ask), fee = ⌈0.07·P·(1−P)·100⌉/100
+ 4. book sane            both sides present · spread sane · depth ≥ min · book fresh (§12.9) ·
+                         conflated streams may look momentarily locked/crossed between flushes —
+                         SKIP only if the crossing persists ≥2 conflations or the book is stale
+ 5. fee-aware edge       net = p_cal − ask − fee(ask); fee = per-fill formula per §9:
+                         ceil(M · 0.07 · C · P · (1−P)) to $0.0001 (per-series multiplier M)
  6. risk caps            per-market count ≤ cap · per-market $ ≤ ceiling ·
                          series/event $ ≤ `--series-cap-dollars` (strike ladders of one
-                         game share it) · daily exposure + order ≤ day cap · resting ≤ budget
- 7. anti-martingale      mark vs last_fill_price: |move| > 5¢ → deny unless new pass
+                         game share it) · daily exposure + order ≤ `--max-daily-exposure` ·
+                         realized losses today ≤ `--max-daily-loss` · resting ≤
+                         `--max-resting-orders`
+ 7. anti-martingale      **adverse** move vs last_fill_price: mark ≤ last_fill − 5¢ → deny
+                         re-entry unless a fresh calibrated pass (≥ `--reentry-min-age` old or a
+                         changed context fingerprint, §18.3) — same rule across strikes of the
+                         series (I6); favorable moves never block re-entry
  8. size                 half-Kelly, capped by $ ceiling and 15% of equity
  9. underwriter          advisory: can tighten size/price; **approved placements** counted
                          against the hourly budget (I4) — vetoes are diagnostics, never a throttle
@@ -147,8 +155,13 @@ DecideExit(state, m, position, book, req) → ExitDecision  // HOLD | PULL | TAK
  E1 position verified    live held ≥ position.count (reconciled per §7; no exit on phantom state)
  E2 price sanity         marketable exit never crosses more than `--exit-cross-max-spread`×
                          spread from mid; otherwise a limit order or HOLD
- E3 exit-loss floor      a single exit realizes at most `--exit-max-loss` over entry for that
-                         position — no dumping an illiquid book into a catastrophic fill
+ E3 exit-loss floor      applies to **discretionary** exits (take_profit|dead_money|directive):
+                         a single exit realizes at most `--exit-max-loss` over entry. If the best
+                         executable price would exceed the floor, emit a LIMIT order at the floor
+                         (fills at-or-better or rests) + banner — never a market dump past it.
+                         Adverse-stop is exempt (risk-reducing); an operator-acked exit
+                         (`--ack-exit-loss`) is the explicit escape for a position already gapped
+                         past the floor, so a breached position can never be un-exitable (F9)
  E4 reason recorded      outcome mapped to a lifecycle reason (take_profit|adverse_stop|
                          dead_money|settle|directive) and emitted to the bus (memory §15.2.5)
  E5 directive-bound      a copilot/operator "sell T now" still passes E1–E4 — it can request,
@@ -164,8 +177,9 @@ Gates E1–E4 are pure; E5 is a request-routing rule. `DecideExit` is included i
 ```json
 {
   "schema_version": 2, "utc_day": "2026-12-14",
-  "daily_exposure_used": 5.13, "risk_locked": false, "consecutive_pulls": 0,
-  "max_daily_loss": 5.00, "hourly_orders_used": 3, "hour_window_start": "…",
+  "daily_exposure_used": 4.87, "risk_locked": false, "consecutive_pulls": 0,
+  "max_daily_exposure": 5.00, "max_daily_loss": 3.00, "realized_loss_today": 0.00,
+  "hourly_orders_used": 3, "hour_window_start": "…",
   "per_ticker": {
     "…NOAKAMARA41-12": { "held": 0, "last_fill_price": 0.50, "last_fill_at": "…" }
   },
@@ -175,6 +189,7 @@ Gates E1–E4 are pure; E5 is a request-routing rule. `DecideExit` is included i
 
 - **Boot reconcile (blocking, before trading):** rebuild `per_ticker.held`, `daily_exposure_used`, and resting orders from `/portfolio/positions` (market-level), `/portfolio/orders`, `/portfolio/fills` since UTC day start. If any call fails → **lock trading** (fail-safe; v1 failed open).
 - **Calendar-day rollover** resets daily counters — replacing v1's rolling-24h-from-boot.
+- **`hourly_orders_used`** counts approved placements against `--uw-hourly-budget` (gate 9, I4); persisted and rolled per rolling hour. `realized_loss_today` accumulates settled + exit P/L; `risk_locked` is set when it reaches `--max-daily-loss` (F15).
 - **Acceptance test:** place sim fills → `kill -9` → restart → `held` equals exchange count and new orders on that ticker are refused at cap.
 
 ## 8. Calibration (`calib/calib.go`)
@@ -182,7 +197,7 @@ Gates E1–E4 are pure; E5 is a request-routing rule. `DecideExit` is included i
 - **Record:** every settlement for a held ticker appends `(source, category, domain) → outcome`, keyed from the signal that placed the order; domain primitives come from the §16 taxonomy.
 - **Transform:** bin predictions (10 bins) with min-n 20 per aggregate; `p_cal = bin positive-rate`; Platt fit as fallback.
 - **Confidence honesty:** `Confidence = min(verifier_conf, 1 − ECE, 0.85)`.
-- **Freeze/unfreeze:** lane Brier ≥ 0.25 → research-only (publish signals, block orders); unfreezes only after demonstrating re-calibration on a rolling window.
+- **Freeze/unfreeze:** a lane freezes (research-only: publish signals, block orders) when **ECE > `--ece-freeze` (0.15)** — the calibration measure — **or** Brier > `--brier-freeze` (0.25) **relative to the lane's domain baseline**: a perfectly calibrated 50/50 lane has Brier = 0.25 but ECE ≈ 0 and must keep trading (G22). Unfreezes only after demonstrating re-calibration on a rolling window.
 - **Priors from memory:** before a lane has 20 self-settled samples, the lane seeds its bins from the memory plane's analog base rates (§15.5) — a new domain isn't a blank slate if five similar settled markets exist.
 - **Seeded samples count toward `--min-calibration-n` at a stated weight** (default 5 analog seeds ≈ 1 self-settle, per-domain configurable) — otherwise the memory prior is decorative until 20 self-settles. The gate's `n` = self-settles + weighted seeds, reported per lane on the CALIBRATION tab.
 - **Shrinkage:** bins use add-β smoothing (per-domain default) so a 2-sample bin never reads 0-or-1 — with 20 samples across 10 bins raw positive-rates are noise; β keeps early `p_cal` honest and keeps the ECE-based freeze from flapping.
@@ -196,7 +211,9 @@ Buying YES at price \(P\) with calibrated \(p\): value per contract \(EV = p - P
 
 BUY NO is symmetric on \(1-P\). Fee \(\lceil 0.07P(1-P)\cdot100\rceil/100\) is subtracted **before** the edge gate, not after. v1 made its biggest bets on its least calibrated reads at flat size — this is the explicit fix: **edge magnitude no longer drives size; calibration-adjusted edge does, capped by bankroll.**
 
-**Fee policy (boot-validated, taker-worst-case):** the gate uses the worst-case taker fee; the formula is **fitted at boot against real fills** (`taker_fees_dollars`/`maker_fees_dollars` from a small sample, per §12.6) — an asserted formula that disagrees with observed fees is corrected before trading. Maker fills may carry a rebate where applicable; rebates are recorded in lifecycle P/L but **never assumed at the gate**.
+**Fee policy (per-fill, per-series multiplier, taker and maker alike):** fees are computed **per fill** as `round up(M · 0.07 · C · P · (1−P))` to **centicents ($0.0001)** for direct members, where `M` is a **per-series multiplier** (default 1.0; reduced tiers exist — e.g. `M=0.25` → 0.0175·C·P·(1−P) on NFL/NBA/NHL games, Fed/CPI/payrolls/GDP — precisely the domains §16 targets). **Makers pay these fees on most series; there is no maker rebate** — the only "rebate" Kalshi documents is the rounding-overpayment refund. Gate 5 therefore never assumes maker ≈ free: it charges the same per-fill formula on the fill price, worst-case side, whole-fill basis (per-contract cent-ceiling would overstate fees on multi-contract orders). The formula is **fitted at boot against real fills** (`taker_fees_dollars`/`maker_fees_dollars`, §12.6), sequenced per §19 M6 (canary order) so paper-first never leaves gate 5 un-calibrated. Actual fill fees drive lifecycle P/L.
+
+**Fee-fit sequencing (paper-first, I8):** the fit runs on the **first real fills of a 1-contract canary order** at M6 — never before; until the fit completes, gate 5 uses the documented formula conservatively (full multiplier, taker side). Demo fills are used only if demo's fee schedule is confirmed identical at boot (§12.6); otherwise the canary is the fit source (G18).
 
 ## 10. Research stack (`research/research.go`)
 
@@ -223,8 +240,10 @@ Ground truth is the live API: `https://docs.kalshi.com` (verified 2026-12-14). T
 
 | Env | REST base (paths under `/trade-api/v2`) | WebSocket |
 |---|---|---|
-| prod | `https://api.elections.kalshi.com` | `wss://external-api-ws.kalshi.com/trade-api/ws/v2` (legacy mirror `wss://api.elections.kalshi.com/trade-api/ws/v2` remains supported) |
-| demo | `https://demo-api.kalshi.co` | `wss://demo-api.kalshi.co/trade-api/ws/v2` |
+| prod | **`https://external-api.kalshi.com`** (recommended; legacy `https://api.elections.kalshi.com` still works) | **`wss://external-api-ws.kalshi.com/trade-api/ws/v2`** |
+| demo | **`https://external-api.demo.kalshi.co`** (legacy `https://demo-api.kalshi.co` still works) | **`wss://external-api-ws.demo.kalshi.co/trade-api/ws/v2`** |
+
+**Dedicated user hosts** (lower latency for the fill/order plane — §18.6 fill authority): the `fill`, `user_orders`, and `market_positions` channels are served from `wss://user-ws.kalshi.com/…` (exact path verified at boot against the docs/`endpoint_costs`); same auth/signing as §12.2. The user host connection is separate from the market-data (`orderbook_delta`) connection — §12.7's "one authenticated connection" refers to the market-data plane.
 
 The demo REST prefix is validated at boot (§12.6) — never assume prod and demo shapes are identical.
 
@@ -237,11 +256,11 @@ The demo REST prefix is validated at boot (§12.6) — never assume prod and dem
 
 ### 12.3 Rate limits — token buckets, not req/s
 
-- Two independent token buckets: **Read** and **Write** (REST + WS draw on the same buckets). Most requests cost 10 tokens; sustained rate = tier budget ÷ cost. **Authoritative cost list: `GET /account/endpoint_costs`** — fetched at boot and used to build the client's cost table (schedule against tokens, not requests).
+- Two independent token buckets: **Read** and **Write** (REST + WS draw on the same buckets). Most requests cost 10 tokens; sustained rate = tier budget ÷ cost. **Authoritative cost list: `GET /account/endpoint_costs`** — fetched at boot and used to build the client's cost table (schedule against tokens, not requests). Read/Write are the main buckets, but **other dedicated buckets exist**: balance, intra-account transfers, and perps each have their own limits (§12.4 balance row) — the governor models **every bucket the engine touches**, not just Read/Write.
 - Tiers (read/write tokens per second): Basic 200/100 · Advanced 300/300 · Expert 600/600 · Premier 1200/1200 · Paragon 2400/2400 · Prime 4800/4800 · Prestige 12000/9600.
 - Burst: buckets hold 3 s of budget (Basic/Advanced Read and Write above Basic) or 1 s (Basic Write, high-tier Read). Idle time banks up to capacity: Basic ≈ 60 reads / 10 writes per burst, then the refill rate.
 - Responses carry `X-RateLimit-Limit / -Remaining / -Reset / -Cost` → update the in-client ledger per bucket (feeds the RATE LIMITS tab). A 429 is `{"error":{"code":"too_many_requests","message":"too many requests"}}` with **no `Retry-After`** → exponential backoff + jitter; no cooldown penalty beyond the bucket.
-- **Batch = per-item cost** (25 orders = 250 tokens) and the whole batch must fit the bucket at once.
+- **Batch = per-item cost** (25 creates = 250 tokens; batch **cancel = 2/item**, not the default 10) and the whole batch must fit the bucket at once **or be split** — on Basic Write (100 tokens, 1 s cap) a 25-order batch can never fit at once, so `cost > capacity ⇒ split or defer`, never half-apply; a partially-successful batch is reconciled per item (each event-order is independent).
 - All token acquisition routes through the governor (§12.10) — subsystems never touch the buckets directly.
 
 ### 12.4 Endpoint map (all under `/trade-api/v2`)
@@ -251,7 +270,7 @@ The demo REST prefix is validated at boot (§12.6) — never assume prod and dem
 | List/search markets | `GET /markets` | 10 |
 | Market detail + status | `GET /markets/{ticker}` | 10 |
 | Order books (batch / single) | `GET /markets/orderbooks` · `GET /markets/{ticker}/orderbook` | 10 |
-| Balance | `GET /portfolio/balance` | 10 |
+| Balance | `GET /portfolio/balance` | **dedicated bucket, not the shared Read bucket** — 1/s (Basic/Advanced), 5/s (higher tiers), no burst; engine polls it on its own schedule, governor-classed P2/P3, never on the Read/Write path |
 | Positions (market-level) | `GET /portfolio/positions` | 10 |
 | Orders list | `GET /portfolio/orders` | 10 |
 | Single order | `GET /portfolio/orders/{order_id}` | 2 |
@@ -267,7 +286,10 @@ The demo REST prefix is validated at boot (§12.6) — never assume prod and dem
 ### 12.5 Order semantics (V2)
 
 - Create returns **201 = accepted, not filled** — check `remaining_count`; track state via `GET /portfolio/orders/{order_id}` (2 tokens) or the `user_orders` WS channel (async: the write response is the only immediate result).
-- Prices are **fixed-point dollar strings** (e.g. `"0.5000"`), single book per order: bid (YES) or ask (NO) side.
+- **Side means the YES leg only:** `bid` = **buy YES**, `ask` = **sell YES**. Buying NO is an `ask` order at `1 − no_price`. As written in the Create Order V2 docs — an implementer must not map "ask" to a NO buy.
+- **Required fields:** `time_in_force` and `self_trade_prevention_type` are mandatory on every order; `reduce_only` is valid **only** with IOC (directly relevant to §11 exits — a reduce-only IOC for position unwinds, never a plain GTC).
+- Prices are **fixed-point dollar strings** (e.g. `"0.5000"`).
+- **Outcome-unknown protocol (I1-class):** a 408, 5xx, or dropped connection after submit does **not** prove the order failed — **never blindly resubmit**. Confirm via `user_orders` WS / `GET /portfolio/orders/{order_id}` first; only resubmit when the order provably never reached the book. Duplicated orders from blind retries are the same class of state lie as v1's stacked fills.
 
 ### 12.6 Boot-time response contract validation
 
@@ -303,14 +325,15 @@ WS frames ──▶ raw channel (bounded 4096) ──▶ applier ──▶ per-m
 1. **Raw ingest channel:** bounded (default 4096 frames). The WS read loop **never blocks** on processing and never applies frames inline. On overflow: drop the queued frames, mark affected markets dirty, immediately request `get_snapshot` for them — a gap is repaired by replacement, never by guessing. Dropped-frame counts are telemetry (§12.8), never silent.
 2. **Applier — consistency rules:**
    - A snapshot **replaces** that market's state entirely.
-   - Deltas apply only when the frame's exchange `clock` ≥ the stored clock for that market; a lower/stale clock is discarded and counted.
-   - A detected gap (delta for a level the applier has never seen, or `clock` jump) → mark dirty → `get_snapshot` repair. **Never patch a book across a gap; a torn book must be impossible to publish** — the store only ever exposes internally consistent states.
+   - Clocks are **not** a discard criterion: the exchange's `clock` legitimately decreases during exchange maintenance and in conflated mode (`update_interval_ms` 100/1000), and clock values skip normally — the docs explicitly say *do not discard on lower clock*. Apply updates in arrival order and reconcile by **`seq`**.
+   - **Gap detection is `seq`-based**, not clock-based: a missing `seq` step for that subscription (or a delta arriving before its snapshot) marks the market dirty → `get_snapshot` repair. **A delta for a price level never seen is NOT a gap** — a new resting order legitimately creates a new level; only a seq discontinuity or unknown-snapshot warrants resnapshot. **Never patch a book across a real seq gap; a torn book must be impossible to publish** — the store only ever exposes internally consistent states.
 3. **Conflation coalescer (150 ms per market, `--book-conflate-ms`):** collapses bursts of deltas into at most one published `BookUpdate` per market per window, always carrying the *latest fully-applied* state + its monotonic `seq`. Consumers never observe intermediate states of a burst — only consistent, ordered states. Intermediate states are still visible to the applier's internal store (used for depth accounting) but not fanned out.
 4. **Two consumption modes (backpressure policy):**
    - **`Latest(ticker)`** — pull semantics: pipeline (gate 4), lifecycle marks, BOOKS tab read the store's latest consistent book directly. **No unbounded per-consumer queues exist**; a slow consumer cannot back up the stream, it just sees newer data next time it reads.
-   - **Bus `BookUpdate` events** — push semantics for the memory plane, which records ≥1/15 s per market plus on significant moves (≥ `--book-record-move-cents`, default 2¢), sampling on its own clock from `Latest`, never from a queue it can't keep up with.
+   - **Bus `BookUpdate` events** — observability + audit: emitted at the conflation cadence for TUI/AGENTS/audit, but the audit writer **downsamples to the same policy as memory** (≥1/15 s per market + significant moves ≥ `--book-record-move-cents` 2¢), never a raw per-conflation fan-out.
+   - **Memory recording is pull-based (normative):** the memory plane samples `Latest(ticker)` on its own clock — ≥1/15 s per market + significant moves — **never from a push queue**. The bus event is for visibility; memory's source of truth is `Latest`. Audit-volume math at the downsample policy: hot set 500 × 4/min + significant moves ≈ ≤ 40 book events/s worst case ≈ ~3.5M lines/day ≈ ~1 GB/day at ~300 B/line — within the §18.6 retention budget; a raw per-conflation fan-out (500 × ~6.7/s ≈ 3.3k events/s ≈ ~86 GB/day) would not be, which is why the downsample is normative (F17).
 5. **Staleness (ties to gate 4):** every `Book` carries `At` (exchange ts) and local receive time; the hub exposes `Age(ticker)`. Default stale threshold **5 s** (`--book-stale-ms`); stale books are flagged, and **gate 4 treats stale as unsane → SKIP** — the engine would rather place nothing than trade a book it can't see. Stale-count renders in BOOKS/OVERVIEW.
-6. **Subscription set management:** the hot set is bounded (default 500 markets): schema-narrowed targets + markets with resting orders + open positions, maintained via `add_markets`/`delete_markets` (`update_interval_ms` fixed per market class). Off-boarded markets fall back to sweep-cadence REST. Every membership change is an event (AGENTS tab shows the hot set size). Under governor pressure (§12.10) the hot set itself is a throttle lever — it shrinks before the REST poll does, because WS resubscription is free in tokens.
+6. **Subscription set management:** the hot set is bounded (default 500 markets): schema-narrowed targets + markets with resting orders + open positions, maintained via `add_markets`/`delete_markets`. **`update_interval_ms` is fixed for the life of an `orderbook_delta` subscription (one per connection)** — per-market-class cadence is not possible on a single connection; §12.7 keeps one market-data connection, so all hot-set markets share that subscription's fixed interval (per-class intervals would require extra connections and are not the default). Off-boarded markets fall back to sweep-cadence REST. Every membership change is an event (AGENTS tab shows the hot set size). Under governor pressure (§12.10) the hot set itself is a throttle lever — it shrinks before the REST poll does, because WS resubscription is free in tokens.
 7. **REST fallback (WS down, §18.7):** batch-poll `GET /markets/orderbooks` for the hot set as a **governor-classed consumer** (P1, §12.10) — its cadence is the governor's second throttle lever, stamped with the same `At`/staleness rules so gates behave identically regardless of transport.
 8. **Telemetry (all to the bus, rendered in RATE LIMITS + BOOKS):** frames/s in, conflation ratio, dropped-frame count, resnapshot count, gap-repair count, stale-market count, hot-set size, `Latest` read latency (p99).
 
@@ -331,8 +354,8 @@ Every API call in the engine competes for the same Read/Write buckets. Left unar
 | **P0 — survival** | boot reconcile, pre-placement position refresh (I1), order create/cancel/amend, fill/settlement reads | reserved share of each bucket, **never throttled**; if P0 demand alone exceeds the bucket, the engine is over-provisioned → lock trading + banner (I11) |
 | **P1 — books** | REST orderbook fallback polls, snapshot repairs (§12.9) | reserved share; degraded last among non-survival |
 | **P2 — scan** | board sweeper walks, market/status refreshes | scaled by governor (primary throttle surface) |
-| **P3 — research & feeds** | feed observations that need REST (most context feeds are non-Kalshi and free), copilot read-only exchange calls | scaled; first to pause |
-| **P4 — opportunistic** | ad-hoc detail fetches, TUI-driven lookups, copilot discretionary | only with surplus headroom |
+| **P3 — research & feeds** | feed observations that need REST (most context feeds are non-Kalshi and free) | scaled; first to pause |
+| **P4 — opportunistic** | ad-hoc detail fetches, TUI-driven lookups, **copilot read-only exchange calls** + copilot discretionary | only with surplus headroom |
 
 WS-subscribed book data costs zero REST tokens — the governor's standing policy is **prefer WS, throttle REST**: the hot set (§12.9) is the first pressure release, REST polling the second.
 
@@ -381,7 +404,7 @@ The operator console is a first-class deliverable, not a pretty logging aftertho
 - Non-TTY: auto-disable; JSONL + stderr remain the interface (headless/systemd runs). The copilot stays reachable headless via `--ask` and the socket (§17.5).
 - `q` quits the TUI only (engine keeps running); in live mode quitting still requires confirmation ("Trading stays live until you stop the process — quit TUI only? [y]es/[n]o").
 
-**Tabs (Tab or 1–10 to switch; 0 = HELP)**
+**Tabs (Tab cycles; `1`–`9` select tabs 1–9, `0` = HELP, `=`/`+` selects tab 10 — CONSOLE, the copilot surface)**
 
 | # | Tab | Contents (live) |
 |---|---|---|
@@ -398,7 +421,7 @@ The operator console is a first-class deliverable, not a pretty logging aftertho
 | 0 | **HELP** | key bindings, tab map, flag reference |
 
 **Key bindings**
-- `Tab` / `1`–`9`, `0`: switch tab · `↑↓`/`PageUp/PageDown`/mouse wheel: scroll · `/`: filter current tab · `r`: reset view · `F5`: force full refresh · `q`: quit TUI (engine keeps running; double-`q` in live mode = confirm)
+- `Tab` cycles through all tabs · `1`–`9` select tabs 1–9 · `0` = HELP · `=`/`+` selects tab 10 (CONSOLE) · `↑↓`/`PageUp/PageDown`/mouse wheel: scroll · `/`: filter current tab · `r`: reset view · `F5`: force full refresh · `q`: quit TUI (engine keeps running; double-`q` in live mode = confirm)
 - In CONSOLE: type to chat, `Enter` sends, `Esc` cancels a pending action, `Ctrl+C` clears the input line. Side-effecting actions (inject/directive) show a confirm prompt bound to `y`/`n` before anything is emitted.
 
 **What each tab makes visible (and why it matters to the invariants)**
@@ -489,7 +512,7 @@ type DirectivePayload struct { Scope, Action string; Args map[string]any; Reques
 **Example line (`audit/2026-12-14.jsonl`):**
 
 ```json
-{"v":1,"ts":"2026-12-14T02:36:00.000Z","run_id":"r-9f2c1","correlation_id":"c-77aa","agent":"research","type":"research.read","ticker":"KXNFL…NOAKAMARA41-12","payload":{"pass_id":"p-441","model":"google/gemma-4-31b-it","p_raw":0.71,"prompt_hash":"ab12…","context_fingerprint":"weather:WPB|injury:kamara-out"}}
+{"v":1,"ts":"2026-12-14T02:36:00.000Z","run_id":"r-9f2c1","correlation_id":"c-77aa","agent":"research","type":"research.read","ticker":"KXNFL…NOAKAMARA41-12","payload":{"pass_id":"p-441","model":"<models.primary>","p_raw":0.71,"prompt_hash":"ab12…","context_fingerprint":"weather:WPB|injury:kamara-out"}}
 ```
 
 Payload schema versions are recorded at first use; consumer code must tolerate `v` bumps (skip unknown fields, log raw).
@@ -573,7 +596,7 @@ entities:      (entity_id PK, domain, type, canonical_name, created_at, merged_i
 entity_aliases: (alias, domain, entity_id, source)     -- e.g. "A-Kamara" / "Alvin Kamara" / #41 → one id
 ```
 
-- **`entity_id` is engine-canonical and stable:** `{domain}:{type}:{slug}` (e.g. `sports.nfl:player:alvin-kamara`, `sports.nfl:team:NO`, `weather.venue:caesars-superdome`). Provider ids (ESPN athleteId, league playerId) are *aliases*, never the primary key — a feed switch never orphans history.
+- **`entity_id` is engine-canonical and stable:** `{domain}:{type}:{slug}` (e.g. `sports.nfl:player:alvin-kamara`, `sports.nfl:team:no`, `weather:venue:caesars-superdome` — domain prefix per the §16 registry). Provider ids (ESPN athleteId, league playerId) are *aliases*, never the primary key — a feed switch never orphans history.
 - **Type set:** `player`, `team`, `venue`, `league`, `official` (referee/ump), `fixture` (a specific game: `{domain}:fixture:{home}-v-{away}-{date}`).
 - **Resolution rule:** feed observation → alias lookup → if no alias matches, create entity with a provisional canonical name + record the alias; if two entities are later found identical, `merged_into` points the junior at the senior and aliases are re-pointed — **no rows deleted** (I9).
 
@@ -631,7 +654,7 @@ Kalshi's board spans far more than sports. The memory plane and calibration lane
 | `politics` | presidential/primary winners, congress control, state races, policy statements | polls, news, fundraising filings, betting odds | Certified election results |
 | `sports.nfl` | game lines, team totals, player props (rush/receiving yards O/U), season milestones | injury reports, roster moves (benched/traded), venue, weather, pace stats | Official league stats (play-by-play) |
 | `sports.nba` | game winner, player points O/U, playoff series | injury reports, rotations, back-to-backs, venue | Official league stats |
-| `sports.mlb` | game winner, team runs O/U, season totals (e.g. 600 wins) | lineups, pitching matchups, injuries, weather | Official league stats |
+| `sports.mlb` | game winner, team runs O/U, season totals (e.g. a 162-game season O/U ≈ 90.5 wins) | lineups, pitching matchups, injuries, weather | Official league stats |
 | `sports.nhl` | game winner, goals O/U, save props | injuries, goalie starts, schedule | Official league stats |
 | `sports.ncaa` | college game lines, tournament outcomes | injuries, rankings, venue | Official league stats |
 | `sports.soccer` | Liga MX, Eredivisie, Premier: match winner, match/team goals totals | lineups, injuries, xG, standings | League/federation official results |
@@ -654,7 +677,7 @@ The copilot is the operator's direct line into the whole program: it watches eve
 
 ### 17.1 Dormancy (frozen by default)
 
-- At rest the copilot is a bus subscriber + store reader: it accrues **zero** CPU, makes **zero** LLM calls, holds **zero** trading authority. It does not react to events; it only records what it observes (via the same bus the memory plane uses).
+- At rest the copilot is a bus subscriber + store reader: it makes **zero** LLM calls and holds **zero** trading authority; its CPU is limited to a parked subscriber (no timers, no scheduled work). It does not react to events; it only records what it observes (via the same bus the memory plane uses).
 - Wake conditions: an operator request on one of three channels — **TUI CONSOLE tab** (§13), **`kalshi --ask "…"`** one-shot (headless), or the **local socket** JSON API (§17.5). Every wake is logged as `copilot.request`.
 - After the request completes, it returns to dormancy. No follow-ups, no scheduled re-checks, no "I noticed…" messages unless asked.
 
@@ -685,7 +708,7 @@ The copilot is the operator's direct line into the whole program: it watches eve
 
 1. **TUI CONSOLE tab** — chat line + streaming answer; actions render as confirm prompts (`y`/`n`) before emission; full session history in the tab and in `copilot_actions`.
 2. **Headless one-shot** — `kalshi --ask "what's my exposure and top 3 risks?"` prints the JSON/answer and exits; side-effecting classes require `--allow-copilot-inject`/`--allow-copilot-directives` and explicit flags, never implied.
-3. **Local socket** — Unix socket (default `~/.kalshi/copilot.sock`), JSON lines: `{request}` → `{response}`; enables an external chat client or operator tooling to reach the copilot without a terminal. Socket binds loopback only; in live mode it requires `--allow-copilot-socket`.
+3. **Local socket** — Unix socket (default `~/.kalshi/copilot.sock`), JSON lines: `{request}` → `{response}`; enables an external chat client or operator tooling to reach the copilot without a terminal. Socket binds loopback only; in live mode it requires `--allow-copilot-socket`. **Non-TUI confirmation wire-protocol (G21):** side-effecting classes are two-message — the server emits `directive.propose {request_id, action, effective:false}` and applies only after the client replies `directive.affirm {request_id}` (`Effective=true`); a read query never implies consent. Headless `--ask`: side-effecting classes additionally require `--allow-copilot-inject` / `--allow-copilot-directives` AND the tool prints the proposed action and requires a separate `--confirm <action_id>` re-run to affirm — a single-shot `--ask` can never affirm itself.
 
 ### 17.6 Answers are grounded & honest
 
@@ -738,11 +761,14 @@ Credentials are read only from these vars / `--key-*` flags / config `credential
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--max-daily-loss` | `5.00` | daily exposure cap ($) — day = UTC calendar day |
+| `--max-daily-exposure` | `5.00` | daily **exposure** cap ($) — day = UTC calendar day (renamed from `--max-daily-loss`; the name now means what it says, below) |
+| `--max-daily-loss` | `3.00` | **realized-loss drawdown stop** ($) — locks trading for the UTC day when `realized_loss_today` reaches it (gate 6); the name means a loss stop, not an exposure cap (F15) |
 | `--market-cap-contracts` | `3` | per-market held-contract cap — **hard floor: effective = min(config, 3)** unless `--cap-override --ack-risk` (I1 floor, non-negotiable by config alone) |
 | `--market-cap-dollars` | `3.00` | per-market $ ceiling; effective per-market cap = `min(dollar_ceiling ÷ price, contract_ceiling)` — min wins, stated |
 | `--series-cap-dollars` | `3.00` | per-series/event $ ceiling — all strike ladders of one game share it (I6/B5) |
 | `--equity-fraction-cap` | `0.15` | max fraction of equity in one order (§9) |
+| `--max-resting-orders` | `10` | resting-order budget for gate 6 (v1 prod parity; adds to the capital caps) |
+| `--ack-exit-loss` | off | operator acknowledgment permitting an exit that realized beyond `--exit-max-loss` (DecideExit E3 escape, F9) |
 | `--exit-max-loss` | `1.00` | per-position $ floor on a single exit (DecideExit E3) — one exit never dumps a position past this |
 | `--exit-cross-max-spread` | `3` | marketable exit price may not cross more than N× the current spread from mid (DecideExit E2) |
 | `--risk-file` | `~/.kalshi/data/risk_state.json` | durable ledger path (engine-owned single writer, §18.6) |
@@ -753,9 +779,11 @@ Credentials are read only from these vars / `--key-*` flags / config `credential
 |---|---|---|
 | `--min-edge-cents` | `2` | minimum net edge after fees (gate 5) |
 | `--min-calibration-n` | `20` | min samples before a lane may trade (gate 3) |
-| `--brier-freeze` | `0.25` | lane freeze threshold (I2) |
+| `--ece-freeze` | `0.15` | lane freeze threshold on ECE — the calibration measure (I2/G22) |
+| `--brier-freeze` | `0.25` | lane freeze threshold on Brier **relative to the domain baseline** (never freezes honest 50/50 lanes, G22) |
 | `--anti-martingale-cents` | `5` | adverse-move deny threshold (I6) |
-| `--exit-mode` | `sweep` | `sweep` (take-profit + dead-money on) or `hold` |
+| `--reentry-min-age` | `10m` | minimum age of a fresh research pass before adverse-move re-entry is allowed; re-entry also requires a changed context fingerprint vs the pass that placed the last fill (I6/G19) |
+| `--exit-strategy` | `sweep` | `sweep` (take-profit + dead-money on) or `tp-only`; **no mode disables lifecycle exits (I5)** — adverse-stop stays on in every mode; `hold` is removed (it reinstated the exact I5 violation) |
 | `--position-refresh` | `5000` ms | synchronous position refresh before placement (I1) |
 
 **Books & streaming (§12.9)**
@@ -805,6 +833,7 @@ Credentials are read only from these vars / `--key-*` flags / config `credential
 | `--audit-dir` | `~/.kalshi/logs/audit` | JSONL stream dir |
 | `--rebuild-index` | off | rebuild HNSW from `memory.db` (or audit JSONL if db lost) then exit |
 | `--headless` | auto | force TUI off (auto when non-TTY) |
+| `--read-only-stores` | off | boot read planes + stores without the trading path (for `--ask`/observers); reconcile runs read-only — never triggers placement machinery |
 | `--sweep-interval` | `60` s | sweeper base cadence (governor-scaled, §12.10) |
 
 ### 18.4 Config file — data-driven registries
@@ -861,7 +890,7 @@ Everything domain-shaped lives in the config file, not code (§16). Shape (abrid
   |---|---|---|
   | `risk_state.json` | **engine only (single writer)** | sweeper/copilot: read-only or not at all — never open for write, never boot-reconcile (a sweeper-side network blip must never lock trading) |
   | `memory.db` | memory plane (multi-writer safe — SQLite WAL) | engine / sweeper / copilot connect freely |
-  | `schema.json` | sweeper (atomic replace) | engine reads; reload via `proxySchemaReload` |
+  | `schema.json` | sweeper (atomic replace) | engine watches mtime → `schema.reload` bus event (v2 name; no v1-named shim) |
   | `calibration.json` | engine | read-only elsewhere |
   Every process holds watcher/reader handles for stores it does not own and **never atomic-renames another owner's file** — this kills the §7 atomic-rename clobber that would otherwise re-introduce I1 as a cross-process race.
 - Headless: TUI auto-off on non-TTY/systemd; stderr + JSONL remain the operator interface; the copilot stays reachable via `--ask`/socket.
@@ -923,14 +952,14 @@ Rule zero: **fail safe on the write path, degrade gracefully on the read path, n
 | Phase | Deliverable | Exit criteria |
 |---|---|---|
 | M0 | Skeleton: types + exchange contract + audit + event schema | Boot against demo API: schema validation passes, endpoint-cost table built, auth/signing round-trip OK |
-| M1 | Read plane: sweep, WS books + §12.9 book hub, §12.10 governor | scale validation (6M-book walk, live books) runs against **prod read-only** — the read plane observes prod freely (no money, no writes); demo soak covers everything else. §12.9 acceptance tests pass (load soak, gap injection, WS-kill, staleness); §12.10 governor tests pass (squeeze ladder, starvation probe, hysteresis, recovery ramp) |
+| M1 | Read plane: sweep, WS books + §12.9 book hub, §12.10 governor | scale validation (6M-book walk, live books) runs against **prod read-only** — the read plane observes prod freely (no money, no writes); demo soak covers everything else. §12.9 acceptance tests pass (load soak, gap injection, WS-kill, staleness); §12.10 governor tests pass (squeeze ladder, starvation probe, hysteresis, recovery ramp) | The 6M-book walk is **batched**: ~6.2M books via `GET /markets` pages + `GET /markets/orderbooks` at batch 100 ≈ 62k batch calls ≈ 620k tokens ≈ 52 min at the Basic 200 tok/s, governor-classed P2 — never 6M individual `GET /markets/{ticker}` fetches (≈ 83 h at 20 req/s) (G24) |
 | M2 | Research: LLM stack + context | Structured signals with pass IDs |
 | M2b | Memory plane: stores, embed agent, point-in-time queries, analog inference, §15.7 entity schema | Full-pipe capture verified on demo markets; no-lookahead test + §15.7.4 entity tests pass; analog query returns settled analogs + base rates |
 | M2c | Copilot: CONSOLE chat, `--ask`, socket, inform/inject/directive, gate-integrity test | All §17.7 acceptance tests pass on demo (dormancy, read-only, injection, gate-integrity, audit) |
 | M3 | Decision plane: pipeline + risk ledger | Pure `Decide` unit tests; restart drill passes; §18.7 fault-injection suite green |
-| M4 | Write plane: execution + lifecycle | **pre-M4 spike:** enumerate `/account/endpoint_costs` on demo and prod(read-only) to confirm the V2 event-order family exists on demo; if demo lacks it, M4 write acceptance runs prod **read-only** + paper fills (no real orders). Paper fills, exits fire through `DecideExit` (§6.1, incl. E2/E3 acceptance), anti-martingale blocks; `DecideExit` included in the determinism hash; degradation ladder verified in dry-run |
+| M4 | Write plane: execution + lifecycle | **pre-M4 spike:** enumerate `/account/endpoint_costs` on demo and prod(read-only) to confirm the V2 event-order family exists on demo; if demo lacks it, M4 write acceptance runs prod **read-only** + paper fills (no real orders). Paper fills, exits fire through `DecideExit` (§6.1, incl. E2/E3 acceptance), anti-martingale blocks; `DecideExit` included in the determinism hash; degradation ladder verified in dry-run. As of late Nov 2026 demo **does** expose the V2 event-order family, so the spike is expected to pass; the M6 canary remains the final write-path proof either way (G23) |
 | M5 | Calibration live on paper | Freeze rule triggers on a deliberately bad lane; memory-seeded priors appear for new domains |
-| M6 | Release: replay + soak + small live | Replay of v1 24h CSV blocks both killer trades; 48h demo soak (incl. copilot dormancy soak + governor choke soak); then small live |
+| M6 | Release: replay + soak + small live | Replay of v1 24h CSV blocks both killer trades; 48h demo soak (incl. copilot dormancy soak + governor choke soak); then **small live opens with a single 1-contract canary order per side** on the deepest market to (a) fit the fee formula (§9/G18) and (b) verify the V2 order round-trip + outcome-unknown protocol (§12.5) on a real fill — strategy orders only after the fit + reconcile check |
 
 Each tab lands with the plane it renders: OVERVIEW/BANK/BOOKS from M1, AGENTS/TRADES from M2–M4, RATE LIMITS from M1, MEMORY from M2b, CONSOLE from M2c, CALIBRATION from M5. The console is exercised in every phase's acceptance run, so the operator is trained before real money is on.
 
