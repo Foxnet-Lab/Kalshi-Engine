@@ -1,7 +1,7 @@
 # Kalshi Engine v2 — Ground-Up Rebuild Specification
 
 **Date:** 2026-12-14
-**Status:** v1.3 — decisions locked (Go single binary · spec lives here · paper-first sequencing)
+**Status:** v1.4 — decisions locked (Go single binary · spec lives here · paper-first sequencing); exchange contract made normative per current Kalshi docs (checked 2026-12-14)
 **Target codebase:** new `kalshi-v2` module (engine source to live under `Foxnet-Lab`; this file is its spec)
 
 ## 1. Mandate
@@ -188,12 +188,74 @@ Every fill opens a `Position` with three exit paths, plus settle:
 
 Every lifecycle transition (open, add, exit reason, settle) is emitted to the bus so memory records the full trade path per market.
 
-## 12. Exchange contract (`exchange/client.go`)
+## 12. Exchange contract (`exchange/client.go`) — normative
 
-- Typed wrappers for: `markets`, `markets/orderbooks`, `markets/{t}`, `portfolio/positions` (market-level), `portfolio/orders`, `portfolio/fills`, `portfolio/settlements`, `portfolio/balance`, order POST/DELETE, WS `orderbook_delta` + `fills`.
-- **Response schema validation at boot against a live snapshot** — v1 assumed `settled_amount` existed and logged `amt=0` forever. No assumed fields; every field used is asserted present once at startup.
-- Shared token bucket (Basic tier ≈ 20 req/s), 429 backoff (worked — keep).
-- **Rate-limit telemetry:** the token bucket and every HTTP/WS call publish a structured event to the bus — tokens available/capacity, refill rate, req/s (instant + 1m avg), per-endpoint counters, 429s, backoff sleeps, WS reconnect/backoff. This feeds the RATE LIMITS tab (§13); the operator sees budget pressure before it becomes a silent research freeze.
+Ground truth is the live API: `https://docs.kalshi.com` (verified 2026-12-14). The client implements exactly this; anything not listed must be verified against a live snapshot or the OpenAPI before use. v1's `settled_amount` lesson is encoded in §12.6: **no field is assumed — every field the engine reads is asserted present at boot.**
+
+### 12.1 Hosts
+
+| Env | REST base (paths under `/trade-api/v2`) | WebSocket |
+|---|---|---|
+| prod | `https://api.elections.kalshi.com` | `wss://external-api-ws.kalshi.com/trade-api/ws/v2` (legacy mirror `wss://api.elections.kalshi.com/trade-api/ws/v2` remains supported) |
+| demo | `https://demo-api.kalshi.co` | `wss://demo-api.kalshi.co/trade-api/ws/v2` |
+
+The demo REST prefix is validated at boot (§12.6) — never assume prod and demo shapes are identical.
+
+### 12.2 Authentication & signing
+
+- Keys are asymmetric. Every request (and the WS handshake) carries `KALSHI-ACCESS-KEY` (key id), `KALSHI-ACCESS-TIMESTAMP` (unix ms), `KALSHI-ACCESS-SIGNATURE`.
+- Pre-sign text: `{timestamp_ms}{METHOD}{path_without_query}` — **strip `?…` before signing**. Sign base64: **Ed25519 (PKCS#8, recommended)** signs the text directly; **RSA-PSS SHA-256** is the fallback. Key type is detected from the parsed key, never from the PEM header.
+- Clock tolerance is ±30 s → NTP-synced clock, and a 401 `header_timestamp_expired` means re-sync, not retry.
+- WS handshake signs `{ts}GET/trade-api/ws/v2`.
+
+### 12.3 Rate limits — token buckets, not req/s
+
+- Two independent token buckets: **Read** and **Write** (REST + WS draw on the same buckets). Most requests cost 10 tokens; sustained rate = tier budget ÷ cost. **Authoritative cost list: `GET /account/endpoint_costs`** — fetched at boot and used to build the client's cost table (schedule against tokens, not requests).
+- Tiers (read/write tokens per second): Basic 200/100 · Advanced 300/300 · Expert 600/600 · Premier 1200/1200 · Paragon 2400/2400 · Prime 4800/4800 · Prestige 12000/9600.
+- Burst: buckets hold 3 s of budget (Basic/Advanced Read and Write above Basic) or 1 s (Basic Write, high-tier Read). Idle time banks up to capacity: Basic ≈ 60 reads / 10 writes per burst, then the refill rate.
+- Responses carry `X-RateLimit-Limit / -Remaining / -Reset / -Cost` → update the in-client ledger per bucket (feeds the RATE LIMITS tab). A 429 is `{"error":{"code":"too_many_requests","message":"too many requests"}}` with **no `Retry-After`** → exponential backoff + jitter; no cooldown penalty beyond the bucket.
+- **Batch = per-item cost** (25 orders = 250 tokens) and the whole batch must fit the bucket at once.
+
+### 12.4 Endpoint map (all under `/trade-api/v2`)
+
+| Purpose | Call | Cost (default) |
+|---|---|---|
+| List/search markets | `GET /markets` | 10 |
+| Market detail + status | `GET /markets/{ticker}` | 10 |
+| Order books (batch / single) | `GET /markets/orderbooks` · `GET /markets/{ticker}/orderbook` | 10 |
+| Balance | `GET /portfolio/balance` | 10 |
+| Positions (market-level) | `GET /portfolio/positions` | 10 |
+| Orders list | `GET /portfolio/orders` | 10 |
+| Single order | `GET /portfolio/orders/{order_id}` | 2 |
+| Fills | `GET /portfolio/fills` | 10 |
+| Settlements | `GET /portfolio/settlements` | 10 |
+| **Create order (V2)** | `POST /portfolio/events/orders` | 10 |
+| **Batch create (V2)** | `POST /portfolio/events/orders/batched` | 10/order |
+| **Cancel / amend / decrease (V2)** | event-order family under `/portfolio/events/orders` — exact paths confirmed from `endpoint_costs`/OpenAPI at build | verify at boot |
+| Endpoint costs | `GET /account/endpoint_costs` | 10 |
+
+**Legacy `/portfolio/orders` mutation endpoints return `410 Gone` (`deprecated_v1_order_endpoint`) — the client must never call them.**
+
+### 12.5 Order semantics (V2)
+
+- Create returns **201 = accepted, not filled** — check `remaining_count`; track state via `GET /portfolio/orders/{order_id}` (2 tokens) or the `user_orders` WS channel (async: the write response is the only immediate result).
+- Prices are **fixed-point dollar strings** (e.g. `"0.5000"`), single book per order: bid (YES) or ask (NO) side.
+
+### 12.6 Boot-time response contract validation
+
+- One snapshot fetch per endpoint group at boot; **assert every field the engine reads** — markets shape, positions (market ticker/count/exposure), fills, settlement revenue, balance, create-order `remaining_count`, sample rate-limit headers. Missing/renamed field → hard fail naming the field path and expected type; never silent-zero (v1 `amt=0`).
+- Unknown fields are tolerated by decoders; the required-field list lives in one explicit place.
+
+### 12.7 WebSocket
+
+- One authenticated connection; subscribe: `{"id":1,"cmd":"subscribe","params":{"channels":[…],"market_tickers":[…]}}`.
+- Channels — private: `orderbook_delta`, `fill`, `market_positions`, `user_orders`, `communications`, `order_group_updates`; public (auth'd session, no extra check): `ticker`, `trade`, `market_lifecycle_v2`, `multivariate_market_lifecycle`, `cover_market_lifecycle`.
+- `orderbook_delta`: `orderbook_snapshot` first (apply as replacement), then incremental deltas; `seq` counts per subscription; exchange `clock` orders updates across connections; `update_subscription` (`add_markets` / `delete_markets` / `get_snapshot`) reconfigures live.
+- Reconnect: exponential backoff + jitter → resubscribe all channels → **re-apply snapshots before trusting deltas**; every transition emits `ws.state` (RATE LIMITS + AGENTS tabs).
+
+### 12.8 Telemetry
+
+Every call publishes a `ratelimit` event: bucket, tokens available/capacity, refill, cost, endpoint, status code, backoff ms. Every WS transition publishes `ws.state`. No call is silent — the RATE LIMITS tab renders this (§13).
 
 ## 13. Operator console — multitab TUI (`tui/tui.go`, lipgloss)
 
@@ -212,7 +274,7 @@ The operator console is a first-class deliverable, not a pretty logging aftertho
 | # | Tab | Contents (live) |
 |---|---|---|
 | 1 | **OVERVIEW** | equity, balance, portfolio value; exposure used / day cap (bar); risk-lock status + reason; per-lane calibration coverage; underwriter budget used this hour; open / filled / settled / pulled counts; P/L (realized, unrealized, fees); uptime, run_id, UTC clock, dry-run badge |
-| 2 | **RATE LIMITS** | token bucket level bar (Basic ≈ 20 req/s); instant + 1m avg req/s; per-endpoint request counters; 429 + backoff events; WS connection state (connected/reconnecting, next retry, backoff multiplier); quota headroom estimate |
+| 2 | **RATE LIMITS** | Read/Write token-bucket bars (tokens available / capacity, refill rate, burst headroom — §12.3); instant + 1m avg req/s; per-endpoint cost + counter table (from `/account/endpoint_costs`); 429 + backoff events; WS connection state (connected/reconnecting, next retry, backoff multiplier); quota headroom estimate |
 | 3 | **AGENTS** | *all agent communications* in per-agent panes: RESEARCH (context → prompts → raw reads), VERIFIER (level/conf), COMMUNICATOR (probability JSON), UNDERWRITER (verdicts incl. veto taxonomy + reason), EXECUTOR (gate-by-gate decisions, skips with reasons), SWEEPER (pass progress, class counts), SETTLE (outcomes), FEEDS (observations), EMBEDDER (captures + inferences), COPILOT (requests/actions/audit trail). Color-per-agent, newest-first, filterable by correlation_id |
 | 4 | **BANK** | live ledger: balance, portfolio value, equity, session-start anchor, realized/unrealized P/L, fees; positions table (ticker, side, count, entry, mark, P/L); warnings when equity < threshold |
 | 5 | **BOOKS** | live orderbooks: ticker, yes_bid / yes_ask, no_bid / no_ask, spread, depth, mid, schema class, freshness age; sortable (spread, depth, class) and filterable (/ [filter]); stale books flagged |
@@ -228,7 +290,7 @@ The operator console is a first-class deliverable, not a pretty logging aftertho
 - In CONSOLE: type to chat, `Enter` sends, `Esc` cancels a pending action, `Ctrl+C` clears the input line. Side-effecting actions (inject/directive) show a confirm prompt bound to `y`/`n` before anything is emitted.
 
 **What each tab makes visible (and why it matters to the invariants)**
-- RATE LIMITS → proves research never silently froze on quota (I4-adjacent).
+- RATE LIMITS → token pressure per bucket (read/write) visible before research silently freezes on quota (I4-adjacent).
 - AGENTS → the full communication trail on one screen; the "underwriter froze trading" failure (I4) would be visible in real time as a wall of vetoes.
 - BANK → honest equity P/L on screen, not cash-vs-cash confusion from v1's ledger bugs.
 - TRADES → every placed/pulled order with its reason; the NOAKAMARA stack (I1) becomes visible the moment the first re-arm lands.
@@ -471,7 +533,7 @@ The copilot is the operator's direct line into the whole program: it watches eve
 
 | Phase | Deliverable | Exit criteria |
 |---|---|---|
-| M0 | Skeleton: types + exchange contract + audit + event schema | Boot against demo API, schema validation passes |
+| M0 | Skeleton: types + exchange contract + audit + event schema | Boot against demo API: schema validation passes, endpoint-cost table built, auth/signing round-trip OK |
 | M1 | Read plane: sweep, WS books, feeds | 6M-book walk, live books, classified schema |
 | M2 | Research: LLM stack + context | Structured signals with pass IDs |
 | M2b | Memory plane: stores, embed agent, point-in-time queries, analog inference | Full-pipe capture verified on demo markets; no-lookahead test passes; analog query returns settled analogs + base rates |
