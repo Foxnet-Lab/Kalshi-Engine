@@ -1,8 +1,8 @@
 // Package exchange is the ONLY net I/O in the engine (write plane, §12): one
 // signed REST client + WS. Implements the normative contract §12: Ed25519
-// (PKCS#8) / RSA-PSS SHA-256 signing with query-stripping, token-bucket aware
-// calls gated by the governor (stub here), and §12.6 boot-time response-contract
-// validation with the documented empty-group policy.
+// (PKCS#8) / RSA-PSS SHA-256 signing with query-stripping, token-bucket calls
+// gated by the governor (§12.10 M0 scope), §12.8 ratelimit telemetry, and
+// §12.6 boot-time response-contract validation with the empty-group policy.
 package exchange
 
 import (
@@ -22,11 +22,25 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
 	"golang.org/x/crypto/ssh"
+
+	"kalshi-v2/internal/domain"
 )
+
+// ErrClockSkew marks a 401 header_timestamp_expired (§12.2): re-sync the clock
+// (NTP), never blind-retry. The app locks trading on ex.auth (§18.7).
+var ErrClockSkew = errors.New("exchange clock skew: 401 header_timestamp_expired — re-sync NTP, not retry")
+
+// Publisher is the audit-bus surface the client needs for §12.8 telemetry
+// ("no call is silent"). audit.Bus satisfies it; nil = telemetry disabled
+// (fixture tests).
+type Publisher interface {
+	Publishf(agent string, et domain.EventType, ticker, corr string, payload any) error
+}
 
 // Config mirrors §18.3 identity/safety flags.
 type Config struct {
@@ -41,8 +55,10 @@ type Client struct {
 	cfg         Config
 	priv        any // ed25519.PrivateKey or *rsa.PrivateKey — detected, never from PEM header
 	hc          *http.Client
-	costs       map[string]int // endpoint "METHOD /trade-api/v2/path" -> token cost
+	costs       map[string]int // endpoint "METHOD /trade-api/v2/path" -> token cost (templates allowed)
 	defaultCost int            // response default_cost; documented 10 fallback (§12.4)
+	gov         *Governor      // §12.10 — every call acquires tokens; nil = fixture/test mode
+	pub         Publisher      // §12.8 telemetry; nil = disabled
 }
 
 func New(cfg Config) (*Client, error) {
@@ -59,13 +75,29 @@ func New(cfg Config) (*Client, error) {
 		hc:          &http.Client{Timeout: cfg.Timeout},
 		costs:       map[string]int{},
 		defaultCost: 10, // §12.4 documented default; superseded by endpoint_costs at boot
+		gov:         NewBasicGovernor(),
 	}, nil
 }
 
-// loadKey parses the PEM (PKCS#8 or — the common production case — OpenSSH
-// format) and detects the key type from the decoded key itself, never from the
-// PEM header (§12.2). OpenSSH keys ride `-----BEGIN OPENSSH PRIVATE KEY-----`.
+// SetPublisher wires the audit bus for §12.8 ratelimit telemetry.
+func (c *Client) SetPublisher(p Publisher) { c.pub = p }
+
+// Governor exposes the token governor (app wiring / RATE LIMITS tab).
+func (c *Client) Governor() *Governor { return c.gov }
+
+// loadKey parses the PEM (PKCS#8, PKCS#1 RSA, or OpenSSH format) and detects
+// the key type from the decoded key itself, never from the PEM header (§12.2).
+// §18.5: the key file must be 0600 — group/other access is a boot hard-fail.
+// Passphrase-protected OpenSSH keys: KALSHI_KEY_PASSPHRASE env (§18.2 — creds
+// from env/flags only, never a deploy script).
 func loadKey(path string) (any, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, fmt.Errorf("stat key: %w", err)
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		return nil, fmt.Errorf("key file %s has mode %04o — must be 0600 (§18.5)", path, info.Mode().Perm())
+	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("read key: %w", err)
@@ -75,10 +107,15 @@ func loadKey(path string) (any, error) {
 		return nil, errors.New("no PEM block in key file")
 	}
 	if block.Type == "OPENSSH PRIVATE KEY" {
-		// ParseRawPrivateKey takes the WHOLE PEM file (it does its own decode);
-		// ParseRawPrivateKey handles the OpenSSH wrapper (v1's loader uses this
-		// exact call). Passphrased keys are a TODO — the prod key is plaintext.
 		k, err := ssh.ParseRawPrivateKey(raw)
+		var missing *ssh.PassphraseMissingError
+		if errors.As(err, &missing) {
+			pass := os.Getenv("KALSHI_KEY_PASSPHRASE")
+			if pass == "" {
+				return nil, fmt.Errorf("key is passphrase-protected: set KALSHI_KEY_PASSPHRASE (§18.2)")
+			}
+			k, err = ssh.ParseRawPrivateKeyWithPassphrase(raw, []byte(pass))
+		}
 		if err != nil {
 			return nil, fmt.Errorf("parse OpenSSH key: %w", err)
 		}
@@ -107,8 +144,7 @@ func loadKey(path string) (any, error) {
 	return nil, errors.New("unable to parse private key (Ed25519 PKCS#8/RSA PSS, or OpenSSH format)")
 }
 
-// sign builds the base64 signature over {ts}{METHOD}{path_without_query} (§12.2):
-// pre-sign text strips '?…' BEFORE signing.
+// sign builds the base64 signature over {ts}{METHOD}{path_without_query} (§12.2).
 func sign(ts, method, path string, priv any) (string, error) {
 	msg := []byte(ts + method + path)
 	switch k := priv.(type) {
@@ -138,27 +174,44 @@ func stripQuery(u *url.URL) string {
 	return p
 }
 
-// authedGet performs one signed GET. Token acquisition routes through the
-// governor (§12.10) — a stub here for M0; the caller (app) owns governor wiring.
-// §12.8 "no call is silent": callers should publish a ratelimit event; the
-// client holds no bus handle yet (M0 TODO, listed in docs/CODE-M0.md).
+// authedGet performs one signed GET through the governor (§12.10), publishing
+// a ratelimit event per call (§12.8 — no call is silent).
 func (c *Client) authedGet(ctx context.Context, path string, params url.Values) ([]byte, error) {
+	body, _, err := c.get(ctx, path, params)
+	return body, err
+}
+
+// get is authedGet with response headers (boot rate-limit-header validation).
+func (c *Client) get(ctx context.Context, path string, params url.Values) ([]byte, http.Header, error) {
 	full := strings.TrimSuffix(c.cfg.BaseURL, "/") + path
 	if len(params) > 0 {
 		full += "?" + params.Encode()
 	}
 	u, err := url.Parse(full)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
+
+	// §12.10: token acquisition BEFORE the request. Boot/contract calls are
+	// survival-class (P0). Bucket: balance has its own dedicated bucket (§12.4)
+	// — modeled as read here at M0; per-bucket modeling lands with M1 wiring.
+	cost := c.Cost("GET", u.Path)
+	var waited time.Duration
+	if c.gov != nil {
+		waited, err = c.gov.Acquire(ctx, P0, false, cost)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+
 	ts := fmt.Sprintf("%d", time.Now().UnixMilli())
 	sig, err := sign(ts, "GET", stripQuery(u), c.priv)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	req, err := http.NewRequestWithContext(ctx, "GET", full, nil)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	req.Header.Set("KALSHI-ACCESS-KEY", c.cfg.KeyID)
 	req.Header.Set("KALSHI-ACCESS-SIGNATURE", sig)
@@ -166,22 +219,58 @@ func (c *Client) authedGet(ctx context.Context, path string, params url.Values) 
 
 	resp, err := c.hc.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
+
+	// §12.8 telemetry: bucket state + rate-limit headers + status + governor wait.
+	c.publishRateLimit(u.Path, resp.Header, resp.StatusCode, cost, waited)
+
 	if resp.StatusCode == http.StatusUnauthorized {
-		// §18.7 ex.auth: 401/403 → lock trading; header_timestamp_expired → re-sync clock,
-		// never retry. M0: surface it; the app wires the lock.
-		return nil, fmt.Errorf("GET %s: 401 %s", path, clip(body, 200))
+		// §12.2/§18.7 ex.auth: header_timestamp_expired → re-sync, never retry.
+		var e struct {
+			Error struct {
+				Code string `json:"code"`
+			} `json:"error"`
+		}
+		_ = json.Unmarshal(body, &e)
+		if e.Error.Code == "header_timestamp_expired" {
+			return nil, resp.Header, fmt.Errorf("%w (GET %s)", ErrClockSkew, path)
+		}
+		return nil, resp.Header, fmt.Errorf("GET %s: 401 %s", path, clip(body, 200))
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("GET %s: %d %s", path, resp.StatusCode, clip(body, 200))
+		return nil, resp.Header, fmt.Errorf("GET %s: %d %s", path, resp.StatusCode, clip(body, 200))
 	}
-	return body, nil
+	return body, resp.Header, nil
+}
+
+// publishRateLimit emits the §12.8 ratelimit event (nil publisher = disabled).
+func (c *Client) publishRateLimit(path string, h http.Header, status, cost int, waited time.Duration) {
+	if c.pub == nil {
+		return
+	}
+	bucket := "read"
+	if strings.HasSuffix(path, "/portfolio/balance") {
+		bucket = "balance" // dedicated bucket (§12.4)
+	}
+	tokens, _ := strconv.ParseFloat(h.Get("X-RateLimit-Remaining"), 64)
+	var refill float64
+	if c.gov != nil {
+		_, _, refill = c.gov.Stats(false)
+	}
+	_ = c.pub.Publishf("exchange", domain.EvRateLimit, "", "", domain.RateLimitPayload{
+		Bucket:     bucket,
+		Tokens:     tokens,
+		Refill:     refill,
+		Endpoint:   path,
+		StatusCode: status,
+		BackoffMS:  waited.Milliseconds(),
+	})
 }
 
 func clip(b []byte, n int) string {
@@ -197,8 +286,6 @@ func clip(b []byte, n int) string {
 // FetchEndpointCosts builds the per-endpoint cost table from the authoritative
 // /account/endpoint_costs — RESPONSE SHAPE (docs: List Non-Default Endpoint
 // Costs): {"default_cost": N, "endpoint_costs": [{"method","path","cost"}]}.
-// default_cost is the engine's fallback for endpoints not enumerated (§12.4's
-// documented 10 becomes the fallback only if the response omits default_cost).
 // Missing BOTH keys is a hard fail — no silent table (B2).
 type endpointCostsResp struct {
 	DefaultCost   *int `json:"default_cost"`
@@ -234,14 +321,50 @@ func (c *Client) FetchEndpointCosts(ctx context.Context) error {
 	return nil
 }
 
-// Cost returns the token cost for an endpoint: enumerated cost, else default_cost
-// (from the response, else the §12.4 documented 10) — never silently 10 for an
-// endpoint the response DOES enumerate (that's what default_cost is for).
+// Cost returns the token cost for a CONCRETE endpoint path: exact match first,
+// then template match — the table keys are path templates like
+// /portfolio/orders/{order_id}, so a concrete /portfolio/orders/abc-123 must
+// resolve to the template's cost, never silently to default_cost.
 func (c *Client) Cost(method, path string) int {
-	if v, ok := c.costs[strings.ToUpper(method)+" "+path]; ok {
+	method = strings.ToUpper(method)
+	if i := strings.IndexByte(path, '?'); i >= 0 {
+		path = path[:i]
+	}
+	if v, ok := c.costs[method+" "+path]; ok {
 		return v
 	}
+	for key, v := range c.costs {
+		sp := strings.SplitN(key, " ", 2)
+		if len(sp) != 2 || sp[0] != method {
+			continue
+		}
+		if matchTemplate(sp[1], path) {
+			return v
+		}
+	}
 	return c.defaultCost
+}
+
+// matchTemplate matches a concrete path against a /a/{param}/b template
+// (segment-wise; {param} matches exactly one non-empty segment).
+func matchTemplate(tmpl, path string) bool {
+	ts := strings.Split(strings.Trim(tmpl, "/"), "/")
+	ps := strings.Split(strings.Trim(path, "/"), "/")
+	if len(ts) != len(ps) {
+		return false
+	}
+	for i, seg := range ts {
+		if strings.HasPrefix(seg, "{") && strings.HasSuffix(seg, "}") {
+			if ps[i] == "" {
+				return false
+			}
+			continue
+		}
+		if seg != ps[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // DefaultCost exposes the current fallback (report + RATE LIMITS tab).
@@ -255,26 +378,26 @@ func (c *Client) Costs() map[string]int { return c.costs }
 // ContractCheck is one checked field: if absent/mistyped, boot hard-fails so a
 // renamed exchange field can never silently-zero (v1 `settled_amount` lesson).
 type ContractCheck struct {
-	Group string // markets | positions | fills | settlements | balance | orders | orderbooks
+	Group string // markets | positions | fills | settlements | balance | orders
 	Path  string // "balance_dollars" (flat) or "markets[0].ticker" (first-element)
 	Kind  string // string | float | int | bool | present
 }
 
 // ValidateContract fetches one snapshot per endpoint group and asserts every
-// field the engine reads exists with the expected shape. Missing/renamed field
-// => error naming the group+path+kind; never silent-zero.
+// field the engine reads exists with the expected shape.
 //
-// Empty-group policy (§12.6): a FRESH demo account has empty market_positions /
-// settlements / orders, so [0] assertions can never pass there. Such checks are
-// DEFERRED (returned in the deferred list), not failed — array presence is still
-// asserted, and field asserts resume automatically at a later boot once the
-// group is non-empty.
+// Empty-group policy (§12.6/B3): a FRESH account has empty market_positions /
+// settlements / orders / fills, so [0] assertions can never pass there. Such
+// checks are DEFERRED (returned in the deferred list), not failed — array
+// presence is still asserted, and field asserts resume at a later boot.
 func (c *Client) ValidateContract(ctx context.Context) (deferred []string, err error) {
 	checks := []ContractCheck{
 		{Group: "markets", Path: "markets[0].ticker", Kind: "string"},
 		{Group: "markets", Path: "markets[0].status", Kind: "string"},
 		{Group: "positions", Path: "market_positions[0].ticker", Kind: "string"},
 		{Group: "positions", Path: "market_positions[0].position_fp", Kind: "string"},
+		{Group: "fills", Path: "fills[0].trade_id", Kind: "string"},
+		{Group: "fills", Path: "fills[0].ticker", Kind: "string"},
 		{Group: "settlements", Path: "settlements[0].ticker", Kind: "string"},
 		{Group: "settlements", Path: "settlements[0].value_dollars", Kind: "string"},
 		{Group: "balance", Path: "balance_dollars", Kind: "string"},
@@ -293,11 +416,25 @@ func (c *Client) ValidateContract(ctx context.Context) (deferred []string, err e
 	return deferred, nil
 }
 
+// ValidateRateLimitHeaders (§12.6: sample rate-limit headers at boot). The
+// balance endpoint has a dedicated bucket and always describes it in headers;
+// publicly-cacheable market data may carry none (docs), so balance is the
+// probe. Missing X-RateLimit-Limit => hard fail (contract drift).
+func (c *Client) ValidateRateLimitHeaders(ctx context.Context) error {
+	_, h, err := c.get(ctx, "/trade-api/v2/portfolio/balance", nil)
+	if err != nil {
+		return fmt.Errorf("rate-limit header probe: %w", err)
+	}
+	if h.Get("X-RateLimit-Limit") == "" {
+		return fmt.Errorf("rate-limit header probe: X-RateLimit-Limit absent on /portfolio/balance — contract drift (§12.6)")
+	}
+	return nil
+}
+
 // check fetches the group snapshot and resolves path:
 //
-//	flat ("balance_dollars")            -> assert leaf kind on the object
-//	nested ("markets[0].ticker")        -> outer key is an array; take [0],
-//	                                       assert the leaf field's kind.
+//	flat ("balance_dollars")     -> assert leaf kind on the object
+//	nested ("markets[0].ticker") -> outer key is an array; take [0], assert leaf
 //
 // Empty array -> deferred (empty-group policy). Missing key -> hard fail.
 func (c *Client) check(ctx context.Context, chk ContractCheck) (deferred bool, err error) {
@@ -310,6 +447,8 @@ func (c *Client) check(ctx context.Context, chk ContractCheck) (deferred bool, e
 		body, e = c.authedGet(ctx, "/trade-api/v2/markets", url.Values{"limit": {"1"}})
 	case "positions":
 		body, e = c.authedGet(ctx, "/trade-api/v2/portfolio/positions", nil)
+	case "fills":
+		body, e = c.authedGet(ctx, "/trade-api/v2/portfolio/fills", url.Values{"limit": {"1"}})
 	case "settlements":
 		body, e = c.authedGet(ctx, "/trade-api/v2/portfolio/settlements", url.Values{"limit": {"1"}})
 	case "orders":
@@ -339,9 +478,7 @@ func (c *Client) check(ctx context.Context, chk ContractCheck) (deferred bool, e
 			return false, fmt.Errorf("contract[%s]: %q is %T, expected array", chk.Group, outer, arr)
 		}
 		if len(list) == 0 {
-			// Empty-group policy (§12.6): array present but empty — defer the
-			// leaf assert to a later boot when the account has data.
-			return true, nil
+			return true, nil // empty-group policy: defer, never report as checked
 		}
 		leaf := strings.TrimPrefix(chk.Path[idx+3:], ".")
 		first, ok := list[0].(map[string]any)
@@ -369,8 +506,12 @@ func (c *Client) check(ctx context.Context, chk ContractCheck) (deferred bool, e
 	return false, nil
 }
 
+// assertKind checks the leaf's JSON type. An UNKNOWN kind is an error — a
+// typo'd kind must never silently check nothing.
 func assertKind(kind string, v any) error {
 	switch kind {
+	case "present":
+		return nil
 	case "string":
 		if _, ok := v.(string); !ok {
 			return fmt.Errorf("is %T, expected string", v)
@@ -393,6 +534,8 @@ func assertKind(kind string, v any) error {
 		if _, ok := v.(bool); !ok {
 			return fmt.Errorf("is %T, expected bool", v)
 		}
+	default:
+		return fmt.Errorf("unknown contract kind %q — check definition is wrong", kind)
 	}
 	return nil
 }
