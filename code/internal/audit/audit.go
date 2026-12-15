@@ -43,8 +43,9 @@ type Bus struct {
 	dir       string // audit dir, e.g. ~/.kalshi/logs/audit
 	runID     string
 	files     map[string]*os.File // day -> handle (small LRU: current + previous)
-	order     []string
-	writes    int // fsync cadence counter
+	order     []string            // LRU order, oldest first; kept in sync with files
+	writes    int                 // fsync cadence counter
+	closed    bool
 	closeOnce sync.Once
 }
 
@@ -66,13 +67,13 @@ func (b *Bus) openDay(t time.Time) error {
 	if _, ok := b.files[day]; ok {
 		return nil
 	}
-	if len(b.files) >= 2 {
-		for _, d := range b.order[:len(b.order)-1] { // evict the oldest beyond the newest
-			if d != b.order[len(b.order)-1] {
-				_ = b.files[d].Close()
-				delete(b.files, d)
-				break
-			}
+	for len(b.files) >= 2 {
+		oldest := b.order[0]
+		b.order = b.order[1:]
+		if f := b.files[oldest]; f != nil {
+			_ = f.Sync()
+			_ = f.Close()
+			delete(b.files, oldest)
 		}
 	}
 	path := filepath.Join(b.dir, day+".jsonl")
@@ -89,11 +90,13 @@ func (b *Bus) Close() error {
 	b.closeOnce.Do(func() {
 		b.mu.Lock()
 		defer b.mu.Unlock()
+		b.closed = true
 		for _, f := range b.files {
 			_ = f.Sync()
 			_ = f.Close()
 		}
 		b.files = map[string]*os.File{}
+		b.order = nil
 	})
 	return nil
 }
@@ -117,6 +120,10 @@ func (b *Bus) Subscribe(kind SubKind, buf int) chan domain.Event {
 // Consumer code must tolerate schema v bumps (skip unknown fields, log raw).
 func (b *Bus) Publish(ev domain.Event) error {
 	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return fmt.Errorf("audit: publish on closed bus")
+	}
 	if ev.V == 0 {
 		ev.V = 1
 	}
@@ -141,17 +148,15 @@ func (b *Bus) Publish(ev domain.Event) error {
 		return fmt.Errorf("audit write: %w", err)
 	}
 	b.writes++
-	fsyncNow := b.writes%64 == 0
+	// §18.6 crash-story expects the audit to survive a kill -9; batch-fsync
+	// UNDER THE SAME LOCK as the write, on the SAME handle — no re-lookup
+	// after unlock (a concurrent Close/eviction could make it a silent no-op).
+	if b.writes%64 == 0 {
+		_ = f.Sync()
+	}
 	subs := make([]subscriber, len(b.subs))
 	copy(subs, b.subs)
 	b.mu.Unlock()
-
-	// §18.6 crash-story expects the audit to survive a kill -9; batch-fsync.
-	if fsyncNow {
-		b.mu.Lock()
-		_ = b.files[ev.TS.Format("2006-01-02")].Sync()
-		b.mu.Unlock()
-	}
 	for _, s := range subs {
 		if s.kind == Durable {
 			s.ch <- ev // synchronous; publisher blocks until a durable consumer takes it

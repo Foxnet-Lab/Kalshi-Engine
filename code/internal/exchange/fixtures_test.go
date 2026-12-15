@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -97,6 +98,7 @@ func TestFetchEndpointCostsHardFailsOnMissingKeys(t *testing.T) {
 var fixtureFiles = map[string]string{
 	"/trade-api/v2/markets":               "markets.json",
 	"/trade-api/v2/portfolio/positions":   "raw_exchange_positions.json",
+	"/trade-api/v2/portfolio/fills":       "raw_exchange_fills.json",
 	"/trade-api/v2/portfolio/settlements": "raw_exchange_settlements.json",
 	"/trade-api/v2/portfolio/orders":      "raw_exchange_orders.json",
 	"/trade-api/v2/portfolio/balance":     "raw_exchange_balance.json",
@@ -112,28 +114,38 @@ func TestValidateContractAgainstRealFixtures(t *testing.T) {
 }
 
 func TestValidateContractCatchesRenamedField(t *testing.T) {
-	// Rename ticker->tickers in a copy of the positions fixture: boot must fail
-	// on the renamed field, never silently pass (v1 amt=0 lesson).
+	// Rename ticker->tickers in a copy of the positions fixture; all OTHER
+	// groups serve their real fixtures so the failure is provably the rename
+	// (not a 404 on an earlier group). Boot must fail — never silently pass.
 	_, priv, _ := ed25519.GenerateKey(rand.Reader)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		b, _ := os.ReadFile(filepath.Join("testdata", "raw_exchange_positions.json"))
-		var m map[string]any
-		_ = json.Unmarshal(b, &m)
-		pos := m["market_positions"].([]any)
-		first := pos[0].(map[string]any)
-		if _, ok := first["ticker"]; ok {
-			first["tickers"] = first["ticker"]
-			delete(first, "ticker")
+		f, ok := fixtureFiles[r.URL.Path]
+		if !ok {
+			http.NotFound(w, r)
+			return
 		}
-		out, _ := json.Marshal(m)
-		_, _ = w.Write(out)
+		b, _ := os.ReadFile(filepath.Join("testdata", f))
+		if r.URL.Path == "/trade-api/v2/portfolio/positions" {
+			var m map[string]any
+			_ = json.Unmarshal(b, &m)
+			pos := m["market_positions"].([]any)
+			first := pos[0].(map[string]any)
+			if _, ok := first["ticker"]; ok {
+				first["tickers"] = first["ticker"]
+				delete(first, "ticker")
+			}
+			b, _ = json.Marshal(m)
+		}
+		_, _ = w.Write(b)
 	}))
 	t.Cleanup(srv.Close)
 	c := &Client{cfg: Config{BaseURL: srv.URL}, priv: priv, hc: srv.Client(), costs: map[string]int{}, defaultCost: 10}
-	c.cfg.BaseURL = srv.URL
 	_, err := c.ValidateContract(context.Background())
 	if err == nil {
 		t.Fatal("renamed market_positions[0].ticker must hard-fail — never silent-zero")
+	}
+	if !strings.Contains(err.Error(), "market_positions[0].ticker") {
+		t.Fatalf("failure must name the renamed field, got: %v", err)
 	}
 }
 
