@@ -1,12 +1,12 @@
 # Kalshi Engine v2 — Ground-Up Rebuild Specification
 
 **Date:** 2026-12-14
-**Status:** v1.1 — decisions locked (Go single binary · spec lives here · paper-first sequencing)
+**Status:** v1.2 — decisions locked (Go single binary · spec lives here · paper-first sequencing)
 **Target codebase:** new `kalshi-v2` module (engine source to live under `Foxnet-Lab`; this file is its spec)
 
 ## 1. Mandate
 
-Build a new AI-assisted probability machine for Kalshi: **research → calibrated probability → edge → sized → risk-checked → executed → lifecycle-managed → settle feedback into calibration.**
+Build a new AI-assisted probability machine for Kalshi: **research → calibrated probability → edge → sized → risk-checked → executed → lifecycle-managed → settle feedback into calibration, with a point-in-time memory of the entire pipe recorded for every market so inference enriches every future bet.**
 
 The v1 engine is retired, not patched. Its 24-hour live failure report (`SPEC.md` in this repo) is treated as a **requirements document**, not a code review. No legacy file names, no legacy function boundaries, no legacy assumptions carry over unless stated below.
 
@@ -24,54 +24,69 @@ Everything is free to reorganize. The only hard constraints are the invariants i
 | I6 | **No martingale**: adverse move > 5¢ vs last fill blocks re-entry without a fresh research pass | RSOATM ladder −$2.91 |
 | I7 | **Audit is self-sufficient**: any day's actions reconstruct from logs alone | 14 log files, trimmed state — timeline unrecoverable without the exchange API |
 | I8 | **Paper-first**: binary defaults to simulate; real money requires explicit flags **and** boot-time safety checks | Demo/real confusion, unsafe defaults |
+| I9 | **Memory is immutable and point-in-time**: every market's full life is recorded append-only; inference and research never peek ahead of a timestamp; labels come only from settled outcomes (or post-close tie-outs) | v1 proxy-labeled live snapshots → permanent NO prior poisoned the vector store |
 
 ## 3. Architecture
 
-Three planes, one data flow:
+Four planes + a cross-cutting event bus:
 
 ```
-                    ┌───────────────────────────────┐
-   READ              │         PIPELINE (pure)       │       WRITE
- ┌───────────┐       │  Decide(state, book, signal)  │       ┌───────────┐
- │ sweep     │       │  gates 1..10, in order        │       │ exchange  │
- │ (board    │       └──────────────▲────────────────┘       │ client    │
- │  walk)    │        context feeds │                       │ (only net │
- │ ws books  │      ┌───────────────┴──────────┐            │  I/O)     │
- │ feeds     │      │  research (LLM)  ─► calib │            └─────▲─────┘
- └─────┬─────┘      └───────────────┬──────────┘                  │
-       │                            │                             │
-       └──────────►  RISK LEDGER ◄──┴── settlements/fills ────────┘
-                    (durable truth, boot-reconciled)
-                    ─────────────────────────────────▶ AUDIT (JSONL, append-only)
-                          │
-                          ▼
-              EVENT BUS — every agent communication
-              feeds JSONL audit AND the multitab TUI (§13)
+   READ                DECISION (pure)                WRITE
+ ┌──────────┐        ┌──────────────────────┐        ┌─────────────┐
+ │ sweep    │        │  Decide(state,       │        │ exchange    │
+ │ ws books │───────▶│   book, signal)      │───────▶│ client      │
+ │ feeds    │        │  gates 1..10         │        │ (only net   │
+ └────┬─────┘        └──────────▲───────────┘        │  I/O)       │
+      │                         │                    └──────▲──────┘
+      │              ┌──────────┴──────────┐               │
+      │              │  research → calib   │               │
+      │              └──────────┬──────────┘               │
+      └─────────────────────────┼──────────────────────────┘
+                                │   every event, every plane
+                                ▼
+              ┌──────────────────────────────────────────────┐
+              │  EVENT BUS (audit/audit.go)                  │
+              │  fans out to:                                │
+              │   • AUDIT JSONL (I7)                        │
+              │   • TUI multitab console (§13)              │
+              │   • MEMORY plane (§15)                      │
+              └──────────────────────────────────────────────┘
+                                │
+              ┌─────────────────▼─────────────────┐
+              │  MEMORY PLANE (embed/embed.go,     │
+              │   memory/memory.go)                │
+              │  records · facts · vectors         │
+              │  settle/fills → labels             │
+              │  inference → research + calib      │
+              └────────────────────────────────────┘
 ```
 
-- **Read plane** — everything that observes reality: board sweeper, live order books (WS), external context feeds, settlement/fill events.
+- **Read plane** — everything that observes reality: board sweeper, live order books (WS), external context feeds (weather, injuries, trades, polls, econ calendar, FX…), settlement/fill events.
 - **Decision plane** — pure. Signal in → calibrated probability → edge → decision out. No network, no mutable globals, no time-of-day reads except what is passed in `state`.
 - **Write plane** — the only code that touches Kalshi: one exchange client, one audit writer, one risk-ledger writer.
-- **Event bus (cross-cutting)** — every agent emits a structured event (research read, verifier verdict, underwriter plan, decision, order/fill/settle, feed observation, rate-limit event). The bus fans out to the JSONL audit stream (§14) and the TUI (§13). This is how the operator sees *all* agent communications live.
+- **Memory plane** — the recording + inference layer: an embedding agent subscribes to the event bus, stores every market's full lifecycle point-in-time (research, context, book path, our trades, settlement), builds vectors, and serves analog/base-rate inference back into research and calibration. See §15.
+- **Event bus (cross-cutting)** — every agent emits one structured event (research read, verifier verdict, communicator estimate, underwriter plan, decision, order/fill/settle, feed observation, rate-limit event, memory snapshot). The bus fans out to the JSONL audit stream (§14), the TUI (§13), and the memory plane (§15). This is how the operator sees *all* agent communications live, and how history gets recorded exactly once.
 
-## 4. Repository layout (11 source files, combinable further)
+## 4. Repository layout (13 source files, combinable further)
 
 ```
 kalshi-v2/
   cmd/kalshi/main.go            // flags, wiring, runtimes — thin
-  internal/domain/types.go      // Market, Book, Signal, Decision, Position, RiskState
+  internal/domain/types.go      // Market, Book, Signal, Decision, Position, RiskState, Event types
   internal/exchange/client.go   // REST + WS + signing + response validation (only net I/O)
   internal/sweep/sweep.go       // board walk → classify → narrow → schema.json (atomic)
   internal/research/research.go // context builder + LLM researcher/verifier/communicator
   internal/calib/calib.go       // registry, Brier/ECE, calibrate(raw) → p_cal
   internal/risk/risk.go         // durable ledger, caps, Kelly sizing, lifecycle state machine
   internal/pipeline/pipeline.go // Decide() + DecideExit() — the pure gate chain
-  internal/audit/audit.go       // event bus + JSONL stream, run_id, correlation_id
+  internal/audit/audit.go       // event bus + JSONL stream, run_id, correlation_id, event schema
+  internal/memory/memory.go     // market-record + fact stores (SQLite), point-in-time queries
+  internal/embed/embed.go       // embedding agent: captures events, builds vectors, analog inference
   internal/tui/tui.go           // multitab operator console (lipgloss) — pure view, never writes
-  internal/app/app.go           // loop wiring (poll/ws/settle/reconcile) + TUI lifecycle
+  internal/app/app.go           // loop wiring (poll/ws/settle/reconcile/embed) + TUI lifecycle
 ```
 
-One file per package (tests separate). That's the whole build: ~11 logic files vs. v1's 50+.
+One file per package (tests separate). That's the whole build: ~13 logic files vs. v1's 50+.
 
 ## 5. Core domain model (`domain/types.go`)
 
@@ -90,7 +105,7 @@ type Decision struct { Action string // HOLD|SKIP|BUY|SELL|PULL
                        EdgeNet float64; Reason string; CorrelationID string }
 ```
 
-`Signal` carries both raw and calibrated probability so every downstream consumer sees the same honest number.
+`Signal` carries both raw and calibrated probability so every downstream consumer sees the same honest number. See §14 for the `Event` type and §15 for `MarketRecord`/`Fact`/vector record shapes.
 
 ## 6. The decision pipeline (`pipeline/pipeline.go`)
 
@@ -136,10 +151,11 @@ Gates 1–8 are pure. Gate 9 is an injected advisor (an LLM call), but its outpu
 
 ## 8. Calibration (`calib/calib.go`)
 
-- **Record:** every settlement for a held ticker appends `(source, category, series_prefix) → outcome`, keyed from the signal that placed the order.
+- **Record:** every settlement for a held ticker appends `(source, category, domain) → outcome`, keyed from the signal that placed the order; domain primitives come from the §16 taxonomy.
 - **Transform:** bin predictions (10 bins) with min-n 20 per aggregate; `p_cal = bin positive-rate`; Platt fit as fallback.
 - **Confidence honesty:** `Confidence = min(verifier_conf, 1 − ECE, 0.85)`.
 - **Freeze/unfreeze:** lane Brier ≥ 0.25 → research-only (publish signals, block orders); unfreezes only after demonstrating re-calibration on a rolling window.
+- **Priors from memory:** before a lane has 20 self-settled samples, the lane seeds its bins from the memory plane's analog base rates (§15.5) — a new domain isn't a blank slate if five similar settled markets exist.
 - Kills I2: the p=0.95 claim maps through a bucket whose positive-rate is far lower — the edge dies before sizing.
 
 ## 9. Sizing & economics
@@ -153,7 +169,7 @@ BUY NO is symmetric on \(1-P\). Fee \(\lceil 0.07P(1-P)\cdot100\rceil/100\) is s
 ## 10. Research stack (`research/research.go`)
 
 - Researcher → communicator → verifier, all **structured JSON output** (schema-constrained), every poll tagged with a fresh `ResearchPassID`.
-- Context assembler: one `buildContext(market, book, feeds)` that injects weather, sports injuries/scores, econ calendar, FX into the researcher prompt (worked in v1 — keep).
+- Context assembler: one `buildContext(market, book, feeds, memory?)` that injects weather, sports injuries/scores, econ calendar, FX into the researcher prompt — **plus memory-plane analogs** (§15.5): "five similar settled markets with outcomes" for the domain. All injected context is recorded point-in-time on the bus.
 - Model routing: primary model → free-model ladder with per-model cooldowns (worked in v1 — keep).
 - Deterministic rule parser for arithmetic-certain markets stays (free money, zero LLM risk).
 - **Underwriter v2:** status-aware input (real `close_time`/`status` from exchange — v1 fed it `now+2h` guesses, causing "market concluded" misreads), veto taxonomy (`illiquid|thin_edge|status_misread|calibration_reject`), and an hourly placement budget (default 5/hr) that survives restarts.
@@ -165,41 +181,44 @@ Every fill opens a `Position` with three exit paths, plus settle:
 - **Adverse stop:** mark ≤ entry − 5¢ → exit / block re-entry (I6).
 - **Dead money:** edge gone AND > 24h to close → sell into any liquidity (kills MLB-2027-type capital).
 
+Every lifecycle transition (open, add, exit reason, settle) is emitted to the bus so memory records the full trade path per market.
+
 ## 12. Exchange contract (`exchange/client.go`)
 
 - Typed wrappers for: `markets`, `markets/orderbooks`, `markets/{t}`, `portfolio/positions` (market-level), `portfolio/orders`, `portfolio/fills`, `portfolio/settlements`, `portfolio/balance`, order POST/DELETE, WS `orderbook_delta` + `fills`.
 - **Response schema validation at boot against a live snapshot** — v1 assumed `settled_amount` existed and logged `amt=0` forever. No assumed fields; every field used is asserted present once at startup.
 - Shared token bucket (Basic tier ≈ 20 req/s), 429 backoff (worked — keep).
-- **Rate-limit telemetry:** the token bucket and every HTTP/WS call publish a structured event to the bus — tokens available/capacity, refill rate, req/s (instant + 1m avg), per-endpoint counters, 429s, backoff sleeps, WS reconnect/backoff. This feeds the RATE LIMITS tab (§13) live; the operator sees budget pressure before it becomes a silent research freeze.
+- **Rate-limit telemetry:** the token bucket and every HTTP/WS call publish a structured event to the bus — tokens available/capacity, refill rate, req/s (instant + 1m avg), per-endpoint counters, 429s, backoff sleeps, WS reconnect/backoff. This feeds the RATE LIMITS tab (§13); the operator sees budget pressure before it becomes a silent research freeze.
 
 ## 13. Operator console — multitab TUI (`tui/tui.go`, lipgloss)
 
 The operator console is a first-class deliverable, not a pretty logging afterthought. It renders the *live state of every plane* in one screen and is the human's window into all agent communications.
 
 **Principles**
-- Pure view: the TUI only reads (event bus + risk ledger + bank snapshot); it never mutates state and is never on the write path. A TUI crash must not stop the engine.
+- Pure view: the TUI only reads (event bus + risk ledger + bank snapshot + memory stats); it never mutates state and is never on the write path. A TUI crash must not stop the engine.
 - Same data, same labels as the audit stream: every row shown carries `run_id` / `correlation_id`, so what you see on screen is exactly what is logged.
-- Styled with **lipgloss** (v1 already used it): rounded borders, accent-colored tab bar, per-agent colors, semantic status colors, word wrap, sticky headers, mouse-wheel + keyboard scrolling.
+- Styled with **lipgloss**: rounded borders, accent-colored tab bar, per-agent colors, semantic status colors, word wrap, sticky headers, mouse-wheel + keyboard scrolling.
 - Redraw: 500 ms tick + event-driven invalidation (only dirty tabs re-render). Resize-safe: SIGWINCH debounce (~200 ms) + implausible-geometry guard (v1's TUI resize bugs are the cautionary tale; see `SPEC.md` §7.9).
 - Non-TTY: auto-disable; JSONL + stderr remain the interface (headless/systemd runs).
-- `q` quits; in live mode quit requires confirmation ("Trading stays live until you stop the process — quit TUI only? [y]es/[n]o").
+- `q` quits the TUI only (engine keeps running); in live mode quitting still requires confirmation ("Trading stays live until you stop the process — quit TUI only? [y]es/[n]o").
 
-**Tabs (Tab / 1–9 to switch)**
+**Tabs (Tab or 1–10 to switch; 0 = HELP)**
 
 | # | Tab | Contents (live) |
 |---|---|---|
 | 1 | **OVERVIEW** | equity, balance, portfolio value; exposure used / day cap (bar); risk-lock status + reason; per-lane calibration coverage; underwriter budget used this hour; open / filled / settled / pulled counts; P/L (realized, unrealized, fees); uptime, run_id, UTC clock, dry-run badge |
 | 2 | **RATE LIMITS** | token bucket level bar (Basic ≈ 20 req/s); instant + 1m avg req/s; per-endpoint request counters; 429 + backoff events; WS connection state (connected/reconnecting, next retry, backoff multiplier); quota headroom estimate |
-| 3 | **AGENTS** | *all agent communications* in per-agent panes: RESEARCH (context → prompts → raw reads), VERIFIER (level/conf), COMMUNICATOR (probability JSON), UNDERWRITER (verdicts incl. veto taxonomy + reason), EXECUTOR (gate-by-gate decisions, skips with reasons), SWEEPER (pass progress, class counts), SETTLE (outcomes), FEEDS (observations). Color-per-agent, newest-first, filterable by correlation_id |
+| 3 | **AGENTS** | *all agent communications* in per-agent panes: RESEARCH (context → prompts → raw reads), VERIFIER (level/conf), COMMUNICATOR (probability JSON), UNDERWRITER (verdicts incl. veto taxonomy + reason), EXECUTOR (gate-by-gate decisions, skips with reasons), SWEEPER (pass progress, class counts), SETTLE (outcomes), FEEDS (observations), EMBEDDER (captures + inferences). Color-per-agent, newest-first, filterable by correlation_id |
 | 4 | **BANK** | live ledger: balance, portfolio value, equity, session-start anchor, realized/unrealized P/L, fees; positions table (ticker, side, count, entry, mark, P/L); warnings when equity < threshold |
 | 5 | **BOOKS** | live orderbooks: ticker, yes_bid / yes_ask, no_bid / no_ask, spread, depth, mid, schema class, freshness age; sortable (spread, depth, class) and filterable (/ [filter]); stale books flagged |
 | 6 | **TRADES** | orders + fills + settlements in one live feed: time, ticker, side, size, price, status, entry edge, p_cal, exit reason (take-profit / adverse stop / dead-money / settle); per-trade P/L; rejected orders with exchange error |
-| 7 | **CALIBRATION** | per-lane (source·category·series) Brier score, ECE, sample counts, bin table (predicted vs observed rate), freeze/unfreeze state — the evidence behind every "calibrated or silent" decision |
-| 8 | **AUDIT** | live tail of the JSONL audit stream; filter by agent / correlation_id / severity; jump-to-line via search |
-| 9 | **HELP** | key bindings, tab map, flag reference |
+| 7 | **CALIBRATION** | per-lane (source·domain·category) Brier score, ECE, sample counts, bin table (predicted vs observed rate), freeze/unfreeze state, memory-seeded priors — the evidence behind every "calibrated or silent" decision |
+| 8 | **MEMORY** | memory-plane stats: records / facts / vectors by domain, labeled coverage (%), tie-out status, recent captures & label events; jump to analog inspection for any settled market |
+| 9 | **AUDIT** | live tail of the JSONL audit stream; filter by agent / correlation_id / severity; jump-to-line via search |
+| 10 | **HELP** (0) | key bindings, tab map, flag reference |
 
 **Key bindings**
-- `Tab` / `1`–`9`: switch tab · `↑↓`/`PageUp/PageDown`/mouse wheel: scroll · `/`: filter current tab · `r`: reset view · `F5`: force full refresh · `q`: quit (TUI only, engine keeps running; double-`q` in live mode = confirm)
+- `Tab` / `1`–`9`, `0`: switch tab · `↑↓`/`PageUp/PageDown`/mouse wheel: scroll · `/`: filter current tab · `r`: reset view · `F5`: force full refresh · `q`: quit TUI (engine keeps running; double-`q` in live mode = confirm)
 
 **What each tab makes visible (and why it matters to the invariants)**
 - RATE LIMITS → proves research never silently froze on quota (I4-adjacent).
@@ -207,33 +226,186 @@ The operator console is a first-class deliverable, not a pretty logging aftertho
 - BANK → honest equity P/L on screen, not cash-vs-cash confusion from v1's ledger bugs.
 - TRADES → every placed/pulled order with its reason; the NOAKAMARA stack (I1) becomes visible the moment the first re-arm lands.
 - CALIBRATION → the I2 freeze rule in action: lanes flip to research-only with the Brier evidence on screen.
+- MEMORY → labeled coverage and tie-out health; inference quality is only as good as what memory has correctly recorded.
 
-## 14. Audit & observability (`audit/audit.go`)
+## 14. Audit, event bus & event schema (`audit/audit.go`)
 
-- **Event bus** is the single source of agent communication: every agent publishes structured events (research, verifier, communicator, underwriter, decisions, orders, fills, settlements, feeds, rate-limit events, risk-lock changes). The bus fans out to (a) the JSONL writer and (b) the TUI — one event, two consumers, identical semantics.
-- One append-only JSONL per UTC day: `audit/2026-12-14.jsonl`; every line carries `ts`, `run_id` (per process), `correlation_id` (threaded research → underwrite → order → fill → settle), agent, event type, payload.
-- **Replay as a first-class consumer:** the parser for the JSONL stream is shared with the replay harness (I3), so a recorded day is a test fixture.
-- TUI AUDIT tab tails this file live; the AGENTS tab shows the same events grouped per agent.
+- **Event bus** is the single source of agent communication. Every agent publishes one structured event; the bus fans out to (a) the JSONL writer, (b) the TUI, (c) the memory plane. One event, three consumers, identical semantics.
+- One append-only JSONL per UTC day: `audit/2026-12-14.jsonl`; every line carries `ts`, `run_id` (per process), `correlation_id` (threaded research → underwrite → order → fill → settle), agent, event type, ticker, payload.
+- **Replay as a first-class consumer:** the JSONL parser is shared with the replay harness (I3), so a recorded day is a test fixture — and the memory plane can be rebuilt from audit alone.
 
-## 15. Ops & safety (`cmd/kalshi/main.go`, deploy)
+**Event schema (typed, versioned):**
+
+```go
+type EventType string
+const (
+    EvResearchRead    EventType = "research.read"
+    EvVerifierVerdict EventType = "verifier.verdict"
+    EvCommunicatorEst EventType = "communicator.estimate"
+    EvUnderwritePlan  EventType = "underwrite.plan"
+    EvDecision        EventType = "pipeline.decision"
+    EvOrderPlaced     EventType = "order.placed"
+    EvFill            EventType = "fill"
+    EvOrderCancelled  EventType = "order.cancelled"
+    EvPositionOpened  EventType = "position.opened"
+    EvPositionClosed  EventType = "position.closed"
+    EvSettle          EventType = "settle"
+    EvRateLimit       EventType = "ratelimit"
+    EvWSState         EventType = "ws.state"
+    EvFeedObs         EventType = "feed.observation"
+    EvMemorySnapshot  EventType = "memory.snapshot"
+    EvMemoryLabel     EventType = "memory.label"
+    EvRiskLock        EventType = "risk.lock"
+)
+
+type Event struct {
+    V             int       `json:"v"`               // schema version (payload shapes versioned independently)
+    TS            time.Time `json:"ts"`
+    RunID         string    `json:"run_id"`
+    CorrelationID string    `json:"correlation_id"`
+    Agent         string    `json:"agent"`
+    Type          EventType `json:"type"`
+    Ticker        string    `json:"ticker,omitempty"`
+    Payload       any       `json:"payload,omitempty"`
+}
+```
+
+**Typed payloads** (each `json`-tagged; unknown payloads are tolerated — logged raw, never crash):
+
+```go
+type ResearchReadPayload struct { PassID, Model string; PRaw float64; PromptHash string; ContextFingerprint string }
+type VerifierVerdictPayload struct { Level, Confidence float64; Model string }
+type CommunicatorEstimatePayload struct { PassID string; Probability, Confidence float64; Note string }
+type UnderwritePlanPayload struct { Approved bool; MaxContracts, MaxPrice, MinEdge float64; Veto string // taxonomy: illiquid|thin_edge|status_misread|calibration_reject|none
+                                        Reason string }
+type DecisionPayload struct { Action, Side string; Size, MaxPrice, EdgeNet float64; GateFail uint8; Reason string }
+type OrderEventPayload struct { OrderID, Side, Status string; Price float64; Count float64; ExchangeError string }
+type FillPayload struct { TradeID, OrderID string; Price, Count float64 }
+type SettlePayload struct { Outcome string; Revenue, Fees, PnL float64 }
+type RateLimitPayload struct { Bucket, Tokens, Refill, ReqPerSec float64; Endpoint string; StatusCode int; BackoffMS int64 }
+type WSStatePayload struct { State string; Markets int; BackoffMS int64 }
+type FeedObservationPayload struct { FeedID, Key string; Value float64; Text string; Source string }
+type MemoryLabelPayload struct { Ticker string; Outcome float64; LabelSource string; TiedOut bool }
+type RiskLockPayload struct { Locked bool; Reason string; ExposureUsed float64 }
+```
+
+**Example line (`audit/2026-12-14.jsonl`):**
+
+```json
+{"v":1,"ts":"2026-12-14T02:36:00.000Z","run_id":"r-9f2c1","correlation_id":"c-77aa","agent":"research","type":"research.read","ticker":"KXNFL…NOAKAMARA41-12","payload":{"pass_id":"p-441","model":"google/gemma-4-31b-it","p_raw":0.71,"prompt_hash":"ab12…","context_fingerprint":"weather:WPB|injury:kamara-out"}}
+```
+
+Payload schema versions are recorded at first use; consumer code must tolerate `v` bumps (skip unknown fields, log raw).
+
+## 15. Memory & embedding plane (vector DB) (`memory/memory.go`, `embed/embed.go`)
+
+The memory plane is the engine's long-term institutional knowledge: **every data point from market research down to the closed market — the entire pipe — stored point-in-time, labeled by outcome, queryable for inference.**
+
+### 15.1 Stores
+
+One SQLite database (pure-Go driver, no cgo — keeps the static-binary constraint): `~/.kalshi/data/memory.db`, WAL mode, append-only tables; a vector index is built from it at boot (in-process HNSW, or exact brute-force build tag).
+
+| Table | Purpose |
+|---|---|
+| `market_records` | One immutable row per captured fact about a market: `(ticker, seq, ts, kind, payload_json)` — kinds: `meta`, `context`, `research.read`, `verifier.verdict`, `communicator.estimate`, `book`, `decision`, `trade`, `settle` |
+| `facts` | Ground-truth entity events with source + observed-time: injuries, benched, traded, weather-at-venue, venue, lineups, scores, polls, econ prints… `(domain, entity_type, entity_id, entity_name, at, source, payload_json)` |
+| `vector_records` | Embedded point-in-time feature vectors: `(ticker, vector_version, vec_blob, domain, category, series, close_at, label, label_ts, label_source, tied_out)` |
+| `analog_events` | Every inference served (query fingerprint → analogs used → base rate) — so research enrichment is auditable and replayable |
+
+### 15.2 What is captured — the entire pipe, per market
+
+From discovery to closed:
+
+1. **Meta:** ticker, series, domain + category (from §16 taxonomy), rules, strike(s), close_at, status transitions.
+2. **Context at research time (point-in-time facts):** injuries, benched/traded players, venue + weather at venue, lineups, scores, polls/forecasts, econ calendar prints — each with source + `observed_at`, and *as observed then*, never retro-edited.
+3. **Research outputs:** researcher raw read, verifier level/conf, communicator estimate, `ResearchPassID`, prompt context fingerprint.
+4. **Book path:** sampled yes_bid/yes_ask/no_bid/no_ask/mid/spread/depth (WS conflation 150 ms → record ≥1/15s + on significant move), every schema classification.
+5. **Our actions:** every decision (with gate outcomes and reasons), orders placed / fills / pulls / exits + exit reason, `p_cal`, entry edge, size.
+6. **Settlement:** outcome (authoritative label), revenue, fees, P/L, settle time.
+
+**Append-only discipline (I9):** no row is ever mutated. Corrections are new rows with explicit `supersedes` markers (a fact may be superseded — e.g., injury status changes — but history is preserved).
+
+### 15.3 Point-in-time discipline (no lookahead)
+
+- Any query or inference at time \(t\) filters to records/facts with `ts ≤ t`; vectors used as analogs must be **settled** (labeled) and `label_ts ≤ question time`.
+- Entity state at time \(t\) = latest fact for that entity with `at ≤ t` (history kept for replay).
+- **Labels only from settled outcomes or post-close authoritative tie-outs** — never proxy-labeled from live prices (v1's poisoned-store bug; see I9).
+- This makes memory safe to feed research prompts and calibration with **zero hindsight bias**.
+
+### 15.4 Embedding agent (`embed/embed.go`)
+
+- Subscribes to the event bus (same as TUI + audit), immediately writes every event into `market_records`/`facts`.
+- Builds feature vectors per market from the §15.2 fields, grouped into versioned feature channels:
+  - **identity:** domain, series bucket, category, strike bucket, close horizon, side
+  - **context:** weather at venue, injury/bench/trade flags, venue, opponent/poll/econ state — each normalized per domain
+  - **market state:** bid/ask/mid/spread/depth, momentum (v1 EWMA vol reused), freshness
+  - **research state:** `p_raw`, verifier level/conf, `p_cal`, per-lane calibration status
+- Vector version `v_major.minor`; on upgrade, old vectors are re-embedded or excluded (never silently mixed).
+- On settle events, stamps `vector_records` labels from the settled outcome (source = exchange settle); tie-out job (§15.5) marks `tied_out`.
+- Periodic save + boot rebuild of the HNSW index from `memory.db` (audit JSONL can rebuild it if the db is lost — I7).
+
+### 15.5 Inference & enrichment
+
+Served to research (§10) and calibration (§8):
+- **Analog retrieval:** `AnalogQuery(domain, features, t)` → top-k settled analogs (same domain first, expanded category/whole-store fallback), weighted, with label outcomes.
+- **Base-rate prior:** `PriorFor(domain, bucket)` → histogram of settled outcomes for conditions — becomes the lane seed for calibration before 20 self-settled samples exist.
+- **Research enrichment:** the context assembler injects "five similar settled markets and their outcomes" into the researcher prompt, always point-in-time (no lookahead).
+- **Sports example (historical correctness):** NFL market "Player X rush yards O/U 41.5" at venue V: memory holds X's injury/benched/trade status at \(t\), weather at V, opponent, X's prior-game history, the book path, our bets, and the settle. Future bets on similar props retrieve: "players returning from [this injury], cold-weather venue, similar opponent defense → base rate \(r\) over \(n\) settled markets with these conditions".
+
+### 15.6 Historical correctness & tie-out
+
+- Facts carry `source` + fetch time; the tie-out job cross-checks market settlement vs authoritative records (league stats, weather service, BLS, certified election results) and flags discrepancies.
+- A vector is only `tied_out` once settlement matches the authoritative source; `tied_out=false` records are still usable as analogs but flagged in MEMORY tab and excluded from calibration seeds.
+- Retention: full history by default (append-only SQLite, WAL); optional archive beyond 1 year; indices are derived data and freely rebuilt.
+
+## 16. Market domains — the full taxonomy (weather → politics)
+
+Kalshi's board spans far more than sports. The memory plane and calibration lanes are keyed by this registry. **The registry is data-driven** (a config table, not hardcoded): each domain defines context feeds, embed feature schema, calibration lane key, and authoritative label source. New domains are added by config, not by code changes.
+
+| Domain | Example markets (Kalshi-style) | Context inputs | Authoritative label source |
+|---|---|---|---|
+| `weather` | daily high/low temp at city (e.g. RAIN in WPB), snow totals, hurricane landfall/strength | Open-Meteo, NOAA alerts, station observations | Weather service / climate records |
+| `politics` | presidential/primary winners, congress control, state races, policy statements | polls, news, fundraising filings, betting odds | Certified election results |
+| `sports.nfl` | game lines, team totals, player props (rush/receiving yards O/U), season milestones | injury reports, roster moves (benched/traded), venue, weather, pace stats | Official league stats (play-by-play) |
+| `sports.nba` | game winner, player points O/U, playoff series | injury reports, rotations, back-to-backs, venue | Official league stats |
+| `sports.mlb` | game winner, team runs O/U, season totals (e.g. 600 wins) | lineups, pitching matchups, injuries, weather | Official league stats |
+| `sports.nhl` | game winner, goals O/U, save props | injuries, goalie starts, schedule | Official league stats |
+| `sports.ncaa` | college game lines, tournament outcomes | injuries, rankings, venue | Official league stats |
+| `sports.soccer` | Liga MX, Eredivisie, Premier: match winner, match/team goals totals | lineups, injuries, xG, standings | League/federation official results |
+| `crypto` | BTC/ETH above/below strike at close | spot/derivative feeds, funding, on-chain | Exchange-defined index print |
+| `econ.macro` | CPI prints, Fed target-rate decisions, payrolls, GDP | econ calendar, forecasts, analyst notes | BLS / Fed official releases |
+| `fx` | currency pair levels (USD/EUR/GBP/JPY…) | FX feed, central-bank events | Daily fix / official rate print |
+| `disasters` | earthquake ≥M (Gutenberg-Richter), wildfires, floods | USGS, NASA EONET, NOAA | Agency records |
+| `space` | ISS overfly locations, launch success | ISS position API, launch manifests | NASA / agency records |
+| `science` | discovery/milestone markets (AI, fusion, medicine) | news, preprints, official announcements | Official announcements |
+| `entertainment` | box-office totals, award winners | box-office trackers, odds, news | Official results / box-office records |
+| `health.policy` | disease case counts, public-health actions | CDC / state data, news | Agency data |
+| `financials` | stock/ETF levels, earnings events, S&P moves | analyst estimates, filings, market data | Official filings / prints |
+| `deterministic` | arithmetic-rule markets ("if 1+1=2 …") | none (rule-solver) | Rule evaluation |
+
+Each domain's embed feature schema and label tie-out are defined in the registry; `sports.*` additionally stores player/team entities in the `facts` table so injuries, benches, trades and venue weather are queryable per entity over time.
+
+## 17. Ops & safety (`cmd/kalshi/main.go`, deploy)
 
 - `--dry-run` default true; live mode hard-fails at boot unless `--base` is production URL **and** `--allow-real` is set.
-- Deploy: one launcher script; engine + board sweeper as separate processes sharing `schema.json` and `risk_state.json`.
+- Deploy: one launcher script; engine + board sweeper as separate processes sharing `schema.json`, `risk_state.json`, and `memory.db`.
 - **Headless mode:** TUI auto-disables on non-TTY/systemd; stderr + JSONL audit remain the operator interface, and the engine must never depend on a terminal.
+- **Memory hygiene:** `memory.db` is WAL + backed up daily; the tie-out job runs on a schedule; index rebuild is a documented recovery step; `--rebuild-index` flag rebuilds HNSW from `memory.db` or audit.
 - **Restart drill** is a scripted, CI-able test: start → place sim orders → `kill -9` → restart → verify caps hold. This drill is the v2 release gate.
 
-## 16. Test & release plan (paper-first, confirmed)
+## 18. Test & release plan (paper-first, confirmed)
 
 | Phase | Deliverable | Exit criteria |
 |---|---|---|
-| M0 | Skeleton: types + exchange contract + audit | Boot against demo API, schema validation passes |
+| M0 | Skeleton: types + exchange contract + audit + event schema | Boot against demo API, schema validation passes |
 | M1 | Read plane: sweep, WS books, feeds | 6M-book walk, live books, classified schema |
 | M2 | Research: LLM stack + context | Structured signals with pass IDs |
+| M2b | Memory plane: stores, embed agent, point-in-time queries, analog inference | Full-pipe capture verified on demo markets; no-lookahead test passes; analog query returns settled analogs + base rates |
 | M3 | Decision plane: pipeline + risk ledger | Pure `Decide` unit tests; restart drill passes |
 | M4 | Write plane: execution + lifecycle | Paper fills, exits fire, anti-martingale blocks |
-| M5 | Calibration live on paper | Freeze rule triggers on a deliberately bad lane |
+| M5 | Calibration live on paper | Freeze rule triggers on a deliberately bad lane; memory-seeded priors appear for new domains |
 | M6 | Release: replay + soak + small live | Replay of v1 24h CSV blocks both killer trades; 48h demo soak; then small live |
 
-TUI lands with the plane it renders: OVERVIEW/BANK from M1, BOOKS from M1, AGENTS/TRADES from M2–M4, RATE LIMITS from M1, CALIBRATION from M5. The console is exercised in every phase's acceptance run, so the operator is trained before real money is on.
+Each tab lands with the plane it renders: OVERVIEW/BANK/BOOKS from M1, AGENTS/TRADES from M2–M4, RATE LIMITS from M1, MEMORY from M2b, CALIBRATION from M5. The console is exercised in every phase's acceptance run, so the operator is trained before real money is on.
 
 **The v2 release gate is the replay test at M6:** feed the v1 24-hour order CSV through `Decide` — the NOAKAMARA stack must stop at ≤ 3 contracts and every RSOATM re-bid after a 5¢ adverse move must be denied.
