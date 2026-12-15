@@ -1,0 +1,334 @@
+// Package domain holds the core domain model (§5 of BUILD-SPEC-V2) and the
+// event/payload schema (§14). These types are the M0 contract: the decision
+// plane, audit stream, memory plane, and replay harness all share them, and
+// the replay determinism hash (I3) commits their serialized forms.
+package domain
+
+import "time"
+
+// ---------- §5 core domain model ----------
+
+// Market is a Kalshi market, verified from the exchange at boot (§12.6).
+type Market struct {
+	Ticker   string
+	Series   string
+	Category string
+	Status   string
+	CloseAt  time.Time
+	Rules    string
+	Strike   float64
+}
+
+// Book is one internally-consistent order book state. Seq is the per-subscription
+// exchange seq (NOT globally unique — resets on reconnect, §14/V2); At is the
+// exchange timestamp. YesBid/NoBid are pointers: nil = absent. Asks are implied:
+// yes_ask = 1 − no_bid.
+type Book struct {
+	YesBid, NoBid *float64
+	YesSize       float64
+	NoSize        float64
+	YesAsk        float64
+	NoAsk         float64
+	Seq           int64
+	At            time.Time
+}
+
+// Signal carries both the raw and calibrated probability so every downstream
+// consumer sees the same honest number (§5).
+type Signal struct {
+	Source         string
+	PYesRaw        float64
+	PYesCal        float64
+	Confidence     float64
+	VerifierLevel  float64
+	VerifierConf   float64
+	ExpiresAt      time.Time
+	ResearchPassID string
+	Context        string
+}
+
+// Position is an open lifecycle position (§11).
+type Position struct {
+	Ticker        string
+	Side          string
+	Count         float64
+	EntryAvg      float64
+	LastFillPrice float64
+	LastFillAt    time.Time
+	OpenedAt      time.Time
+}
+
+// Decision is the outcome of the pipeline gate chain (§6).
+type Decision struct {
+	Action        string // HOLD | SKIP | BUY | SELL | PULL
+	Side          string
+	Size          float64
+	MaxPrice      float64
+	EdgeNet       float64
+	Reason        string
+	CorrelationID string
+}
+
+// Directive is an operator/copilot steering request (§17). RequestID/Status
+// thread proposals across TUI, socket, and --confirm (§17.5, §14/V3).
+type Directive struct {
+	Scope       string
+	Action      string
+	Args        map[string]any
+	RequestedBy string
+	Effective   bool
+	RequestID   string // proposed|affirmed|expired lifecycle owner; see DirectivePayload
+	Status      string
+}
+
+// RiskState is the durable risk ledger view consumed by Decide/DecideExit (§6/§7).
+// The authoritative durable truth lives in risk_state.json (risk package); this
+// is the immutable snapshot the pure gates read.
+type RiskState struct {
+	UTCDay            string
+	DailyExposureUsed float64
+	MaxDailyExposure  float64
+	RealizedLossToday float64
+	MaxDailyLoss      float64
+	RiskLocked        bool
+	ConsecutivePulls  int
+	HourlyOrdersUsed  int
+	UWHourlyBudget    int
+	PerTicker         map[string]TickerRisk
+}
+
+// TickerRisk is the per-market section of the risk ledger (§7).
+type TickerRisk struct {
+	Held          float64
+	LastFillPrice float64
+	LastFillAt    time.Time
+}
+
+// ---------- §14 event schema ----------
+
+type EventType string
+
+const (
+	EvResearchRead     EventType = "research.read"
+	EvVerifierVerdict  EventType = "verifier.verdict"
+	EvCommunicatorEst  EventType = "communicator.estimate"
+	EvUnderwritePlan   EventType = "underwrite.plan"
+	EvDecision         EventType = "pipeline.decision"
+	EvExitDecision     EventType = "pipeline.exit" // §6.1 DecideExit outcome
+	EvOrderPlaced      EventType = "order.placed"
+	EvFill             EventType = "fill"
+	EvOrderCancelled   EventType = "order.cancelled"
+	EvPositionOpened   EventType = "position.opened"
+	EvPositionClosed   EventType = "position.closed"
+	EvSettle           EventType = "settle"
+	EvRateLimit        EventType = "ratelimit"
+	EvGovernorDecision EventType = "governor.decision"
+	EvWSState          EventType = "ws.state"
+	EvBookUpdate       EventType = "book.update" // observability only, NOT audited (§12.9.4)
+	EvBookRecord       EventType = "book.record" // audit + memory record (§12.9.4)
+	EvFeedObs          EventType = "feed.observation"
+	EvMemorySnapshot   EventType = "memory.snapshot"
+	EvMemoryLabel      EventType = "memory.label"
+	EvRiskLock         EventType = "risk.lock"
+	EvCopilotRequest   EventType = "copilot.request"
+	EvCopilotResponse  EventType = "copilot.response"
+	EvCopilotAction    EventType = "copilot.action"
+	EvDirectivePropose EventType = "directive.propose"
+	EvDirectiveAffirm  EventType = "directive.affirm"
+	EvDirective        EventType = "directive"
+)
+
+// Event is the envelope on the bus and in the JSONL audit stream (§14).
+type Event struct {
+	V             int       `json:"v"` // schema version; payload shapes version independently
+	TS            time.Time `json:"ts"`
+	RunID         string    `json:"run_id"`
+	CorrelationID string    `json:"correlation_id"`
+	Agent         string    `json:"agent"`
+	Type          EventType `json:"type"`
+	Ticker        string    `json:"ticker,omitempty"`
+	Payload       any       `json:"payload,omitempty"`
+}
+
+// ---------- §14 typed payloads ----------
+
+type ResearchReadPayload struct {
+	PassID             string  `json:"pass_id"`
+	Model              string  `json:"model"`
+	PRaw               float64 `json:"p_raw"`
+	PromptHash         string  `json:"prompt_hash"`
+	ContextFingerprint string  `json:"context_fingerprint"`
+}
+
+type VerifierVerdictPayload struct {
+	Level      float64 `json:"level"`
+	Confidence float64 `json:"confidence"`
+	Model      string  `json:"model"`
+}
+
+type CommunicatorEstimatePayload struct {
+	PassID      string  `json:"pass_id"`
+	Probability float64 `json:"probability"`
+	Confidence  float64 `json:"confidence"`
+	Note        string  `json:"note"`
+}
+
+type UnderwritePlanPayload struct {
+	Approved     bool    `json:"approved"`
+	MaxContracts float64 `json:"max_contracts"`
+	MaxPrice     float64 `json:"max_price"`
+	MinEdge      float64 `json:"min_edge"`
+	Veto         string  `json:"veto"` // illiquid|thin_edge|status_misread|calibration_reject|none
+	Reason       string  `json:"reason"`
+}
+
+// DecisionPayload — BookSeq links the decision to the exact forced book.record
+// the gate chain consumed (capture-and-return, I3/replay, §12.9.4/V1).
+type DecisionPayload struct {
+	Action   string  `json:"action"`
+	Side     string  `json:"side,omitempty"`
+	Size     float64 `json:"size,omitempty"`
+	MaxPrice float64 `json:"max_price,omitempty"`
+	EdgeNet  float64 `json:"edge_net,omitempty"`
+	GateFail uint8   `json:"gate_fail,omitempty"`
+	Reason   string  `json:"reason,omitempty"`
+	BookSeq  int64   `json:"book_seq"`
+}
+
+// ExitDecisionPayload — DecideExit outcome, same book-linkage rule as Decide (§14/V1).
+type ExitDecisionPayload struct {
+	Action   string `json:"action"`
+	Reason   string `json:"reason"`
+	BookSeq  int64  `json:"book_seq"`
+	GateFail string `json:"gate_fail,omitempty"`
+}
+
+type OrderEventPayload struct {
+	OrderID       string  `json:"order_id"`
+	Side          string  `json:"side"`
+	Status        string  `json:"status"`
+	Price         float64 `json:"price"`
+	Count         float64 `json:"count"`
+	ExchangeError string  `json:"exchange_error,omitempty"`
+}
+
+type FillPayload struct {
+	TradeID string  `json:"trade_id"`
+	OrderID string  `json:"order_id"`
+	Price   float64 `json:"price"`
+	Count   float64 `json:"count"`
+}
+
+type SettlePayload struct {
+	Outcome string  `json:"outcome"`
+	Revenue float64 `json:"revenue"`
+	Fees    float64 `json:"fees"`
+	Pnl     float64 `json:"pnl"`
+}
+
+type RateLimitPayload struct {
+	Bucket     string  `json:"bucket"`
+	Tokens     float64 `json:"tokens"`
+	Refill     float64 `json:"refill"`
+	ReqPerSec  float64 `json:"req_per_sec"`
+	Endpoint   string  `json:"endpoint"`
+	StatusCode int     `json:"status_code"`
+	BackoffMS  int64   `json:"backoff_ms"`
+}
+
+type GovernorDecisionPayload struct {
+	Bucket        string             `json:"bucket"`
+	FromLevel     string             `json:"from_level"`
+	ToLevel       string             `json:"to_level"`
+	Headroom60s   float64            `json:"headroom_60s"`
+	LeversChanged []string           `json:"levers_changed"`
+	ClassMean60s  map[string]float64 `json:"class_mean_60s"`
+}
+
+type WSStatePayload struct {
+	State     string `json:"state"`
+	Markets   int    `json:"markets"`
+	BackoffMS int64  `json:"backoff_ms"`
+}
+
+// BookUpdatePayload is the observability event (TUI/AGENTS, NOT audited).
+type BookUpdatePayload struct {
+	Seq    int64   `json:"seq"`
+	YesBid float64 `json:"yes_bid"`
+	YesAsk float64 `json:"yes_ask"`
+	NoBid  float64 `json:"no_bid"`
+	NoAsk  float64 `json:"no_ask"`
+	Mid    float64 `json:"mid"`
+	Spread float64 `json:"spread"`
+	Depth  float64 `json:"depth"`
+	Stale  bool    `json:"stale"`
+	Source string  `json:"source"` // ws|rest
+}
+
+// BookRecordPayload is the audit + memory record emitted by the hub's single
+// sampler (§12.9.4). Sampler distinguishes periodic vs forced (capture-and-return).
+type BookRecordPayload struct {
+	BookUpdatePayload
+	Sampler       string `json:"sampler"` // periodic|forced
+	CorrelationID string `json:"correlation_id,omitempty"`
+}
+
+type FeedObservationPayload struct {
+	FeedID string  `json:"feed_id"`
+	Key    string  `json:"key"`
+	Value  float64 `json:"value"`
+	Text   string  `json:"text,omitempty"`
+	Source string  `json:"source"`
+}
+
+type MemoryLabelPayload struct {
+	Ticker      string  `json:"ticker"`
+	Outcome     float64 `json:"outcome"`
+	LabelSource string  `json:"label_source"`
+	TiedOut     bool    `json:"tied_out"`
+}
+
+type RiskLockPayload struct {
+	Locked       bool    `json:"locked"`
+	Reason       string  `json:"reason"`
+	ExposureUsed float64 `json:"exposure_used"`
+}
+
+type CopilotRequestPayload struct {
+	SessionID string `json:"session_id"`
+	Prompt    string `json:"prompt"`
+	Channel   string `json:"channel"` // tui|cli|socket
+}
+
+type CopilotInstrument struct {
+	Kind       string `json:"kind"` // risk|calib|memory|bank|book|analog|governor
+	Ref        string `json:"ref"`
+	SnapshotTS string `json:"snapshot_ts"`
+	Note       string `json:"note"`
+}
+
+type CopilotResponsePayload struct {
+	SessionID   string              `json:"session_id"`
+	Answer      string              `json:"answer"`
+	Instruments []CopilotInstrument `json:"instruments"`
+}
+
+type CopilotActionPayload struct {
+	SessionID string `json:"session_id"`
+	Kind      string `json:"kind"` // query|inject|directive
+	Target    string `json:"target"`
+	Detail    string `json:"detail"`
+	Affirmed  bool   `json:"affirmed"`
+}
+
+// DirectivePayload — RequestID threads a proposal across TUI, socket, --confirm;
+// Status is append-only (proposed → affirmed | expired) per §17.5 (no mutation).
+type DirectivePayload struct {
+	Scope       string         `json:"scope"`
+	Action      string         `json:"action"`
+	Args        map[string]any `json:"args,omitempty"`
+	RequestedBy string         `json:"requested_by"`
+	Effective   bool           `json:"effective"`
+	RequestID   string         `json:"request_id"`
+	Status      string         `json:"status"` // proposed|affirmed|expired
+}
