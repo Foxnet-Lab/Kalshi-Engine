@@ -1,7 +1,7 @@
 # Kalshi Engine v2 — Ground-Up Rebuild Specification
 
 **Date:** 2026-12-14
-**Status:** v1.0 — decisions locked (Go single binary · spec lives here · paper-first sequencing)
+**Status:** v1.1 — decisions locked (Go single binary · spec lives here · paper-first sequencing)
 **Target codebase:** new `kalshi-v2` module (engine source to live under `Foxnet-Lab`; this file is its spec)
 
 ## 1. Mandate
@@ -43,13 +43,18 @@ Three planes, one data flow:
        └──────────►  RISK LEDGER ◄──┴── settlements/fills ────────┘
                     (durable truth, boot-reconciled)
                     ─────────────────────────────────▶ AUDIT (JSONL, append-only)
+                          │
+                          ▼
+              EVENT BUS — every agent communication
+              feeds JSONL audit AND the multitab TUI (§13)
 ```
 
 - **Read plane** — everything that observes reality: board sweeper, live order books (WS), external context feeds, settlement/fill events.
 - **Decision plane** — pure. Signal in → calibrated probability → edge → decision out. No network, no mutable globals, no time-of-day reads except what is passed in `state`.
 - **Write plane** — the only code that touches Kalshi: one exchange client, one audit writer, one risk-ledger writer.
+- **Event bus (cross-cutting)** — every agent emits a structured event (research read, verifier verdict, underwriter plan, decision, order/fill/settle, feed observation, rate-limit event). The bus fans out to the JSONL audit stream (§14) and the TUI (§13). This is how the operator sees *all* agent communications live.
 
-## 4. Repository layout (10 source files, combinable further)
+## 4. Repository layout (11 source files, combinable further)
 
 ```
 kalshi-v2/
@@ -61,11 +66,12 @@ kalshi-v2/
   internal/calib/calib.go       // registry, Brier/ECE, calibrate(raw) → p_cal
   internal/risk/risk.go         // durable ledger, caps, Kelly sizing, lifecycle state machine
   internal/pipeline/pipeline.go // Decide() + DecideExit() — the pure gate chain
-  internal/audit/audit.go       // JSONL stream, run_id, correlation_id
-  internal/app/app.go           // loop wiring (poll/ws/settle/reconcile) + TUI
+  internal/audit/audit.go       // event bus + JSONL stream, run_id, correlation_id
+  internal/tui/tui.go           // multitab operator console (lipgloss) — pure view, never writes
+  internal/app/app.go           // loop wiring (poll/ws/settle/reconcile) + TUI lifecycle
 ```
 
-One file per package (tests separate). That's the whole build: ~10 logic files vs. v1's 50+.
+One file per package (tests separate). That's the whole build: ~11 logic files vs. v1's 50+.
 
 ## 5. Core domain model (`domain/types.go`)
 
@@ -161,22 +167,62 @@ Every fill opens a `Position` with three exit paths, plus settle:
 
 ## 12. Exchange contract (`exchange/client.go`)
 
-- Typed wrappers for: `market/orderbooks`, `markets/{t}`, `portfolio/positions` (market-level), `portfolio/orders`, `portfolio/fills`, `portfolio/settlements`, `portfolio/balance`, order POST/DELETE, WS `orderbook_delta` + `fills`.
+- Typed wrappers for: `markets`, `markets/orderbooks`, `markets/{t}`, `portfolio/positions` (market-level), `portfolio/orders`, `portfolio/fills`, `portfolio/settlements`, `portfolio/balance`, order POST/DELETE, WS `orderbook_delta` + `fills`.
 - **Response schema validation at boot against a live snapshot** — v1 assumed `settled_amount` existed and logged `amt=0` forever. No assumed fields; every field used is asserted present once at startup.
 - Shared token bucket (Basic tier ≈ 20 req/s), 429 backoff (worked — keep).
+- **Rate-limit telemetry:** the token bucket and every HTTP/WS call publish a structured event to the bus — tokens available/capacity, refill rate, req/s (instant + 1m avg), per-endpoint counters, 429s, backoff sleeps, WS reconnect/backoff. This feeds the RATE LIMITS tab (§13) live; the operator sees budget pressure before it becomes a silent research freeze.
 
-## 13. Audit & observability (`audit/audit.go`)
+## 13. Operator console — multitab TUI (`tui/tui.go`, lipgloss)
 
-- One append-only JSONL per UTC day: `audit/2026-12-14.jsonl`; every event carries `run_id` (per process) + `correlation_id` (through research → underwrite → order → fill → settle).
-- TUI page 1: exposure/day-cap, lane calibration coverage, underwriter budget remaining, open/filled/settled, P/L.
+The operator console is a first-class deliverable, not a pretty logging afterthought. It renders the *live state of every plane* in one screen and is the human's window into all agent communications.
 
-## 14. Ops & safety (`cmd/kalshi/main.go`, deploy)
+**Principles**
+- Pure view: the TUI only reads (event bus + risk ledger + bank snapshot); it never mutates state and is never on the write path. A TUI crash must not stop the engine.
+- Same data, same labels as the audit stream: every row shown carries `run_id` / `correlation_id`, so what you see on screen is exactly what is logged.
+- Styled with **lipgloss** (v1 already used it): rounded borders, accent-colored tab bar, per-agent colors, semantic status colors, word wrap, sticky headers, mouse-wheel + keyboard scrolling.
+- Redraw: 500 ms tick + event-driven invalidation (only dirty tabs re-render). Resize-safe: SIGWINCH debounce (~200 ms) + implausible-geometry guard (v1's TUI resize bugs are the cautionary tale; see `SPEC.md` §7.9).
+- Non-TTY: auto-disable; JSONL + stderr remain the interface (headless/systemd runs).
+- `q` quits; in live mode quit requires confirmation ("Trading stays live until you stop the process — quit TUI only? [y]es/[n]o").
+
+**Tabs (Tab / 1–9 to switch)**
+
+| # | Tab | Contents (live) |
+|---|---|---|
+| 1 | **OVERVIEW** | equity, balance, portfolio value; exposure used / day cap (bar); risk-lock status + reason; per-lane calibration coverage; underwriter budget used this hour; open / filled / settled / pulled counts; P/L (realized, unrealized, fees); uptime, run_id, UTC clock, dry-run badge |
+| 2 | **RATE LIMITS** | token bucket level bar (Basic ≈ 20 req/s); instant + 1m avg req/s; per-endpoint request counters; 429 + backoff events; WS connection state (connected/reconnecting, next retry, backoff multiplier); quota headroom estimate |
+| 3 | **AGENTS** | *all agent communications* in per-agent panes: RESEARCH (context → prompts → raw reads), VERIFIER (level/conf), COMMUNICATOR (probability JSON), UNDERWRITER (verdicts incl. veto taxonomy + reason), EXECUTOR (gate-by-gate decisions, skips with reasons), SWEEPER (pass progress, class counts), SETTLE (outcomes), FEEDS (observations). Color-per-agent, newest-first, filterable by correlation_id |
+| 4 | **BANK** | live ledger: balance, portfolio value, equity, session-start anchor, realized/unrealized P/L, fees; positions table (ticker, side, count, entry, mark, P/L); warnings when equity < threshold |
+| 5 | **BOOKS** | live orderbooks: ticker, yes_bid / yes_ask, no_bid / no_ask, spread, depth, mid, schema class, freshness age; sortable (spread, depth, class) and filterable (/ [filter]); stale books flagged |
+| 6 | **TRADES** | orders + fills + settlements in one live feed: time, ticker, side, size, price, status, entry edge, p_cal, exit reason (take-profit / adverse stop / dead-money / settle); per-trade P/L; rejected orders with exchange error |
+| 7 | **CALIBRATION** | per-lane (source·category·series) Brier score, ECE, sample counts, bin table (predicted vs observed rate), freeze/unfreeze state — the evidence behind every "calibrated or silent" decision |
+| 8 | **AUDIT** | live tail of the JSONL audit stream; filter by agent / correlation_id / severity; jump-to-line via search |
+| 9 | **HELP** | key bindings, tab map, flag reference |
+
+**Key bindings**
+- `Tab` / `1`–`9`: switch tab · `↑↓`/`PageUp/PageDown`/mouse wheel: scroll · `/`: filter current tab · `r`: reset view · `F5`: force full refresh · `q`: quit (TUI only, engine keeps running; double-`q` in live mode = confirm)
+
+**What each tab makes visible (and why it matters to the invariants)**
+- RATE LIMITS → proves research never silently froze on quota (I4-adjacent).
+- AGENTS → the full communication trail on one screen; the "underwriter froze trading" failure (I4) would be visible in real time as a wall of vetoes.
+- BANK → honest equity P/L on screen, not cash-vs-cash confusion from v1's ledger bugs.
+- TRADES → every placed/pulled order with its reason; the NOAKAMARA stack (I1) becomes visible the moment the first re-arm lands.
+- CALIBRATION → the I2 freeze rule in action: lanes flip to research-only with the Brier evidence on screen.
+
+## 14. Audit & observability (`audit/audit.go`)
+
+- **Event bus** is the single source of agent communication: every agent publishes structured events (research, verifier, communicator, underwriter, decisions, orders, fills, settlements, feeds, rate-limit events, risk-lock changes). The bus fans out to (a) the JSONL writer and (b) the TUI — one event, two consumers, identical semantics.
+- One append-only JSONL per UTC day: `audit/2026-12-14.jsonl`; every line carries `ts`, `run_id` (per process), `correlation_id` (threaded research → underwrite → order → fill → settle), agent, event type, payload.
+- **Replay as a first-class consumer:** the parser for the JSONL stream is shared with the replay harness (I3), so a recorded day is a test fixture.
+- TUI AUDIT tab tails this file live; the AGENTS tab shows the same events grouped per agent.
+
+## 15. Ops & safety (`cmd/kalshi/main.go`, deploy)
 
 - `--dry-run` default true; live mode hard-fails at boot unless `--base` is production URL **and** `--allow-real` is set.
 - Deploy: one launcher script; engine + board sweeper as separate processes sharing `schema.json` and `risk_state.json`.
+- **Headless mode:** TUI auto-disables on non-TTY/systemd; stderr + JSONL audit remain the operator interface, and the engine must never depend on a terminal.
 - **Restart drill** is a scripted, CI-able test: start → place sim orders → `kill -9` → restart → verify caps hold. This drill is the v2 release gate.
 
-## 15. Test & release plan (paper-first, confirmed)
+## 16. Test & release plan (paper-first, confirmed)
 
 | Phase | Deliverable | Exit criteria |
 |---|---|---|
@@ -187,5 +233,7 @@ Every fill opens a `Position` with three exit paths, plus settle:
 | M4 | Write plane: execution + lifecycle | Paper fills, exits fire, anti-martingale blocks |
 | M5 | Calibration live on paper | Freeze rule triggers on a deliberately bad lane |
 | M6 | Release: replay + soak + small live | Replay of v1 24h CSV blocks both killer trades; 48h demo soak; then small live |
+
+TUI lands with the plane it renders: OVERVIEW/BANK from M1, BOOKS from M1, AGENTS/TRADES from M2–M4, RATE LIMITS from M1, CALIBRATION from M5. The console is exercised in every phase's acceptance run, so the operator is trained before real money is on.
 
 **The v2 release gate is the replay test at M6:** feed the v1 24-hour order CSV through `Decide` — the NOAKAMARA stack must stop at ≤ 3 contracts and every RSOATM re-bid after a 5¢ adverse move must be denied.
