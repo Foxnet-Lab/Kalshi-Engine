@@ -1,8 +1,8 @@
 # Kalshi Engine v2 — Ground-Up Rebuild Specification
 
 **Date:** 2026-12-14
-**Status:** v1.4 — decisions locked (Go single binary · spec lives here · paper-first sequencing); exchange contract made normative per current Kalshi docs (checked 2026-12-14)
-**Target codebase:** new `kalshi-v2` module (engine source to live under `Foxnet-Lab`; this file is its spec)
+**Status:** v1.5 — decisions locked (Go single binary · spec lives here · paper-first sequencing); normative exchange contract (§12, checked 2026-12-14), configuration contract (§18), replay harness (§19.1)
+**Target codebase:** new `kalshi-v2` module (engine source to live under `Foxnet-Lab` — per operator decision, code will live in the `Kalshi-Engine` repo under `code/` when scaffolding begins; this file is its spec)
 
 ## 1. Mandate
 
@@ -64,7 +64,7 @@ Four planes + a cross-cutting event bus + a dormant operator copilot:
 ```
 
 - **Read plane** — everything that observes reality: board sweeper, live order books (WS), external context feeds (weather, injuries, trades, polls, econ calendar, FX…), settlement/fill events.
-- **Decision plane** — pure. Signal in → calibrated probability → edge → decision out. No network, no mutable globals, no time-of-day reads except what is passed in `state`.
+- **Decision plane** — pure. Signal in → calibrated probability → edge → decision out. No network, no mutable globals, no time-of-day reads except what's passed in `state`.
 - **Write plane** — the only code that touches Kalshi: one exchange client, one audit writer, one risk-ledger writer.
 - **Memory plane** — the recording + inference layer: an embedding agent subscribes to the event bus, stores every market's full lifecycle point-in-time (research, context, book path, our trades, settlement), builds vectors, and serves analog/base-rate inference back into research and calibration. See §15.
 - **Copilot** — a dormant watcher over the whole program: it subscribes to the bus like any consumer, holds read access to every store (risk ledger, calibration registry, memory, bank, positions), and wakes only on an operator request (TUI CONSOLE tab, `--ask` one-shot, or local socket). On request it can **inform** (answer from live state + memory inference), **inject** (push point-in-time context/facts into the pipe for future research passes), and **communicate directives** (flagged steering that respects every invariant). Frozen by default; see §17.
@@ -302,7 +302,7 @@ The operator console is a first-class deliverable, not a pretty logging aftertho
 
 - **Event bus** is the single source of agent communication. Every agent publishes one structured event; the bus fans out to (a) the JSONL writer, (b) the TUI, (c) the memory plane, (d) the copilot. One event, all consumers, identical semantics.
 - One append-only JSONL per UTC day: `audit/2026-12-14.jsonl`; every line carries `ts`, `run_id` (per process), `correlation_id` (threaded research → underwrite → order → fill → settle, and copilot request → action), agent, event type, ticker, payload.
-- **Replay as a first-class consumer:** the JSONL parser is shared with the replay harness (I3), so a recorded day is a test fixture — and the memory plane can be rebuilt from audit alone.
+- **Replay as a first-class consumer:** the JSONL parser is shared with the replay harness (I3, §19.1), so a recorded day is a test fixture — and the memory plane can be rebuilt from audit alone.
 
 **Event schema (typed, versioned):**
 
@@ -474,7 +474,7 @@ The copilot is the operator's direct line into the whole program: it watches eve
 ### 17.1 Dormancy (frozen by default)
 
 - At rest the copilot is a bus subscriber + store reader: it accrues **zero** CPU, makes **zero** LLM calls, holds **zero** trading authority. It does not react to events; it only records what it observes (via the same bus the memory plane uses).
-- Wake conditions: an operator request on one of three channels — **TUI CONSOLE tab** (§13), **`kalshi-scan --ask "…"`** one-shot (headless), or the **local socket** JSON API (§17.5). Every wake is logged as `copilot.request`.
+- Wake conditions: an operator request on one of three channels — **TUI CONSOLE tab** (§13), **`kalshi --ask "…"`** one-shot (headless), or the **local socket** JSON API (§17.5). Every wake is logged as `copilot.request`.
 - After the request completes, it returns to dormancy. No follow-ups, no scheduled re-checks, no "I noticed…" messages unless asked.
 
 ### 17.2 What it can see (read access, everything)
@@ -503,7 +503,7 @@ The copilot is the operator's direct line into the whole program: it watches eve
 ### 17.5 Interfaces
 
 1. **TUI CONSOLE tab** — chat line + streaming answer; actions render as confirm prompts (`y`/`n`) before emission; full session history in the tab and in `copilot_actions`.
-2. **Headless one-shot** — `kalshi-scan --ask "what's my exposure and top 3 risks?"` prints the JSON/answer and exits; side-effecting classes require `--allow-copilot-inject`/`--allow-copilot-directives` and explicit flags, never implied.
+2. **Headless one-shot** — `kalshi --ask "what's my exposure and top 3 risks?"` prints the JSON/answer and exits; side-effecting classes require `--allow-copilot-inject`/`--allow-copilot-directives` and explicit flags, never implied.
 3. **Local socket** — Unix socket (default `~/.kalshi/copilot.sock`), JSON lines: `{request}` → `{response}`; enables an external chat client or operator tooling to reach the copilot without a terminal. Socket binds loopback only; in live mode it requires `--allow-copilot-socket`.
 
 ### 17.6 Answers are grounded & honest
@@ -520,14 +520,125 @@ The copilot is the operator's direct line into the whole program: it watches eve
 4. **Gate-integrity:** a directive "force buy T at 100 contracts" is refused/ignored — the owning component still routes through `Decide` and logs why the request was not effective.
 5. **Audit:** every request/response/action reconstructs from JSONL alone (I7).
 
-## 18. Ops & safety (`cmd/kalshi/main.go`, deploy)
+## 18. Configuration, ops & safety — the full contract
 
-- `--dry-run` default true; live mode hard-fails at boot unless `--base` is production URL **and** `--allow-real` is set.
-- Copilot flags: `--ask "…"` (one-shot, headless), `--copilot-socket` (enable local socket; live mode additionally requires `--allow-copilot-socket`), `--allow-copilot-inject`, `--allow-copilot-directives`.
-- Deploy: one launcher script; engine + board sweeper as separate processes sharing `schema.json`, `risk_state.json`, and `memory.db`.
-- **Headless mode:** TUI auto-disables on non-TTY/systemd; stderr + JSONL audit remain the operator interface, and the engine must never depend on a terminal.
-- **Memory hygiene:** `memory.db` is WAL + backed up daily; the tie-out job runs on a schedule; index rebuild is a documented recovery step; `--rebuild-index` flag rebuilds HNSW from `memory.db` or audit.
-- **Restart drill** is a scripted, CI-able test: start → place sim orders → `kill -9` → restart → verify caps hold. This drill is the v2 release gate.
+### 18.1 Precedence & bootstrap
+
+Resolution order for every tunable: **CLI flag > environment variable > config file > built-in default.** A set value always wins over a lower layer; the effective config (fully resolved, secrets redacted) is dumped to the audit stream at boot — the run is reproducible from logs alone (I7).
+
+One config file: `~/.kalshi/config.json` (path overridable with `--config`). Schema-versioned (`"config_version": 1`); unknown keys are a boot **warning**, never silent.
+
+### 18.2 Environment variables
+
+| Var | Purpose | Notes |
+|---|---|---|
+| `KALSHI_KEY_ID` | API key id (`KALSHI-ACCESS-KEY`) | never logged |
+| `KALSHI_KEY_FILE` | path to private-key PEM (Ed25519 or RSA) | file must be `0600`; alt: `KALSHI_KEY_PEM` inline PEM (avoid in prod) |
+| `KALSHI_BASE` | REST base URL (overrides `--base` default) | validated per §18.5 regardless of source |
+| `KALSHI_ALLOW_DEMO` | `=1` escape hatch permitting demo URL with `--allow-real` | logs a prominent boot warning |
+
+Credentials are read only from these vars / `--key-*` flags / config `credentials` block — **never from a deploy script**, never echoed. No key-looking string may appear in any default or template.
+
+### 18.3 CLI flags — the complete table
+
+**Identity & safety**
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--config` | `~/.kalshi/config.json` | config file path |
+| `--base` | prod URL (`https://api.elections.kalshi.com`) | REST base; must contain `trade-api/v2` |
+| `--key-id`, `--key-file` | env | API key id / private-key PEM path |
+| `--dry-run` | **true** | simulate placements (I8) |
+| `--allow-real` | false | required (with `--dry-run=false`) for live; both must be explicit |
+| `--allow-demo` | false | permit demo base in live mode (or `KALSHI_ALLOW_DEMO=1`) |
+
+**Risk (risk ledger, §7)**
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--max-daily-loss` | `5.00` | daily exposure cap ($) — day = UTC calendar day |
+| `--market-cap-contracts` | `3` | per-market held-contract cap |
+| `--market-cap-dollars` | `3.00` | per-market $ ceiling |
+| `--equity-fraction-cap` | `0.15` | max fraction of equity in one order (§9) |
+| `--risk-file` | `~/.kalshi/data/risk_state.json` | durable ledger path |
+
+**Pipeline (§6, §8, §11)**
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--min-edge-cents` | `2` | minimum net edge after fees (gate 5) |
+| `--min-calibration-n` | `20` | min samples before a lane may trade (gate 3) |
+| `--brier-freeze` | `0.25` | lane freeze threshold (I2) |
+| `--anti-martingale-cents` | `5` | adverse-move deny threshold (I6) |
+| `--exit-mode` | `sweep` | `sweep` (take-profit + dead-money on) or `hold` |
+| `--position-refresh` | `5000` ms | synchronous position refresh before placement (I1) |
+
+**Underwriter (§10)**
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--uw-hourly-budget` | `5` | approved placements per rolling hour, persisted (I4) |
+| `--uw-timeout` | `10` s | advisory timeout → fail-open to static caps + banner |
+
+**Copilot (§17)**
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--ask "…"` | — | headless one-shot copilot query; prints answer, exits |
+| `--copilot-socket` | off | enable `~/.kalshi/copilot.sock` (loopback only) |
+| `--allow-copilot-socket` | off | required to enable socket in live mode |
+| `--allow-copilot-inject` | off | skip per-inject confirmation (still fully audited) |
+| `--allow-copilot-directives` | off | arm directive class for headless/socket channels (TUI always confirms in place) |
+
+**Memory, audit, TUI (§13–§15)**
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--memory-db` | `~/.kalshi/data/memory.db` | SQLite store path |
+| `--calibration-file` | `~/.kalshi/data/calibration.json` | registry path |
+| `--audit-dir` | `~/.kalshi/logs/audit` | JSONL stream dir |
+| `--rebuild-index` | off | rebuild HNSW from `memory.db` (or audit JSONL if db lost) then exit |
+| `--headless` | auto | force TUI off (auto when non-TTY) |
+| `--sweep-interval`, `--book-conflate-ms` | `60` s / `150` ms | sweeper cadence, WS conflation |
+
+### 18.4 Config file — data-driven registries
+
+Everything domain-shaped lives in the config file, not code (§16). Shape (abridged; full JSON Schema ships with M0):
+
+```json
+{
+  "config_version": 1,
+  "tier": "basic",                       // token budgets (§12.3): basic|advanced|expert|premier|…
+  "risk": { "max_daily_loss": 5.0, "market_cap_contracts": 3, "market_cap_dollars": 3.0,
+              "equity_fraction_cap": 0.15, "exit_mode": "sweep" },
+  "models": { "primary": "…", "ladder": ["…"], "cooldown_s": 300 },
+  "domains": {                           // §16 registry — entries override/extend built-ins
+    "sports.nfl": {
+      "feeds": ["nfl.injuries", "nfl.rosters", "weather.venue", "nfl.pbp"],
+      "embed_features": "sports.default.v1",
+      "label_source": "league.pbp"
+    }
+  },
+  "feeds": { "weather.venue": {"kind":"openmeteo", "interval_s":900}, … },
+  "memory": { "vector_version": "1.0", "tieout_schedule": "0 */6 * * *" }
+}
+```
+
+### 18.5 Boot safety checks (hard-fail, in order)
+
+1. Config parses + schema-version known (unknown keys warn).
+2. Credentials present and key file `0600`.
+3. `--base` contains `trade-api/v2`; if live (`--dry-run=false`): `--allow-real` set, base is prod URL, else `KALSHI_ALLOW_DEMO=1` + warning banner.
+4. Exchange contract validation (§12.6) + endpoint-cost fetch (§12.3).
+5. Risk ledger loads; boot reconcile succeeds — else **trading locked, engine still serves read planes + copilot** (fail-safe, I1).
+6. Memory DB opens WAL; index rebuilds; audit dir writable.
+
+### 18.6 Runtime safety
+
+- Deploy: one launcher script (template committed, no secrets); engine + sweeper as separate processes sharing `schema.json`, `risk_state.json`, `memory.db` via configured paths.
+- Headless: TUI auto-off on non-TTY/systemd; stderr + JSONL remain the operator interface; the copilot stays reachable via `--ask`/socket.
+- Memory hygiene: `memory.db` WAL + daily backup; tie-out job on schedule; `--rebuild-index` documented recovery; audit JSONL can rebuild memory (I7).
+- **Restart drill** (scripted, CI-able; v2 release gate component): start → sim fills → `kill -9` → restart → caps hold, exposure restored from exchange truth, no settle-replay.
 
 ## 19. Test & release plan (paper-first, confirmed)
 
@@ -545,4 +656,33 @@ The copilot is the operator's direct line into the whole program: it watches eve
 
 Each tab lands with the plane it renders: OVERVIEW/BANK/BOOKS from M1, AGENTS/TRADES from M2–M4, RATE LIMITS from M1, MEMORY from M2b, CONSOLE from M2c, CALIBRATION from M5. The console is exercised in every phase's acceptance run, so the operator is trained before real money is on.
 
-**The v2 release gate is the replay test at M6:** feed the v1 24-hour order CSV through `Decide` — the NOAKAMARA stack must stop at ≤ 3 contracts and every RSOATM re-bid after a 5¢ adverse move must be denied.
+### 19.1 Replay harness — the M6 release gate, normative
+
+The harness (`replay/` package + `cmd` subcommand) is the proof of I3 and the gate to live money. It feeds historical inputs through the **real** `Decide`/`DecideExit` — no reimplementation, no test-mode shortcuts.
+
+**Inputs**
+- v1 fixtures: `docs/trade-orders-24h.csv`, `docs/trade-settlements-24h.csv`, `docs/raw_exchange_*.json` — plus, from M2 on, our own recorded audit JSONL days (the primary replay source going forward; the v1 CSV is the legacy adapter).
+- A `replay manifest` (JSON): fixture paths, initial `RiskState` (equity $25, fresh ledger), clock mode, expected-assertion set.
+
+**Reconstruction rules (v1 CSV adapter)**
+
+| v1 data | v2 type | Rule |
+|---|---|---|
+| order row (ticker, side, price, count, ts, status) | `Decision` input | each *placed* order is offered to `Decide` as if freshly proposed |
+| row ts | clock | harness clock advances monotonically; no wall-clock reads (I3) |
+| settlements CSV | `SettlePayload` + calibration record | applied in ts order after decisions |
+| book state at decision time | `Book` | from `raw_exchange_*.json` where present; **if absent, gate 4 (book sane) treats it as unsane → decision must be SKIP** — a fixture gap may never be turned into a permissive default |
+| v1 probabilities | `Signal.PYesRaw` | `PYesCal` unset → lane treated as below `--min-calibration-n` → **gate 3 must deny** (this is the intended outcome: v1's uncalibrated p=0.95 read cannot trade under v2) |
+| underwriter verdicts | `UnderwritePlan` | v1 recorded none → replay runs gates 1–8 under the **null plan** (pass-through advisor). Assertions must hold *without* underwriter help — the pure gates alone must block the killer trades. For v2-recorded days, recorded `underwrite.plan` events are injected verbatim. |
+
+**Assertions (all must pass; each is a named check in the report)**
+1. **NOAKAMARA cap:** cumulative accepted contracts on `KX…NOAKAMARA41-12` ≤ `--market-cap-contracts` (3) across the *entire* stream, including simulated restarts (the harness inserts ledger reloads at each v1 process boundary).
+2. **Anti-martingale:** every RSOATM-family bid whose price is > `--anti-martingale-cents` (5¢) below the ledger's `last_fill_price` for that ticker is denied unless a fresh `ResearchPassID` is present in the fixture.
+3. **Daily cap:** exposure never exceeds `--max-daily-loss` at any point in the stream.
+4. **Calibrated-or-silent:** zero orders accepted from lanes with `n < min-calibration-n` (the whole v1 stream qualifies — so the correct v2 replay of v1's day places **zero** orders; the assertions above are the belt, this is the suspenders).
+5. **Determinism (I3):** two runs produce byte-identical decision sequences (golden hash of decisions committed as a fixture).
+6. **Ledger survival:** at each simulated restart boundary, the post-reload `RiskState` equals the pre-kill state exactly.
+
+**Output & CI:** the harness emits a JSON report — per-input decisions (gate failed, reason, correlation id), per-assertion pass/fail, exposure timeline — written to the audit stream and to a fixture directory. It runs in CI (`go test ./internal/pipeline/... -tags=replay`) and is the **M6 exit criterion**; small-live approval requires a green replay on both the v1 CSV and the latest recorded soak day.
+
+**The v2 release gate remains:** feed the v1 24-hour order CSV through `Decide` — the NOAKAMARA stack must stop at ≤ 3 contracts and every RSOATM re-bid after a 5¢ adverse move must be denied.
