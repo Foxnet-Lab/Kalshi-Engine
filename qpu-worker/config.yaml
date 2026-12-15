@@ -1,0 +1,26 @@
+# qpu-worker configuration (docs/QPU-ENHANCEMENT-SPEC.md §5).
+# Feature keys are extracted from each settled/active record in the memory dir;
+# missing keys default to 0.0.
+features:
+  - mid
+  - book_imbalance
+  - spread
+  - tte_hours
+  - series_enc
+  - feed_delta
+
+kernel:
+  qubits: 12          # PCA components N (8 <= N <= 16, matches qubit count)
+  pca_n: 10
+  reps: 2
+  entanglement: linear
+  analog_threshold: 0.5   # kernel similarity threshold for analog_count
+  top_k: 5                # mean top-k similarity -> kernel_confidence
+
+calibration:
+  svc_c: 1.0
+  isotonic: true          # SVC(precomputed) decision scores -> isotonic probability
+
+shots: 4096
+ttl_hours: 12
+ibm_timeout_s: 900

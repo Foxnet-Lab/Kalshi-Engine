@@ -1,0 +1,34 @@
+[project]
+name = "qpu-worker"
+version = "0.1.0"
+description = "Offline IBM Quantum (Qiskit) job runner: computes quantum-kernel priors for kalshi-v2 and drops an atomic qpu_priors.json artifact."
+requires-python = ">=3.9,<3.13"      # Qiskit lags new CPython releases; uv fetches 3.12
+dependencies = [
+    "numpy>=1.26",
+    "scikit-learn>=1.4",
+    "qiskit>=1.1",
+    "qiskit-aer>=0.15",
+    "qiskit-machine-learning>=0.7",
+    "qiskit-ibm-runtime>=0.28",
+]
+
+[project.optional-dependencies]
+dev = [
+    "jsonschema>=4.20",
+    "pytest>=8.0",
+    "pyyaml>=6.0",
+]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["qpu_worker"]
+py-modules = ["extract", "kernel_model", "run_worker"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "aer: requires qiskit-aer (heavy kernels end-to-end)",
+]

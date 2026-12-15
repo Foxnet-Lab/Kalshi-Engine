@@ -1,0 +1,12 @@
+# QPU enhancement spec (docs/QPU-ENHANCEMENT-SPEC.md)
+# Runtime drop zone
+artifacts/
+*.tmp
+# Python worker
+qpu-worker/.venv/
+__pycache__/
+.pytest_cache/
+*.pyc
+# Go
+code/bin/
+qpu-worker/k_train.npy

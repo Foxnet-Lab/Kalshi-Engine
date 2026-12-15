@@ -15,9 +15,11 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"time"
 
 	"kalshi-v2/internal/audit"
 	"kalshi-v2/internal/exchange"
+	"kalshi-v2/internal/read"
 )
 
 func main() {
@@ -29,6 +31,9 @@ func main() {
 		allowReal = flag.Bool("allow-real", false, "required (with --dry-run=false) for live")
 		auditDir  = flag.String("audit-dir", defaultHome()+"/.kalshi/logs/audit", "JSONL audit stream dir (§14)")
 		skipNet   = flag.Bool("no-net", false, "skip network boot checks (CI/offline): contract + costs are skipped, credentials not required")
+		qpuFeed   = flag.String("qpu-feed", "", "path to qpu_priors.json artifact (empty = QPU seam disabled; missing/invalid/expired logs a warning and runs 100% classically)")
+		qpuPoll   = flag.Duration("qpu-poll-interval", 30*time.Second, "QPU file poll interval (mtime/SHA-256 dedup)")
+		qpuLane   = flag.String("qpu-lane-mode", "shadow", "QPU lane mode: shadow (score in §8 calibration only) or active (participates in Decide if §8-unfrozen)")
 	)
 	flag.Parse()
 
@@ -73,6 +78,20 @@ func main() {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "boot fail: client: %v\n", err)
 		os.Exit(1)
+	}
+
+	// QPU seam (docs/QPU-ENHANCEMENT-SPEC.md §4): optional Read Plane loader.
+	// Zero QPU runtime dependency — Go never imports quantum libraries; the
+	// worker drops an atomic artifact which this goroutine ingests.
+	if *qpuFeed != "" {
+		l := read.NewQPULoader(bus, *qpuFeed, *qpuPoll, read.LaneMode(*qpuLane))
+		if l == nil {
+			fmt.Fprintf(os.Stderr, "boot fail: invalid --qpu-lane-mode %q (shadow|active)\n", *qpuLane)
+			os.Exit(1)
+		}
+		go l.Run(context.Background())
+		fmt.Printf("  qpu-feed: %s (%s lane, poll %s) — classical fallback enforced on missing/invalid/expired\n",
+			*qpuFeed, *qpuLane, *qpuPoll)
 	}
 
 	ctx := context.Background()

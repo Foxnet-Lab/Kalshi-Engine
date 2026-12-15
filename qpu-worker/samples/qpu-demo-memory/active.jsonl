@@ -1,0 +1,6 @@
+{"ticker": "KXDEMOACT-0", "series": "KXDEMOACT", "now_ts": "2026-12-15T06:24:48.815453Z", "mid": 0.4708, "book_imbalance": -0.1286, "spread": 0.1062, "tte_hours": 12.69, "series_enc": 3.1353, "feed_delta": -0.062}
+{"ticker": "KXDEMOACT-1", "series": "KXDEMOACT", "now_ts": "2026-12-15T06:24:48.815453Z", "mid": 0.4846, "book_imbalance": -0.0625, "spread": 0.0479, "tte_hours": 12.74, "series_enc": 3.1353, "feed_delta": 0.0847}
+{"ticker": "KXDEMOACT-2", "series": "KXDEMOACT", "now_ts": "2026-12-15T06:24:48.815453Z", "mid": 0.4829, "book_imbalance": 0.2891, "spread": 0.075, "tte_hours": 3.38, "series_enc": 3.1353, "feed_delta": 0.0999}
+{"ticker": "KXDEMOACT-3", "series": "KXDEMOACT", "now_ts": "2026-12-15T06:24:48.815453Z", "mid": 0.6008, "book_imbalance": 0.3752, "spread": 0.1126, "tte_hours": 40.89, "series_enc": 3.1353, "feed_delta": -0.0667}
+{"ticker": "KXDEMOACT-4", "series": "KXDEMOACT", "now_ts": "2026-12-15T06:24:48.815453Z", "mid": 0.4957, "book_imbalance": -0.229, "spread": 0.0601, "tte_hours": 3.76, "series_enc": 3.1353, "feed_delta": -0.0242}
+{"ticker": "KXDEMOACT-5", "series": "KXDEMOACT", "now_ts": "2026-12-15T06:24:48.815453Z", "mid": 0.6456, "book_imbalance": -0.1878, "spread": 0.0984, "tte_hours": 22.39, "series_enc": 3.1353, "feed_delta": -0.0154}

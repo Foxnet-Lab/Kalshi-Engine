@@ -9,10 +9,19 @@
 
 ## Contents
 
-- **`SPEC.md`** — the full spec: architecture, every component, the runtime configuration, the 24-hour operational record, every trade the engine made (55 orders / 10 settlements), what worked, what didn't, the loss decomposition, and prioritized recommendations.
-- **`docs/trade-orders-24h.csv`** — all 55 orders from the 24h window (exchange-authoritative).
-- **`docs/trade-settlements-24h.csv`** — all 10 settlements with per-market P/L.
-- **`docs/raw_exchange_*.json`** — raw exchange API snapshots (orders / settlements / positions / balance) taken 2026-12-14 02:36 UTC.
+- **`SPEC.md`** — the v1 post-mortem: architecture, every component, the 24-hour operational record, every trade (55 orders / 10 settlements), what worked, what didn't, loss decomposition, prioritized fixes.
+- **`BUILD-SPEC-V2.md`** — the v2 ground-up rebuild spec (invariants I1–I11, four planes, pure `Decide` gate chain, risk ledger, calibration, memory plane, book hub, token governor, dormant copilot, replay harness). v2.6 as of the last review pass.
+- **`docs/QPU-ENHANCEMENT-SPEC.md`** + **`code/internal/read/qpu_loader.go`** + **`qpu-worker/`** — the offline IBM Quantum prior seam: a standalone Qiskit worker drops an atomic `qpu_priors.json` artifact (quantum-kernel probabilities over settled history) which the Go engine ingests via one Read Plane loader + a `qpu.priors` bus event — zero runtime QPU dependency, strict classical fallback. Shared contract: `contracts/qpu_priors.schema.json` (validated by both Go and Python tests).
+- **`docs/`** — trade CSVs (24h), raw exchange snapshots, M0 code status, review passes.
+- **`code/`** — the v2 Go module skeleton (M0: `domain` / `audit` / `exchange` / `read`), build-tested, `go test ./...` green.
+
+## Quickstart
+
+```
+make test        # go vet+test (code/) AND pytest (qpu-worker/), both green
+make qpu-aer     # offline worker on the sample dataset -> artifacts/qpu_priors.json
+make qpu-ibm     # (needs IBM Quantum Open Plan creds) same, on real hardware
+```
 
 ## TL;DR of the review
 

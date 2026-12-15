@@ -1,0 +1,30 @@
+# Kalshi-Engine root makefile (docs/QPU-ENHANCEMENT-SPEC.md §2).
+# Go and Python are strictly isolated: `go build/test` never needs Python/Qiskit,
+# `test-qpu` runs inside the qpu-worker venv.
+
+PYTHON := .venv/bin/python
+
+.PHONY: test-go test-qpu test qpu-aer qpu-ibm qpu-setup demo-artifact
+
+# --- Go engine (kalshi-v2) ---
+test-go:
+	cd code && go vet ./... && go test -timeout 120s ./...
+
+# --- Offline QPU worker ---
+qpu-setup:
+	cd qpu-worker && uv venv --python 3.12 .venv
+
+test-qpu:
+	cd qpu-worker && $(PYTHON) -m pytest -q
+
+# --- all tests (both sides) ---
+test: test-go test-qpu
+
+# --- worker runs (drop an atomic artifact to artifacts/) ---
+qpu-aer:
+	cd qpu-worker && $(PYTHON) run_worker.py --memory-dir samples/qpu-demo-memory --output ../artifacts/qpu_priors.json --mode aer --qubits 8 --pca-n 6 --shots 512
+
+qpu-ibm:
+	cd qpu-worker && $(PYTHON) run_worker.py --memory-dir samples/qpu-demo-memory --output ../artifacts/qpu_priors.json --mode ibm
+
+demo-artifact: qpu-aer
