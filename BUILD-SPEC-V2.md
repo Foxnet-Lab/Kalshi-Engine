@@ -1,7 +1,7 @@
 # Kalshi Engine v2 — Ground-Up Rebuild Specification
 
 **Date:** 2026-12-14
-**Status:** v1.6 — decisions locked (Go single binary · spec lives here · paper-first sequencing); normative exchange contract (§12, checked 2026-12-14), configuration contract (§18), replay harness (§19.1), sports entity/facts schema (§15.7), resilience & degraded modes (§18.7)
+**Status:** v1.7 — decisions locked (Go single binary · spec lives here · paper-first sequencing); normative exchange contract (§12, checked 2026-12-14, incl. §12.9 book streaming & buffering), configuration contract (§18), replay harness (§19.1), sports entity/facts schema (§15.7), resilience & degraded modes (§18.7)
 **Target codebase:** new `kalshi-v2` module (engine source to live under `Foxnet-Lab` — per operator decision, code will live in the `Kalshi-Engine` repo under `code/` when scaffolding begins; this file is its spec)
 
 ## 1. Mandate
@@ -122,7 +122,7 @@ Decide(state RiskState, m Market, b Book, sig Signal, plan UnderwritePlan) → D
  1. market eligible      status open · verified · not <5min to close
  2. signal fresh         ResearchPassID current · source allowed
  3. calibrated           lane has n≥20 samples · Brier < 0.25 · p = calib.Apply(sig)
- 4. book sane            both sides present · spread sane · depth ≥ min
+ 4. book sane            both sides present · spread sane · depth ≥ min · book fresh (§12.9)
  5. fee-aware edge       net = p_cal − ask − fee(ask), fee = ⌈0.07·P·(1−P)·100⌉/100
  6. risk caps            per-market count ≤ cap · per-market $ ≤ ceiling ·
                          daily exposure + order ≤ day cap · resting ≤ budget
@@ -257,6 +257,40 @@ The demo REST prefix is validated at boot (§12.6) — never assume prod and dem
 
 Every call publishes a `ratelimit` event: bucket, tokens available/capacity, refill, cost, endpoint, status code, backoff ms. Every WS transition publishes `ws.state`. No call is silent — the RATE LIMITS tab renders this (§13).
 
+### 12.9 Book streaming & buffering pipeline (`exchange` hub → consumers) — normative
+
+The book hub is the engine's heart rate: every gate-4 check, every lifecycle mark, the BOOKS tab, and the memory plane's book path all read from it. Its contract is explicit because "books that lie" is the most expensive silent failure a trading engine can have.
+
+**Pipeline stages**
+
+```
+WS frames ──▶ raw channel (bounded 4096) ──▶ applier ──▶ per-market Book store
+                 (drop+resnapshot            (clock-ordered,        │
+                  on overflow)                gap-detecting)        ├─▶ conflation coalescer (150 ms/market)
+                                                                    │    └─▶ BookUpdate events → bus consumers
+                                                                    └─▶ Latest(ticker) — immediate read, no queue
+```
+
+1. **Raw ingest channel:** bounded (default 4096 frames). The WS read loop **never blocks** on processing and never applies frames inline. On overflow: drop the queued frames, mark affected markets dirty, immediately request `get_snapshot` for them — a gap is repaired by replacement, never by guessing. Dropped-frame counts are telemetry (§12.8), never silent.
+2. **Applier — consistency rules:**
+   - A snapshot **replaces** that market's state entirely.
+   - Deltas apply only when the frame's exchange `clock` ≥ the stored clock for that market; a lower/stale clock is discarded and counted.
+   - A detected gap (delta for a level the applier has never seen, or `clock` jump) → mark dirty → `get_snapshot` repair. **Never patch a book across a gap; a torn book must be impossible to publish** — the store only ever exposes internally consistent states.
+3. **Conflation coalescer (150 ms per market, `--book-conflate-ms`):** collapses bursts of deltas into at most one published `BookUpdate` per market per window, always carrying the *latest fully-applied* state + its monotonic `seq`. Consumers never observe intermediate states of a burst — only consistent, ordered states. Intermediate states are still visible to the applier's internal store (used for depth accounting) but not fanned out.
+4. **Two consumption modes (backpressure policy):**
+   - **`Latest(ticker)`** — pull semantics: pipeline (gate 4), lifecycle marks, BOOKS tab read the store's latest consistent book directly. **No unbounded per-consumer queues exist**; a slow consumer cannot back up the stream, it just sees newer data next time it reads.
+   - **Bus `BookUpdate` events** — push semantics for the memory plane, which records ≥1/15 s per market plus on significant moves (≥ `--book-record-move-cents`, default 2¢), sampling on its own clock from `Latest`, never from a queue it can't keep up with.
+5. **Staleness (ties to gate 4):** every `Book` carries `At` (exchange ts) and local receive time; the hub exposes `Age(ticker)`. Default stale threshold **5 s** (`--book-stale-ms`); stale books are flagged, and **gate 4 treats stale as unsane → SKIP** — the engine would rather place nothing than trade a book it can't see. Stale-count renders in BOOKS/OVERVIEW.
+6. **Subscription set management (token-aware):** the hot set is bounded (default 500 markets): schema-narrowed targets + markets with resting orders + open positions, maintained via `add_markets`/`delete_markets` (`update_interval_ms` fixed per market class). Off-boarded markets fall back to sweep-cadence REST. Every membership change is an event (AGENTS tab shows the hot set size).
+7. **REST fallback (WS down, §18.7):** batch-poll `GET /markets/orderbooks` for the hot set at a token-aware cadence (default one batch per 5 s, sized to the Read budget), stamped with the same `At`/staleness rules so gates behave identically regardless of transport.
+8. **Telemetry (all to the bus, rendered in RATE LIMITS + BOOKS):** frames/s in, conflation ratio, dropped-frame count, resnapshot count, gap-repair count, stale-market count, hot-set size, `Latest` read latency (p99).
+
+**Acceptance tests (M1):**
+1. **Load soak:** replay ≥10k deltas/s across ≥500 markets for 60 s → memory bounded, zero torn books published, conflation ratio and drop counts reported, decision plane only ever saw consistent states (asserted by a checker consumer).
+2. **Gap injection:** drop/duplicate/reorder delta frames → books repaired via snapshot; a checker consumer never observed a mid-gap state.
+3. **WS kill mid-burst:** kill the WS during a delta burst → REST fallback serves books marked with correct `At`; after reconnect + resnapshot, hub state equals REST truth for the hot set (exact compare).
+4. **Staleness:** freeze the feed on one market → after 5 s it is flagged stale and `Decide` gate 4 SKIPs it with reason `book_stale`.
+
 ## 13. Operator console — multitab TUI (`tui/tui.go`, lipgloss)
 
 The operator console is a first-class deliverable, not a pretty logging afterthought. It renders the *live state of every plane* in one screen and is the human's window into all agent communications.
@@ -274,10 +308,10 @@ The operator console is a first-class deliverable, not a pretty logging aftertho
 | # | Tab | Contents (live) |
 |---|---|---|
 | 1 | **OVERVIEW** | equity, balance, portfolio value; exposure used / day cap (bar); risk-lock status + reason; per-lane calibration coverage; underwriter budget used this hour; open / filled / settled / pulled counts; P/L (realized, unrealized, fees); uptime, run_id, UTC clock, dry-run badge |
-| 2 | **RATE LIMITS** | Read/Write token-bucket bars (tokens available / capacity, refill rate, burst headroom — §12.3); instant + 1m avg req/s; per-endpoint cost + counter table (from `/account/endpoint_costs`); 429 + backoff events; WS connection state (connected/reconnecting, next retry, backoff multiplier); quota headroom estimate |
+| 2 | **RATE LIMITS** | Read/Write token-bucket bars (tokens available / capacity, refill rate, burst headroom — §12.3); instant + 1m avg req/s; per-endpoint cost + counter table (from `/account/endpoint_costs`); 429 + backoff events; WS connection state (connected/reconnecting, next retry, backoff multiplier); book-hub telemetry (frames/s, conflation ratio, drops, resnapshots, stale markets — §12.9); quota headroom estimate |
 | 3 | **AGENTS** | *all agent communications* in per-agent panes: RESEARCH (context → prompts → raw reads), VERIFIER (level/conf), COMMUNICATOR (probability JSON), UNDERWRITER (verdicts incl. veto taxonomy + reason), EXECUTOR (gate-by-gate decisions, skips with reasons), SWEEPER (pass progress, class counts), SETTLE (outcomes), FEEDS (observations), EMBEDDER (captures + inferences), COPILOT (requests/actions/audit trail). Color-per-agent, newest-first, filterable by correlation_id |
 | 4 | **BANK** | live ledger: balance, portfolio value, equity, session-start anchor, realized/unrealized P/L, fees; positions table (ticker, side, count, entry, mark, P/L); warnings when equity < threshold |
-| 5 | **BOOKS** | live orderbooks: ticker, yes_bid / yes_ask, no_bid / no_ask, spread, depth, mid, schema class, freshness age; sortable (spread, depth, class) and filterable (/ [filter]); stale books flagged |
+| 5 | **BOOKS** | live orderbooks: ticker, yes_bid / yes_ask, no_bid / no_ask, spread, depth, mid, schema class, freshness age; sortable (spread, depth, class) and filterable (/ [filter]); stale books flagged; hot-set membership + book-hub health (drops, resnapshots, gap repairs) visible at top |
 | 6 | **TRADES** | orders + fills + settlements in one live feed: time, ticker, side, size, price, status, entry edge, p_cal, exit reason (take-profit / adverse stop / dead-money / settle); per-trade P/L; rejected orders with exchange error |
 | 7 | **CALIBRATION** | per-lane (source·domain·category) Brier score, ECE, sample counts, bin table (predicted vs observed rate), freeze/unfreeze state, memory-seeded priors — the evidence behind every "calibrated or silent" decision |
 | 8 | **MEMORY** | memory-plane stats: records / facts / vectors by domain, labeled coverage (%), tie-out status, recent captures & label events; jump to analog inspection for any settled market |
@@ -290,7 +324,7 @@ The operator console is a first-class deliverable, not a pretty logging aftertho
 - In CONSOLE: type to chat, `Enter` sends, `Esc` cancels a pending action, `Ctrl+C` clears the input line. Side-effecting actions (inject/directive) show a confirm prompt bound to `y`/`n` before anything is emitted.
 
 **What each tab makes visible (and why it matters to the invariants)**
-- RATE LIMITS → token pressure per bucket (read/write) visible before research silently freezes on quota (I4-adjacent).
+- RATE LIMITS → token pressure per bucket (read/write) visible before research silently freezes on quota (I4-adjacent); book-hub telemetry makes "books that lie" impossible to miss.
 - AGENTS → the full communication trail on one screen; the "underwriter froze trading" failure (I4) would be visible in real time as a wall of vetoes.
 - BANK → honest equity P/L on screen, not cash-vs-cash confusion from v1's ledger bugs.
 - TRADES → every placed/pulled order with its reason; the NOAKAMARA stack (I1) becomes visible the moment the first re-arm lands.
@@ -322,6 +356,7 @@ const (
     EvSettle          EventType = "settle"
     EvRateLimit       EventType = "ratelimit"
     EvWSState         EventType = "ws.state"
+    EvBookUpdate      EventType = "book.update"
     EvFeedObs         EventType = "feed.observation"
     EvMemorySnapshot  EventType = "memory.snapshot"
     EvMemoryLabel     EventType = "memory.label"
@@ -358,6 +393,10 @@ type FillPayload struct { TradeID, OrderID string; Price, Count float64 }
 type SettlePayload struct { Outcome string; Revenue, Fees, PnL float64 }
 type RateLimitPayload struct { Bucket, Tokens, Refill, ReqPerSec float64; Endpoint string; StatusCode int; BackoffMS int64 }
 type WSStatePayload struct { State string; Markets int; BackoffMS int64 }
+type BookUpdatePayload struct { Seq int64; YesBid, YesAsk, NoBid, NoAsk, Mid, Spread float64; Depth float64; Stale bool; Source string } // source: ws|rest
+```
+
+```go
 type FeedObservationPayload struct { FeedID, Key string; Value float64; Text string; Source string }
 type MemoryLabelPayload struct { Ticker string; Outcome float64; LabelSource string; TiedOut bool }
 type RiskLockPayload struct { Locked bool; Reason string; ExposureUsed float64 }
@@ -399,7 +438,7 @@ From discovery to closed:
 1. **Meta:** ticker, series, domain + category (from §16 taxonomy), rules, strike(s), close_at, status transitions.
 2. **Context at research time (point-in-time facts):** injuries, benched/traded players, venue + weather at venue, lineups, scores, polls/forecasts, econ calendar prints — each with source + `observed_at`, and *as observed then*, never retro-edited.
 3. **Research outputs:** researcher raw read, verifier level/conf, communicator estimate, `ResearchPassID`, prompt context fingerprint.
-4. **Book path:** sampled yes_bid/yes_ask/no_bid/no_ask/mid/spread/depth (WS conflation 150 ms → record ≥1/15s + on significant move), every schema classification.
+4. **Book path:** sampled from the book hub's `Latest` (§12.9) at ≥1/15 s per market + on significant moves (≥2¢ default), recording yes_bid/yes_ask/no_bid/no_ask/mid/spread/depth and every schema classification — never from an unbounded queue.
 5. **Our actions:** every decision (with gate outcomes and reasons), orders placed / fills / pulls / exits + exit reason, `p_cal`, entry edge, size.
 6. **Settlement:** outcome (authoritative label), revenue, fees, P/L, settle time.
 7. **Copilot trail:** requests, answers, injections, directives — interleaved with the pipe they acted on (I10).
@@ -633,6 +672,17 @@ Credentials are read only from these vars / `--key-*` flags / config `credential
 | `--exit-mode` | `sweep` | `sweep` (take-profit + dead-money on) or `hold` |
 | `--position-refresh` | `5000` ms | synchronous position refresh before placement (I1) |
 
+**Books & streaming (§12.9)**
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--book-conflate-ms` | `150` | per-market conflation window |
+| `--book-raw-buffer` | `4096` | raw WS frame channel capacity |
+| `--book-stale-ms` | `5000` | staleness threshold → gate 4 unsane |
+| `--book-hot-set` | `500` | max WS-subscribed markets |
+| `--book-rest-poll-ms` | `5000` | REST fallback cadence when WS is down |
+| `--book-record-move-cents` | `2` | memory-plane "significant move" recording threshold |
+
 **Underwriter (§10)**
 
 | Flag | Default | Meaning |
@@ -659,7 +709,7 @@ Credentials are read only from these vars / `--key-*` flags / config `credential
 | `--audit-dir` | `~/.kalshi/logs/audit` | JSONL stream dir |
 | `--rebuild-index` | off | rebuild HNSW from `memory.db` (or audit JSONL if db lost) then exit |
 | `--headless` | auto | force TUI off (auto when non-TTY) |
-| `--sweep-interval`, `--book-conflate-ms` | `60` s / `150` ms | sweeper cadence, WS conflation |
+| `--sweep-interval` | `60` s | sweeper cadence |
 
 ### 18.4 Config file — data-driven registries
 
@@ -671,6 +721,8 @@ Everything domain-shaped lives in the config file, not code (§16). Shape (abrid
   "tier": "basic",                       // token budgets (§12.3): basic|advanced|expert|premier|…
   "risk": { "max_daily_loss": 5.0, "market_cap_contracts": 3, "market_cap_dollars": 3.0,
               "equity_fraction_cap": 0.15, "exit_mode": "sweep" },
+  "books": { "conflate_ms": 150, "raw_buffer": 4096, "stale_ms": 5000, "hot_set": 500,
+               "rest_poll_ms": 5000, "record_move_cents": 2 },
   "models": { "primary": "…", "ladder": ["…"], "cooldown_s": 300 },
   "domains": {                           // §16 registry — entries override/extend built-ins
     "sports.nfl": {
@@ -710,12 +762,13 @@ Rule zero: **fail safe on the write path, degrade gracefully on the read path, n
 
 | Class | Examples | Response |
 |---|---|---|
-| `ex.net` | dial fail, TLS, timeout | retry w/ backoff; read-plane cache serves books; **no trading on exchange state staler than `--position-refresh`** |
+| `ex.net` | dial fail, TLS, timeout | retry w/ backoff; read-plane cache serves books; **no trading on exchange state staler than `--book-stale-ms` / `--position-refresh`** |
 | `ex.auth` | 401/403, `header_timestamp_expired` | **lock trading** (fail-safe); clock-skew → re-sync + one retry; never fail-open |
 | `ex.contract` | missing field at §12.6 validation, unexpected shape | **halt at boot**; at runtime: lock trading + banner — never parse-through, never silent-zero |
 | `ex.limit` | 429 | backoff + jitter; budget in tokens, not retries; RATE LIMITS tab shows pressure |
 | `ex.server` | 5xx streak | circuit breaker (below) → lock trading until probe succeeds |
-| `ex.ws` | WS drop, stale `seq` | REST book polling fallback at reduced cadence (token-aware); banner; reconnect per §12.7 |
+| `ex.ws` | WS drop, stale `seq` | REST book polling fallback per §12.9 (token-aware); banner; reconnect per §12.7 |
+| `book.gap` | gap in delta stream, overflow | §12.9: drop + resnapshot repair; counted in telemetry; torn books unpublishable by construction |
 | `llm.error` | timeout, malformed JSON, refusal | per-model cooldown, next model in ladder; all models down → **publish-only** (signals continue, no orders attempted — research never blocks the sweep) |
 | `feed.stale` | no update > 2× configured interval | mark stale, exclude from context bundle, banner; analogs still served (point-in-time valid) |
 | `db.write` | ledger/audit/memory write or fsync fail | ledger fail → **immediate trading lock** (I1: never trade on unverifiable state); audit/memory fail → buffer to disk queue, audit JSONL is the durable backstop (I7) |
@@ -729,11 +782,11 @@ Rule zero: **fail safe on the write path, degrade gracefully on the read path, n
 
 | Failure | Trading | Research | Read plane | Memory/audit | Copilot |
 |---|---|---|---|---|---|
-| WS down | yes (REST books, slower) | yes | REST-polling fallback | yes | yes |
+| WS down | yes (REST books per §12.9, slower) | yes | REST-polling fallback | yes | yes |
 | One model down | yes | yes (ladder) | yes | yes | yes |
 | All models down | **no attempts** (nothing to size) | **publish-only** | yes | yes | inform-only (answers from stores, no LLM) |
 | Underwriter down | yes — static caps only + `UNDERWRITER_UNAVAILABLE` banner (I4) | yes | yes | yes | yes |
-| Exchange read errors | **locked** past `--position-refresh` staleness | yes (cached books, marked stale) | last-known + staleness flags | yes | yes |
+| Exchange read errors | **locked** past staleness thresholds | yes (cached books, marked stale) | last-known + staleness flags | yes | yes |
 | Exchange auth fail | **locked** | yes | yes | yes | yes |
 | Ledger write fail | **locked immediately** | yes | yes | buffer + queue | yes |
 | Memory db fail | yes | yes (no analogs) | yes | buffer to audit (I7 backstop) | degraded answers, says so |
@@ -748,7 +801,7 @@ Rule zero: **fail safe on the write path, degrade gracefully on the read path, n
 | Phase | Deliverable | Exit criteria |
 |---|---|---|
 | M0 | Skeleton: types + exchange contract + audit + event schema | Boot against demo API: schema validation passes, endpoint-cost table built, auth/signing round-trip OK |
-| M1 | Read plane: sweep, WS books, feeds | 6M-book walk, live books, classified schema |
+| M1 | Read plane: sweep, WS books + §12.9 book hub, feeds | 6M-book walk, live books, classified schema; §12.9 acceptance tests pass (load soak, gap injection, WS-kill, staleness) |
 | M2 | Research: LLM stack + context | Structured signals with pass IDs |
 | M2b | Memory plane: stores, embed agent, point-in-time queries, analog inference, §15.7 entity schema | Full-pipe capture verified on demo markets; no-lookahead test + §15.7.4 entity tests pass; analog query returns settled analogs + base rates |
 | M2c | Copilot: CONSOLE chat, `--ask`, socket, inform/inject/directive, gate-integrity test | All §17.7 acceptance tests pass on demo (dormancy, read-only, injection, gate-integrity, audit) |
