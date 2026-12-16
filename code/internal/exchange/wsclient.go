@@ -22,6 +22,7 @@ import (
 	"context"
 	"encoding/json"
 	"math/rand"
+	"strconv"
 	"sync"
 	"time"
 
@@ -252,53 +253,91 @@ func (w *WSClient) readPump(ctx context.Context, conn *websocket.Conn) bool {
 	}
 }
 
-// parseFrame maps the documented normalized JSON wire shape onto a hub WSFrame.
-// AsyncAPI field-name mappings land as the M1 wire integration broadens; this
-// is the swappable adapter (M1-BUNDLE-SPEC §1.1).
+// parseFrame maps the CANONICAL asyncapi.yaml orderbook frames onto a hub
+// WSFrame (verified against the Kalshi corpus specs/asyncapi.yaml):
+//
+//	orderbook_snapshot: {type:"orderbook_snapshot", seq, msg:{market_ticker,
+//	  clock, yes_dollars_fp:[[price,qty]...], no_dollars_fp:[[price,qty]...]}}
+//	orderbook_delta:    {type:"orderbook_delta", seq, msg:{market_ticker,
+//	  price_dollars:"0.5000", delta_fp:"1.0000", side:"yes"|"no"}}
+//
+// yes-side levels map to hub BIDS; no-side levels map to hub ASKS at
+// (1 - no_price). A delta is ONE per-order SIGNED change (accumulated by the
+// hub — several orders rest at one price).
 func parseFrame(raw []byte) (read.WSFrame, bool) {
 	var m struct {
-		Type   string           `json:"type"`
-		Market string           `json:"market_ticker"`
-		Seq    int64            `json:"seq"`
-		Bids   *[][]interface{} `json:"bids"`
-		Asks   *[][]interface{} `json:"asks"`
-		BidSet *[][]interface{} `json:"bid_set"`
-		BidDel *[]interface{}   `json:"bid_del"`
-		AskSet *[][]interface{} `json:"ask_set"`
-		AskDel *[]interface{}   `json:"ask_del"`
+		Type string `json:"type"`
+		Seq  int64  `json:"seq"`
+		Msg  struct {
+			MarketTicker string           `json:"market_ticker"`
+			Clock        int64            `json:"clock"`
+			YesDollarsFP *[][]interface{} `json:"yes_dollars_fp"`
+			NoDollarsFP  *[][]interface{} `json:"no_dollars_fp"`
+			PriceDollars string           `json:"price_dollars"`
+			DeltaFP      string           `json:"delta_fp"`
+			Side         string           `json:"side"` // "yes" | "no"
+		} `json:"msg"`
 	}
-	if err := json.Unmarshal(raw, &m); err != nil || m.Market == "" {
+	if err := json.Unmarshal(raw, &m); err != nil || m.Msg.MarketTicker == "" ||
+		(m.Type != "orderbook_snapshot" && m.Type != "orderbook_delta") {
 		return read.WSFrame{}, false
 	}
-	f := read.WSFrame{Market: m.Market, Seq: m.Seq}
+	f := read.WSFrame{Market: m.Msg.MarketTicker, Seq: m.Seq, At: time.UnixMilli(m.Msg.Clock).UTC()}
 	switch m.Type {
 	case "orderbook_snapshot":
 		f.Kind = read.FrameSnapshot
-		f.Bids = priceSet(m.Bids)
-		f.Asks = priceSet(m.Asks)
+		f.Bids = pricePairsToCents(m.Msg.YesDollarsFP)
+		f.Asks = noPairsToYesAskCents(m.Msg.NoDollarsFP)
 	case "orderbook_delta":
-	default:
-		return read.WSFrame{}, false
+		f.Kind = read.FrameDelta
+		px, errP := strconv.ParseFloat(m.Msg.PriceDollars, 64)
+		q, errQ := strconv.ParseFloat(m.Msg.DeltaFP, 64)
+		if errP != nil || errQ != nil {
+			return read.WSFrame{}, false
+		}
+		key := int(px*10000 + 0.5)
+		if m.Msg.Side == "no" {
+			// NO-side order: affects the YES-ask ladder at 1 - no_price.
+			f.Ask = read.LevelChanges{Set: map[int]float64{int((1-px)*10000 + 0.5): q}}
+		} else {
+			f.Bid = read.LevelChanges{Set: map[int]float64{key: q}}
+		}
 	}
 	return f, true
 }
 
-// priceSet converts [price, qty] pairs to the cents-keyed levels map.
-func priceSet(pairs *[][]interface{}) map[int]float64 {
+// pricePairsToCents converts [price_dollars, qty_fp] pairs to cents-keyed
+// absolute levels (yes-side bids).
+func pricePairsToCents(pairs *[][]interface{}) map[int]float64 {
 	out := map[int]float64{}
 	if pairs == nil {
 		return out
 	}
 	for _, pair := range *pairs {
-		if len(pair) < 2 {
-			continue
-		}
 		px, ok1 := num(pair[0])
 		qty, ok2 := num(pair[1])
 		if !ok1 || !ok2 {
 			continue
 		}
 		out[int(px*10000+0.5)] = qty
+	}
+	return out
+}
+
+// noPairsToYesAskCents converts NO-side levels to the YES-ask ladder
+// (ask price = 1 - no_price; the ask side is implied — yes_ask = 1 - no_bid).
+func noPairsToYesAskCents(pairs *[][]interface{}) map[int]float64 {
+	out := map[int]float64{}
+	if pairs == nil {
+		return out
+	}
+	for _, pair := range *pairs {
+		noPx, ok1 := num(pair[0])
+		qty, ok2 := num(pair[1])
+		if !ok1 || !ok2 {
+			continue
+		}
+		out[int((1-noPx)*10000+0.5)] = qty
 	}
 	return out
 }

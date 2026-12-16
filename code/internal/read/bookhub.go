@@ -40,7 +40,9 @@ const (
 )
 
 // LevelChanges is a normalized delta on ONE side (bids or asks, YES scale):
-// keys are cents (price*10000); Qty 0 => remove.
+// keys are cents (price*10000). Set maps price -> SIGNED quantity change
+// (accumulated by the applier — the real orderbook_delta stream sends one
+// per-order change); Remove is an explicit level deletion.
 type LevelChanges struct {
 	Set    map[int]float64
 	Remove map[int]struct{}
@@ -196,12 +198,18 @@ func cloneLevels(m map[int]float64) map[int]float64 {
 	return out
 }
 
+// applyChanges accumulates signed quantity deltas at each price (the real
+// orderbook_delta stream sends ONE change per order: delta_fp can be positive
+// on rest or negative on fill/remove, and several orders rest at one price —
+// so levels ACCUMULATE; a non-positive aggregate removes the level).
+// Snapshots set absolute levels (they bypass this function).
 func applyChanges(levels map[int]float64, c LevelChanges) {
 	for p, q := range c.Set {
-		if q <= 0 {
+		n := levels[p] + q
+		if n <= 0 {
 			delete(levels, p)
 		} else {
-			levels[p] = q
+			levels[p] = n
 		}
 	}
 	for p := range c.Remove {
@@ -404,6 +412,21 @@ func (h *BookHub) RequestSnapshots(markets []string) {
 // InjectSnapshot allows REST fallback to plant a full book (WS-down path).
 func (h *BookHub) InjectSnapshot(market string, bids, asks map[int]float64, at time.Time) {
 	h.processFrame(WSFrame{Kind: FrameSnapshot, Market: market, Seq: 1, Bids: bids, Asks: asks, At: at})
+}
+
+// SetHotMax adjusts the hot-set cap live (governor levers shrink it under
+// choke — §12.10 lever #4).
+func (h *BookHub) SetHotMax(n int) {
+	h.mu.Lock()
+	h.hotMax = n
+	h.mu.Unlock()
+}
+
+// HotList returns the ordered hot-set tickers (REST fallback + telemetry).
+func (h *BookHub) HotList() []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return append([]string(nil), h.order...)
 }
 
 // Stats returns hub telemetry (§12.9.8).

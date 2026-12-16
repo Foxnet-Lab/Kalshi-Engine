@@ -1,0 +1,58 @@
+package tui
+
+// Collector merges live bus events into the console Status (M1-BUNDLE-SPEC
+// §3.1): consumes ws.state, ratelimit, governor.decision, book.update and
+// qpu.priors without blocking producers (the bus is lossy for observers).
+// Render(Collector.Snapshot()) is the non-blocking console pane.
+
+import (
+	"sync"
+
+	"kalshi-v2/internal/domain"
+)
+
+// Collector is the event -> Status reducer for the M1 console.
+type Collector struct {
+	mu sync.Mutex
+	st Status
+}
+
+func NewCollector(runID string) *Collector {
+	c := &Collector{}
+	c.st.RunID = runID
+	c.st.QPUFeed = "off"
+	return c
+}
+
+func (c *Collector) Snapshot() Status {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.st
+}
+
+// OnEvent consumes the events the console cares about; others are ignored.
+func (c *Collector) OnEvent(ev domain.Event) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	switch ev.Type {
+	case domain.EvWSState:
+		if p, ok := ev.Payload.(domain.WSStatePayload); ok {
+			c.st.WSState = p.State
+			c.st.BackoffMS = p.BackoffMS
+			c.st.Hot = p.Markets
+		}
+	case domain.EvGovernorDecision:
+		if p, ok := ev.Payload.(domain.GovernorDecisionPayload); ok {
+			c.st.Choke = p.ToLevel
+			c.st.Starved = p.ToLevel == "STARVED"
+		}
+	case domain.EvRateLimit:
+		if p, ok := ev.Payload.(domain.RateLimitPayload); ok && p.StatusCode == 429 {
+			c.st.Drops++ // surfaced 429s: an operator-visible pressure signal
+		}
+	case domain.EvQPUPriors:
+		if p, ok := ev.Payload.(domain.QPUPriorsPayload); ok && len(p.Priors) > 0 {
+			c.st.QPUFeed = "on: " + p.ArtifactID
+		}
+	}
+}
