@@ -7,6 +7,7 @@
 package research
 
 import (
+	"context"
 	"crypto/sha256"
 	"fmt"
 	"math"
@@ -141,6 +142,68 @@ type FeedSource interface {
 	Stale(feedID string) bool
 }
 
+// MemoryProvider is the nil-safe §15.5/§17.4 memory injector (M2BC-SPEC §3):
+// point-in-time facts (including operator copilot injections) and up to 5
+// settled analogs flow into the context bundle. Nil when memory is disabled.
+type MemoryProvider interface {
+	// ContextBundle returns point-in-time facts for a market (ticker-derived
+	// entity), at `now` (I9: at/effective_at <= now).
+	ContextBundle(ctx context.Context, ticker string, now time.Time) []*FactView
+	// AnalogQuery returns up to 5 settled analogs + base rate at `now`.
+	AnalogQuery(ctx context.Context, domain string, features []float32, now time.Time) (AnalogView, error)
+}
+
+// FactView is the research-side view of a stored fact.
+type FactView struct {
+	Kind   string
+	Entity string
+	Source string
+	Tier   string
+	Text   string
+	At     time.Time
+}
+
+// AnalogView is the research-side view of an analog query result.
+type AnalogView struct {
+	BaseRate float64
+	Hits     []AnalogHitView
+}
+
+// AnalogHitView is one settled analog (score = cosine similarity).
+type AnalogHitView struct {
+	Ticker  string
+	Domain  string
+	Label   float64
+	Score   float64
+	LabelTS time.Time
+}
+
+// analogFeatures mirrors embed's 4-channel probe (identity, context, market
+// state, research state) so research can query the analog index (M2BC §3).
+func analogFeatures(dom DomainSpec, fp string, book domain.Book) []float32 {
+	v := make([]float32, 8)
+	v[0] = hashF32(dom.Name) // identity: domain
+	v[1] = hashF32(fp)       // identity: context fingerprint
+	bid := 0.0
+	if book.YesBid != nil {
+		bid = *book.YesBid
+	}
+	v[2] = float32(clamp01(bid))                 // market state: bid
+	v[3] = float32(clamp01(book.YesSize / 1000)) // market state: depth
+	v[4] = 0.5                                   // research state: raw (pre-pass)
+	v[5] = 0.5                                   // research state: conf
+	v[6] = float32(len(fp)%997) / 997            // context: fingerprint length
+	v[7] = hashF32(dom.Name + ":" + fp)          // context: combined tag
+	return v
+}
+
+func hashF32(s string) float32 {
+	h := sha256.Sum256([]byte(s))
+	u := uint64(h[0])<<56 | uint64(h[1])<<48 | uint64(h[2])<<40 | uint64(h[3])<<32 |
+		uint64(h[4])<<24 | uint64(h[5])<<16 | uint64(h[6])<<8 | uint64(h[7])
+	return float32(u) / float32(math.MaxUint64)
+}
+
 // Context is one assembled, point-in-time-readable context bundle (§16/§10).
 // Fingerprint is the pipe-joined "key:value" tag string (§14 example:
 // "weather:WPB|injury:kamara-out"); PromptHash is the stable SHA-256 of the
@@ -157,8 +220,10 @@ type Context struct {
 }
 
 // buildContext assembles the bundle: current non-stale feed observations for
-// the domain (point-in-time — I9), market/status/book tags, then fingerprints.
-func buildContext(market domain.Market, book domain.Book, dom DomainSpec, feeds FeedSource) Context {
+// the domain (point-in-time — I9), memory facts + settled analogs (nil-safe,
+// M2BC §3 — copilot injections are immediately visible), market/status/book
+// tags, then fingerprints.
+func buildContext(market domain.Market, book domain.Book, dom DomainSpec, feeds FeedSource, mem MemoryProvider, now time.Time) Context {
 	c := Context{Domain: dom, Market: market, Book: book}
 	var parts []string
 	for _, fid := range dom.Feeds {
@@ -188,6 +253,29 @@ func buildContext(market domain.Market, book domain.Book, dom DomainSpec, feeds 
 		parts = append(parts, fmt.Sprintf("ask:%.2f", book.YesAsk))
 	}
 	parts = append(parts, "status:"+market.Status)
+	baseFP := strings.Join(parts, "|")
+
+	// Memory grounds (nil-safe): point-in-time facts (incl. copilot operator
+	// injections — §17.4) and up to 5 settled analogs at `now` (I9).
+	if mem != nil {
+		ctx := context.Background()
+		if facts := mem.ContextBundle(ctx, market.Ticker, now); len(facts) > 0 {
+			for _, f := range facts {
+				text := strings.TrimSpace(f.Text)
+				if text == "" {
+					text = f.Source
+				}
+				parts = append(parts, "fact:"+f.Kind+":"+text)
+			}
+		}
+		if res, err := mem.AnalogQuery(ctx, dom.Name, analogFeatures(dom, baseFP, book), now); err == nil && len(res.Hits) > 0 {
+			for _, h := range res.Hits {
+				parts = append(parts, fmt.Sprintf("analog:%s=%.2f", h.Ticker, h.Label))
+			}
+			parts = append(parts, fmt.Sprintf("analog_base:%.2f", res.BaseRate))
+		}
+	}
+
 	c.Parts = parts
 	c.Fingerprint = strings.Join(parts, "|")
 	c.Prompt = renderPrompt(c)

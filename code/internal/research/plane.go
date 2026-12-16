@@ -47,6 +47,7 @@ type PlaneOptions struct {
 	MinEdge      float64
 	CalConfFloor float64
 	StaticCap    float64
+	Mem          MemoryProvider // nil-safe memory plane (M2BC-SPEC §3)
 	Workers      int
 }
 
@@ -85,7 +86,7 @@ func NewPlane(o PlaneOptions) *Plane {
 	if workers <= 0 {
 		workers = 4
 	}
-	pipe := NewPipeline(PipeOptions{Bus: bus, Router: router, Feeds: feeds, UW: uw})
+	pipe := NewPipeline(PipeOptions{Bus: bus, Router: router, Feeds: feeds, UW: uw, Mem: o.Mem})
 	pipe.WithRegistry(reg)
 	pl := &Plane{
 		Bus: bus, Registry: reg, Feeds: feeds, Router: router, UW: uw, P: pipe,

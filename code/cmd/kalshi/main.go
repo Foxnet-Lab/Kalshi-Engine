@@ -25,8 +25,11 @@ import (
 	"kalshi-v2/internal/app"
 	"kalshi-v2/internal/audit"
 	"kalshi-v2/internal/config"
+	"kalshi-v2/internal/copilot"
 	"kalshi-v2/internal/domain"
+	"kalshi-v2/internal/embed"
 	"kalshi-v2/internal/exchange"
+	"kalshi-v2/internal/memory"
 	"kalshi-v2/internal/read"
 	"kalshi-v2/internal/research"
 )
@@ -54,6 +57,10 @@ func main() {
 		wsProbe      = flag.Bool("ws-probe", true, "boot WS + user-ws handshake/subscribe probe (§12.1); WARN-only when offline/M1")
 		wsURL        = flag.String("ws-url", "", "override market-data WS URL (default: derived from --base per §12.1)")
 		userWSURL    = flag.String("user-ws-url", "", "override user-ws URL (default: wss://user-ws.kalshi.com/...)")
+		memoryDB     = flag.String("memory-db", defaultHome()+"/.kalshi/data/memory.db", "pure-Go SQLite memory.db (WAL mode, M2b §15)")
+		rebuildIndex = flag.Bool("rebuild-index", false, "re-derive vector_records/analog index from the append-only market_records (I7)")
+		askStr       = flag.String("ask", "", "one-shot operator copilot query: 'inform:<q>' | 'inject:dom:type:id:kind:note' | 'directive:scope:action' (needs memory)")
+		copilotSock  = flag.String("copilot-sock", defaultHome()+"/.kalshi/copilot.sock", "operator copilot Unix domain socket (§17)")
 	)
 	flag.Parse()
 
@@ -109,6 +116,36 @@ func main() {
 	cfg := cfgFile.Resolve(environMap(), cli)
 	if err := bus.Publishf("config", domain.EvConfigResolved, "", "", domain.ConfigResolvedPayload{Keys: cfg.KeyValues()}); err != nil {
 		fmt.Fprintf(os.Stderr, "boot warn: config dump: %v\n", err)
+	}
+
+	// M2b §18.5/§18.6 boot: open the WAL memory.db (local only — works offline).
+	// The append-only stores + in-process analog index are the memory plane.
+	var memStore *memory.Store
+	if ms, err := memory.Open(*memoryDB); err != nil {
+		fmt.Fprintf(os.Stderr, "boot warn: memory.db (%s): %v — memory plane disabled\n", *memoryDB, err)
+	} else {
+		memStore = ms
+		defer memStore.Close()
+		fmt.Printf("  memory: %s (WAL, %d vectors)\n", *memoryDB, ms.VectorCount())
+	}
+
+	// --ask: one-shot operator copilot (inform | inject | directive) against the
+	// memory plane, then exit — no network required.
+	if *askStr != "" {
+		if memStore == nil {
+			fmt.Fprintln(os.Stderr, "boot fail: --ask requires a working memory plane (--memory-db)")
+			os.Exit(1)
+		}
+		cop := copilot.New(copilot.Config{Bus: bus, Store: memStore})
+		askCtx, acancel := context.WithTimeout(context.Background(), 30*time.Second)
+		answer, err := runAsk(askCtx, cop, *askStr)
+		acancel()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "ask: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Println(answer)
+		return
 	}
 
 	// --no-net (offline CI): no credentials required, no network.
@@ -242,11 +279,29 @@ func main() {
 		)
 		if *m2On {
 			bd = newBoard(cl)
+			// M2BC §3: memory plane injects point-in-time facts + analogs into
+			// the context bundle (nil-safe when memory is disabled). domOf maps
+			// a ticker to its §16 domain via the board + research classifier.
+			var memProv research.MemoryProvider
+			if memStore != nil {
+				memProv = app.NewMemoryProvider(memStore, func(tk string) string {
+					if bd == nil {
+						return ""
+					}
+					for _, m := range bd.Markets() {
+						if m.Ticker == tk {
+							return research.DefaultRegistry().Spec(m).Name
+						}
+					}
+					return ""
+				})
+			}
 			researchPl = research.NewPlane(research.PlaneOptions{
 				Bus:        bus,
 				Conf:       cfg,
 				HTTPClient: cl,
 				BudgetFile: "",
+				Mem:        memProv,
 			})
 			// Live /live_data/* target resolution (feeds skip when no active
 			// target — never literal "{...}" paths). config.feeds overrides were
@@ -290,6 +345,42 @@ func main() {
 				_ = rr
 				fmt.Printf("  m2: research plane online (feeds=%d, models=%s, publish-only=%v, uw-budget=%d/hr)\n",
 					len(researchPl.Feeds.Stats()), researchPl.Router.NamesCSV(), !researchPl.Router.Registered(), cfg.UWHourlyBudget)
+			}
+			// M2b: memory plane + embedder (durable EvBookRecord capture, index
+			// rebuild, settle labels) and the operator copilot socket (§17).
+			if memStore != nil {
+				meta := func(tk string) (string, string, string) {
+					if bd == nil {
+						return "", "", ""
+					}
+					for _, m := range bd.Markets() {
+						if m.Ticker == tk {
+							return research.DefaultRegistry().Spec(m).Name, m.Category, m.Series
+						}
+					}
+					return "", "", ""
+				}
+				emb := embed.NewEmbedder(bus, memStore, meta)
+				if *rebuildIndex {
+					if err := emb.RebuildIndex(runCtx); err != nil {
+						fmt.Fprintf(os.Stderr, "  memory: index rebuild: %v\n", err)
+					} else {
+						fmt.Printf("  memory: index rebuilt (%d vectors)\n", memStore.VectorCount())
+					}
+				}
+				app.StartMemory(runCtx, bus, memStore, emb)
+				fmt.Printf("  m2b: memory plane online (vectors=%d)\n", memStore.VectorCount())
+			}
+			if memStore != nil {
+				analogFn := func(dom string, f []float32, t time.Time) (memory.AnalogQueryResult, error) {
+					return memStore.AnalogQuery(context.Background(), dom, f, t, 5)
+				}
+				cop := copilot.New(copilot.Config{Bus: bus, Store: memStore, Gov: cl.Governor(), Hub: rt.Hub, Analog: analogFn})
+				if _, cerr := app.StartCopilot(runCtx, cop, *copilotSock); cerr != nil {
+					fmt.Fprintf(os.Stderr, "  copilot: %v\n", cerr)
+				} else {
+					fmt.Printf("  copilot: socket %s\n", *copilotSock)
+				}
 			}
 		}
 		fmt.Println("m1: running — waiting for SIGINT/SIGTERM to shut down")
@@ -578,6 +669,43 @@ func newCorrID() string {
 	b := make([]byte, 3)
 	_, _ = rand.Read(b)
 	return "c-" + hex.EncodeToString(b)
+}
+
+// runAsk executes one --ask copilot request:
+//   - "inform:<question>"            -> memory-grounded answer
+//   - "inject:domain:type:id:kind:note" -> operator fact injection (§17.4)
+//   - "directive:scope:action"       -> proposal_status recorded (§17.5)
+func runAsk(ctx context.Context, cop *copilot.Copilot, ask string) (string, error) {
+	ask = strings.TrimSpace(ask)
+	switch {
+	case strings.HasPrefix(ask, "inform:"):
+		return cop.Inform(ctx, strings.TrimSpace(strings.TrimPrefix(ask, "inform:")), "cli")
+	case strings.HasPrefix(ask, "inject:"):
+		parts := strings.Split(strings.TrimPrefix(ask, "inject:"), ":")
+		if len(parts) < 4 {
+			return "", fmt.Errorf("inject needs domain:type:id:kind[:note]")
+		}
+		dom, etype, eid, kind := parts[0], parts[1], parts[2], parts[3]
+		note := ""
+		if len(parts) > 4 {
+			note = strings.Join(parts[4:], ":")
+		}
+		return cop.Inject(ctx, dom, etype, eid, kind, map[string]any{"text": note}, note)
+	case strings.HasPrefix(ask, "directive:"):
+		parts := strings.Split(strings.TrimPrefix(ask, "directive:"), ":")
+		if len(parts) < 2 {
+			return "", fmt.Errorf("directive needs scope:action")
+		}
+		d := domain.DirectivePayload{Scope: parts[0], Action: parts[1], RequestedBy: "operator.cli", Status: "proposed"}
+		if len(parts) > 2 {
+			d.RequestID = parts[2]
+		}
+		if err := cop.Directive(ctx, d); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("directive %s/%s recorded (%s)", d.Scope, d.Action, d.Status), nil
+	}
+	return "", fmt.Errorf("--ask must start with inform: | inject: | directive:")
 }
 
 // environMap flattens os.Environ() into a map for config resolution (§18.1).

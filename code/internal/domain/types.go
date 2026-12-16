@@ -342,6 +342,55 @@ type MemoryLabelPayload struct {
 	TiedOut     bool    `json:"tied_out"`
 }
 
+// Memory view-model payloads (memory plane -> MEMORY tab, §15/§13). Primitive
+// shapes only — domain must not depend on internal/memory.
+
+// MemoryFactView is one point-in-time fact row (append-only §15).
+type MemoryFactView struct {
+	FactID      string  `json:"fact_id"`
+	Domain      string  `json:"domain"`
+	EntityType  string  `json:"entity_type"`
+	EntityID    string  `json:"entity_id"`
+	Kind        string  `json:"kind"`
+	At          string  `json:"at"` // RFC3339
+	Source      string  `json:"source"`
+	SourceTier  string  `json:"source_tier"`
+	Confidence  float64 `json:"confidence"`
+	Supersedes  string  `json:"supersedes,omitempty"`
+	PayloadJSON string  `json:"payload_json,omitempty"`
+}
+
+// MemoryEntityView is one canonical entity + its aliases (§15.7).
+type MemoryEntityView struct {
+	EntityID   string   `json:"entity_id"`
+	Domain     string   `json:"domain"`
+	Type       string   `json:"type"`
+	Canonical  string   `json:"canonical_name"`
+	MergedInto string   `json:"merged_into,omitempty"`
+	Aliases    []string `json:"aliases,omitempty"`
+}
+
+// MemoryAnalogEventView is one analog-query log row (§15.5).
+type MemoryAnalogEventView struct {
+	Domain      string   `json:"domain"`
+	Fingerprint string   `json:"fingerprint"`
+	At          string   `json:"at"`
+	TopK        int      `json:"top_k"`
+	BaseRate    float64  `json:"base_rate"`
+	Analogs     []string `json:"analogs,omitempty"`
+}
+
+// MemorySnapshotPayload is the MEMORY tab view snapshot (memory plane emits it
+// on inserts/periodically).
+type MemorySnapshotPayload struct {
+	Ticker          string                  `json:"ticker,omitempty"`
+	Facts           []MemoryFactView        `json:"facts,omitempty"`
+	Entities        []MemoryEntityView      `json:"entities,omitempty"`
+	AnalogEvents    []MemoryAnalogEventView `json:"analog_events,omitempty"`
+	TiedOutWarnings []string                `json:"tied_out_warnings,omitempty"`
+	Vectors         int                     `json:"vectors"`
+}
+
 type RiskLockPayload struct {
 	Locked       bool    `json:"locked"`
 	Reason       string  `json:"reason"`

@@ -1,0 +1,406 @@
+// Package copilot implements the M2c operator copilot (§17): read-only
+// Inform/Query answers grounded in memory.db + BookHub + AnalogQuery, operator
+// fact Injection (§17.4, immediately visible to point-in-time context
+// bundles), and explicit Directives with append-only proposal_status
+// transitions (§17.5). All actions emit audit events AND persist to
+// copilot_actions. IPC: a local Unix domain socket (~/.kalshi/copilot.sock)
+// + the --ask CLI (newline-delimited JSON).
+package copilot
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"kalshi-v2/internal/audit"
+	"kalshi-v2/internal/domain"
+	"kalshi-v2/internal/exchange"
+	"kalshi-v2/internal/memory"
+	"kalshi-v2/internal/read"
+)
+
+// p4gate is the copilot's governor dependency: P4 reads pause at Economy choke
+// (§12.10). *exchange.Governor satisfies it; tests use a deterministic fake.
+type p4gate interface {
+	Level() exchange.ChokeLevel
+	Acquire(ctx context.Context, class exchange.GovClass, write bool, cost int) (time.Duration, error)
+}
+
+// Config wires the copilot.
+type Config struct {
+	Bus    *audit.Bus
+	Store  *memory.Store
+	Gov    p4gate
+	Hub    *read.BookHub // optional (nil = memory-only answers)
+	Analog func(domain string, features []float32, t time.Time) (memory.AnalogQueryResult, error)
+}
+
+// Copilot is the operator copilot service.
+type Copilot struct {
+	cfg Config
+}
+
+func New(cfg Config) *Copilot {
+	return &Copilot{cfg: cfg}
+}
+
+// Msg is the socket wire protocol (newline-delimited JSON).
+type Msg struct {
+	Kind       string                  `json:"kind"` // inform|inject|directive
+	Text       string                  `json:"text,omitempty"`
+	Domain     string                  `json:"domain,omitempty"`
+	EntityType string                  `json:"entity_type,omitempty"`
+	EntityID   string                  `json:"entity_id,omitempty"`
+	FactKind   string                  `json:"fact_kind,omitempty"`
+	Payload    map[string]any          `json:"payload,omitempty"`
+	Note       string                  `json:"note,omitempty"`
+	Directive  domain.DirectivePayload `json:"directive,omitempty"`
+	SessionID  string                  `json:"session_id,omitempty"`
+}
+
+type reply struct {
+	Text  string `json:"text,omitempty"`
+	Error string `json:"error,omitempty"`
+}
+
+// sessionID returns a fresh session id (or the caller's for continuations).
+func sessionID(s string) string {
+	if s != "" {
+		return s
+	}
+	return "cp-" + fmt.Sprintf("%d", time.Now().UnixNano())
+}
+
+// respond emits the request/response/action events and persists the action.
+func (c *Copilot) respond(ctx context.Context, sid, kind, target, detail string, instruments []domain.CopilotInstrument) {
+	now := time.Now().UTC()
+	if c.cfg.Bus != nil {
+		_ = c.cfg.Bus.Publish(domain.Event{V: 1, Type: domain.EvCopilotResponse, Agent: "copilot",
+			CorrelationID: sid, Payload: domain.CopilotResponsePayload{SessionID: sid, Answer: detail, Instruments: instruments}})
+		_ = c.cfg.Bus.Publish(domain.Event{V: 1, Type: domain.EvCopilotAction, Agent: "copilot",
+			CorrelationID: sid,
+			Payload:       domain.CopilotActionPayload{SessionID: sid, Kind: kind, Target: target, Detail: detail}})
+	}
+	if c.cfg.Store != nil {
+		b, _ := json.Marshal(map[string]any{"instruments": instruments})
+		_ = c.cfg.Store.RecordCopilotAction(now, sid, kind, target, detail, string(b))
+	}
+	_ = ctx
+}
+
+// request logs the inbound request (audit + copilot_actions).
+func (c *Copilot) request(ctx context.Context, sid, kind, text string) {
+	if c.cfg.Bus != nil {
+		_ = c.cfg.Bus.Publish(domain.Event{V: 1, Type: domain.EvCopilotRequest, Agent: "copilot",
+			CorrelationID: sid,
+			Payload:       domain.CopilotRequestPayload{SessionID: sid, Prompt: kind + ": " + text, Channel: "socket"}})
+	}
+	if c.cfg.Store != nil {
+		_ = c.cfg.Store.RecordCopilotAction(time.Now().UTC(), sid, "request."+kind, "", text, "{}")
+	}
+	_ = ctx
+}
+
+// p4Available reports whether P4 reads may proceed (pauses at Economy choke —
+// §12.10: Economy = P4 paused).
+func (c *Copilot) p4Available(ctx context.Context) bool {
+	if c.cfg.Gov == nil {
+		return true
+	}
+	if c.cfg.Gov.Level() >= exchange.Economy {
+		return false
+	}
+	_, err := c.cfg.Gov.Acquire(ctx, exchange.P4, false, 5)
+	return err == nil
+}
+
+// Inform answers a read-only question, grounded in memory.db (facts/entities/
+// analogs) + BookHub + AnalogQuery. P4-governed reads pause at Economy choke —
+// memory-grounded answers still flow.
+func (c *Copilot) Inform(ctx context.Context, text, channel string) (string, error) {
+	sid := sessionID("")
+	c.request(ctx, sid, "inform", strings.TrimSpace(text))
+	instruments := []domain.CopilotInstrument{}
+	t := time.Now().UTC()
+	var parts []string
+
+	// Memory grounds: point-in-time facts for whatever domain appears in the
+	// prompt (memory answers do not need P4 — the store is local).
+	if c.cfg.Store != nil {
+		dom := domainHint(text)
+		if dom != "" {
+			facts, err := c.cfg.Store.Facts(dom, t, 8)
+			if err == nil && len(facts) > 0 {
+				for _, f := range facts {
+					parts = append(parts, fmt.Sprintf("fact %s: %s (tier=%s conf=%.2f)", f.Kind, factText(f), f.SourceTier, f.Confidence))
+				}
+				instruments = append(instruments, domain.CopilotInstrument{Kind: "memory", Ref: "facts:" + dom, SnapshotTS: t.Format(time.RFC3339), Note: fmt.Sprintf("%d facts", len(facts))})
+			}
+		}
+		if c.cfg.Analog != nil {
+			if res, err := c.cfg.Analog(dom, nil, t); err == nil && len(res.Hits) > 0 {
+				parts = append(parts, fmt.Sprintf("analog base rate: %.2f over %d settled analogs", res.BaseRate, len(res.Hits)))
+				instruments = append(instruments, domain.CopilotInstrument{Kind: "analog", Ref: "analog:" + dom, SnapshotTS: t.Format(time.RFC3339), Note: fmt.Sprintf("%d hits", len(res.Hits))})
+			}
+		}
+	}
+
+	// BookHub answer (local reads — no P4 needed for the in-memory hub).
+	if c.cfg.Hub != nil {
+		if tk := tickerHint(text); tk != "" {
+			if b, ok := c.cfg.Hub.Latest(tk); ok {
+				parts = append(parts, fmt.Sprintf("book %s: bid=%v ask=%.2f depth=%.0f", tk, b.YesBid, b.YesAsk, b.YesSize))
+				instruments = append(instruments, domain.CopilotInstrument{Kind: "book", Ref: tk, SnapshotTS: t.Format(time.RFC3339)})
+			}
+		}
+	}
+
+	if len(parts) == 0 {
+		if !c.p4Available(ctx) {
+			answer := "P4 reads paused at governor choke (Economy+); memory has no answer to that yet."
+			c.respond(ctx, sid, "query", text, answer, instruments)
+			return answer, nil
+		}
+		answer := "No memory facts or books matched that question. Try naming a domain (nfl, weather, econ) or a ticker."
+		c.respond(ctx, sid, "query", text, answer, instruments)
+		return answer, nil
+	}
+	answer := strings.Join(parts, "\n")
+	c.respond(ctx, sid, "query", text, answer, instruments)
+	_ = channel
+	return answer, nil
+}
+
+// Inject appends an operator fact (source_tier = "operator", §17.4) that is
+// immediately visible to point-in-time ContextBundle queries.
+func (c *Copilot) Inject(ctx context.Context, dom, entityType, entityID, kind string, payload map[string]any, note string) (string, error) {
+	sid := sessionID("")
+	c.request(ctx, sid, "inject", strings.TrimSpace(note))
+	if c.cfg.Store == nil {
+		return "", fmt.Errorf("copilot: memory store not wired")
+	}
+	if memory.ValidFactKind(kind) == false && kind != "" {
+		// Unknown kinds are stored raw per §15.7.
+	}
+	canonical, err := c.cfg.Store.GetOrCreateEntity(dom, entityType, entityID, "socket")
+	if err != nil {
+		return "", err
+	}
+	f := memory.Fact{
+		Domain: dom, EntityType: entityType, EntityID: canonical, Kind: kind,
+		At: time.Now().UTC(), EffectiveAt: time.Now().UTC(),
+		Source: "operator.inject", SourceTier: memory.TierOperator, Confidence: 1,
+		Payload: payload,
+	}
+	fid, err := c.cfg.Store.RecordFact(f)
+	if err != nil {
+		return "", err
+	}
+	msg := fmt.Sprintf("injected fact %s for entity %s (kind=%s)", fid, canonical, orDash(kind))
+	c.respond(ctx, sid, "inject", canonical, msg, []domain.CopilotInstrument{
+		{Kind: "memory", Ref: "fact:" + fid, SnapshotTS: time.Now().UTC().Format(time.RFC3339), Note: kind},
+	})
+	return msg, nil
+}
+
+// Directive records an explicit operator directive and its append-only
+// proposal_status transitions in copilot_actions (§17.5: proposed ->
+// affirmed | expired, no mutation).
+func (c *Copilot) Directive(ctx context.Context, d domain.DirectivePayload) error {
+	sid := d.RequestID
+	if sid == "" {
+		sid = "dir-" + fmt.Sprintf("%d", time.Now().UnixNano())
+	}
+	if d.Status == "" {
+		d.Status = "proposed"
+	}
+	c.request(ctx, sid, "directive", d.Scope+"/"+d.Action)
+	b, _ := json.Marshal(d)
+	if c.cfg.Store != nil {
+		_ = c.cfg.Store.RecordCopilotAction(time.Now().UTC(), sid, "directive."+d.Status, d.Scope+"/"+d.Action, d.RequestedBy, string(b))
+	}
+	if c.cfg.Bus != nil {
+		_ = c.cfg.Bus.Publish(domain.Event{V: 1, Type: domain.EvCopilotAction, Agent: "copilot",
+			CorrelationID: sid,
+			Payload:       domain.CopilotActionPayload{SessionID: sid, Kind: "directive." + d.Status, Target: d.Scope + "/" + d.Action, Detail: d.Status}})
+	}
+	return nil
+}
+
+// directiveTransition advances a directive through its append-only literal
+// status ladder (proposed -> affirmed | expired). There is no mutation: each
+// transition is a NEW copilot_actions row (§17.5).
+func (c *Copilot) DirectiveTransition(ctx context.Context, requestID, next string) error {
+	if next != "affirmed" && next != "expired" {
+		return fmt.Errorf("copilot: invalid directive transition %q (want affirmed|expired)", next)
+	}
+	return c.Directive(ctx, domain.DirectivePayload{
+		RequestID: requestID, Status: next, RequestedBy: "socket", Scope: "", Action: "transition",
+	})
+}
+
+func domainHint(text string) string {
+	l := strings.ToLower(text)
+	for _, d := range []string{"sports.nfl", "sports.nba", "weather", "politics", "econ.macro", "crypto", "financials"} {
+		if strings.Contains(l, strings.Split(d, ".")[0]) || strings.Contains(l, d) {
+			return d
+		}
+	}
+	return ""
+}
+
+func tickerHint(text string) string {
+	for _, f := range strings.Fields(text) {
+		f = strings.Trim(f, ",.;:!?")
+		if strings.HasPrefix(f, "KX") && len(f) > 3 {
+			return f
+		}
+	}
+	return ""
+}
+
+func factText(f memory.Fact) string {
+	if s, ok := f.Payload["text"].(string); ok && s != "" {
+		return s
+	}
+	if s, ok := f.Payload["note"].(string); ok && s != "" {
+		return s
+	}
+	if len(f.Payload) > 0 {
+		b, _ := json.Marshal(f.Payload)
+		return string(b)
+	}
+	return f.FactID
+}
+
+func orDash(s string) string {
+	if s == "" {
+		return "-"
+	}
+	return s
+}
+
+// Listen opens (and cleans) the Unix domain socket. Serve runs the accept loop.
+func (c *Copilot) Listen(path string) (net.Listener, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return nil, err
+	}
+	_ = os.Remove(path) // stale socket from a previous run
+	ln, err := net.Listen("unix", path)
+	if err != nil {
+		return nil, err
+	}
+	return ln, nil
+}
+
+// Serve opens the socket and runs the accept loop until ctx is done.
+func (c *Copilot) Serve(ctx context.Context, path string) error {
+	ln, err := c.Listen(path)
+	if err != nil {
+		return err
+	}
+	return c.ServeListener(ctx, ln)
+}
+
+// ServeListener runs the accept loop until ctx is done.
+func (c *Copilot) ServeListener(ctx context.Context, ln net.Listener) error {
+	defer ln.Close()
+	go func() {
+		<-ctx.Done()
+		_ = ln.Close()
+	}()
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			select {
+			case <-ctx.Done():
+				return nil
+			default:
+				continue
+			}
+		}
+		go c.handle(conn)
+	}
+}
+
+func (c *Copilot) handle(conn net.Conn) {
+	defer conn.Close()
+	sc := bufio.NewScanner(conn)
+	for sc.Scan() {
+		var m Msg
+		if err := json.Unmarshal(sc.Bytes(), &m); err != nil {
+			_, _ = conn.Write(mustJSON(reply{Error: "bad msg: " + err.Error()}))
+			return
+		}
+		var text, errStr string
+		var err error
+		switch m.Kind {
+		case "inform":
+			text, err = c.Inform(context.Background(), m.Text, m.SessionID)
+		case "inject":
+			text, err = c.Inject(context.Background(), m.Domain, m.EntityType, m.EntityID, m.FactKind, m.Payload, m.Note)
+		case "directive":
+			err = c.Directive(context.Background(), m.Directive)
+			text = "directive " + m.Directive.Status
+			if m.Directive.RequestID != "" {
+				text = m.Directive.RequestID + " " + m.Directive.Status
+			}
+		default:
+			err = fmt.Errorf("unknown kind %q", m.Kind)
+		}
+		if err != nil {
+			errStr = err.Error()
+		}
+		_, _ = conn.Write(mustJSON(reply{Text: text, Error: errStr}))
+		if err != nil {
+			return // error: close; inform/inject/directive keep the session
+		}
+	}
+}
+
+func mustJSON(v any) []byte {
+	b, _ := json.Marshal(v)
+	return append(b, '\n')
+}
+
+// Client is the --ask / socket IPC client.
+type Client struct {
+	conn net.Conn
+	sc   *bufio.Scanner
+}
+
+// Dial opens the copilot socket.
+func Dial(path string) (*Client, error) {
+	conn, err := net.Dial("unix", path)
+	if err != nil {
+		return nil, err
+	}
+	return &Client{conn: conn, sc: bufio.NewScanner(conn)}, nil
+}
+
+// Send writes one protocol message and reads the reply.
+func (cl *Client) Send(m Msg) (reply, error) {
+	if _, err := cl.conn.Write(mustJSON(m)); err != nil {
+		return reply{}, err
+	}
+	if !cl.sc.Scan() {
+		return reply{}, fmt.Errorf("copilot: socket closed")
+	}
+	var r reply
+	if err := json.Unmarshal(cl.sc.Bytes(), &r); err != nil {
+		return reply{}, err
+	}
+	if r.Error != "" {
+		return r, fmt.Errorf("%s", r.Error)
+	}
+	return r, nil
+}
+
+// Close closes the socket client.
+func (cl *Client) Close() error { return cl.conn.Close() }

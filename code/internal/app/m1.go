@@ -36,6 +36,7 @@ type M1Runtime struct {
 	Fallback *exchange.RestFallback
 	Gov      *exchange.Governor
 	Console  *tui.Collector // bus-driven console status (M1-BUNDLE-SPEC §3.1)
+	View     *tui.Console   // M2BC multitab console (CONSOLE/MEMORY/AGENTS/STATUS)
 }
 
 // StartM1 assembles hub/ws/sweep/levers and runs them until ctx is done.
@@ -108,8 +109,9 @@ func StartM1(ctx context.Context, bus *audit.Bus, cl *exchange.Client, gov *exch
 	go rt.Sweep.Run(ctx)
 	go rt.Fallback.Run(ctx)
 
-	// Console: bus events -> collector (lossy, non-blocking producers).
+	// Console: bus events -> collector + multitab view (lossy, non-blocking).
 	rt.Console = tui.NewCollector(rtID(bus))
+	rt.View = tui.NewConsole(rtID(bus))
 	sub := bus.Subscribe(audit.Lossy, 256)
 	go func() {
 		for {
@@ -118,6 +120,7 @@ func StartM1(ctx context.Context, bus *audit.Bus, cl *exchange.Client, gov *exch
 				return
 			case ev := <-sub:
 				rt.Console.OnEvent(ev)
+				rt.View.OnEvent(ev)
 			}
 		}
 	}()

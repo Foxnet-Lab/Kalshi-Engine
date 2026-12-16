@@ -57,7 +57,7 @@ func TestFeedObservationEventAndContextInjection(t *testing.T) {
 	dom := DefaultRegistry().specs["weather"]
 	bid := 0.5
 	c := buildContext(domain.Market{Ticker: "KXWPB-1", Category: "Weather", Status: "active"},
-		domain.Book{YesBid: &bid, YesAsk: 0.55}, dom, reg)
+		domain.Book{YesBid: &bid, YesAsk: 0.55}, dom, reg, nil, time.Now().UTC())
 	found := false
 	for _, o := range c.Obs {
 		if o.FeedID == "weather.venue" && o.Value == 59 {
@@ -406,7 +406,7 @@ func TestStaleFeedExcludedWithBanner(t *testing.T) {
 	// The context assembler must EXCLUDE the stale feed (I9).
 	dom := DefaultRegistry().specs["weather"]
 	c := buildContext(domain.Market{Ticker: "KXWPB-1", Category: "Weather", Status: "active"},
-		domain.Book{}, dom, reg)
+		domain.Book{}, dom, reg, nil, time.Now().UTC())
 	for _, o := range c.Obs {
 		if o.FeedID == "weather.venue" {
 			t.Fatalf("context bundle contains a stale feed observation: %+v", o)

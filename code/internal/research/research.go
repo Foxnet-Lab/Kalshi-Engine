@@ -24,13 +24,16 @@ import (
 )
 
 // Pipeline is the Research plane heart: context + model routing + deterministic
-// parser + stage emission + underwriter hookup.
+// parser + stage emission + underwriter hookup. A clock can be injected
+// (WithClock) for deterministic no-lookahead tests (M2BC-SPEC §3).
 type Pipeline struct {
 	bus    *audit.Bus
 	router *ModelRouter
 	reg    *Registry
 	feeds  FeedSource
 	uw     *Underwriter
+	mem    MemoryProvider // nil-safe (memory plane optional)
+	clock  func() time.Time
 	noLLM  bool // force publish-only (deterministic config)
 }
 
@@ -40,11 +43,26 @@ type PipeOptions struct {
 	Router *ModelRouter
 	Feeds  FeedSource
 	UW     *Underwriter
+	Mem    MemoryProvider
 	NoLLM  bool
 }
 
 func NewPipeline(o PipeOptions) *Pipeline {
-	return &Pipeline{bus: o.Bus, router: o.Router, reg: DefaultRegistry(), feeds: o.Feeds, uw: o.UW, noLLM: o.NoLLM}
+	return &Pipeline{bus: o.Bus, router: o.Router, reg: DefaultRegistry(), feeds: o.Feeds,
+		uw: o.UW, mem: o.Mem, clock: time.Now, noLLM: o.NoLLM}
+}
+
+// WithClock injects a clock for deterministic point-in-time tests (I9).
+func (p *Pipeline) WithClock(f func() time.Time) *Pipeline {
+	p.clock = f
+	return p
+}
+
+func (p *Pipeline) now() time.Time {
+	if p.clock != nil {
+		return p.clock().UTC()
+	}
+	return time.Now().UTC()
 }
 
 // WithRegistry overrides the domain registry (config.domains merges).
@@ -69,11 +87,12 @@ func (p *Pipeline) Research(ctx context.Context, market domain.Market, book doma
 	if corr == "" {
 		corr = "c-" + newPassID()
 	}
+	now := p.now()
 	dom := p.reg.Spec(market)
-	c := buildContext(market, book, dom, p.feeds)
+	c := buildContext(market, book, dom, p.feeds, p.mem, now)
 
 	if dom.Deterministic {
-		return p.deterministicPass(market, c, corr)
+		return p.deterministicPass(market, c, corr, now)
 	}
 	if p.noLLM || p.router == nil || !p.router.Registered() || !p.router.Available() {
 		// Publish-only degradation (§18.7): observability continues, no LLM is
@@ -83,11 +102,11 @@ func (p *Pipeline) Research(ctx context.Context, market domain.Market, book doma
 		})
 		return domain.Signal{}, domain.UnderwritePlan{}, nil
 	}
-	return p.llmPass(ctx, market, c, corr)
+	return p.llmPass(ctx, market, c, corr, now)
 }
 
 // deterministicPass: zero LLM calls — rule evaluation emits structured signals.
-func (p *Pipeline) deterministicPass(market domain.Market, c Context, corr string) (domain.Signal, domain.UnderwritePlan, error) {
+func (p *Pipeline) deterministicPass(market domain.Market, c Context, corr string, now time.Time) (domain.Signal, domain.UnderwritePlan, error) {
 	passID := newPassID()
 	pYes, conf, ok := deterministicPYes(market)
 	if !ok {
@@ -106,7 +125,7 @@ func (p *Pipeline) deterministicPass(market domain.Market, c Context, corr strin
 	sig := domain.Signal{
 		Source: "deterministic", PYesRaw: pYes, PYesCal: pYes, Confidence: conf,
 		VerifierLevel: pYes, VerifierConf: conf, ExpiresAt: market.CloseAt,
-		ResearchPassID: passID, Context: c.Fingerprint, PassTS: time.Now().UTC(), ContextFingerprint: c.Fingerprint,
+		ResearchPassID: passID, Context: c.Fingerprint, PassTS: now, ContextFingerprint: c.Fingerprint,
 	}
 	plan := p.underwrite(market, c.Book, est, corr)
 	return sig, plan, nil
@@ -115,7 +134,7 @@ func (p *Pipeline) deterministicPass(market domain.Market, c Context, corr strin
 // llmPass runs Researcher -> Communicator -> Verifier through the ladder;
 // each stage's JSON output threads into the NEXT stage's prompt (§10,
 // M2-AUD-03) instead of sending the identical context to all three.
-func (p *Pipeline) llmPass(ctx context.Context, market domain.Market, c Context, corr string) (domain.Signal, domain.UnderwritePlan, error) {
+func (p *Pipeline) llmPass(ctx context.Context, market domain.Market, c Context, corr string, now time.Time) (domain.Signal, domain.UnderwritePlan, error) {
 	passID := newPassID()
 
 	// 1) Researcher: raw read from the context bundle.
@@ -173,7 +192,7 @@ func (p *Pipeline) llmPass(ctx context.Context, market domain.Market, c Context,
 	sig := domain.Signal{
 		Source: model, PYesRaw: rp.PRaw, PYesCal: cp.Probability, Confidence: cp.Confidence,
 		VerifierLevel: vp.Level, VerifierConf: vp.Confidence, ExpiresAt: market.CloseAt,
-		ResearchPassID: passID, Context: c.Fingerprint, PassTS: time.Now().UTC(), ContextFingerprint: c.Fingerprint,
+		ResearchPassID: passID, Context: c.Fingerprint, PassTS: now, ContextFingerprint: c.Fingerprint,
 	}
 	return sig, p.underwrite(market, c.Book, est, corr), nil
 }

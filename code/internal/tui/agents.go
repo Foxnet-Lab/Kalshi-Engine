@@ -22,6 +22,8 @@ const (
 	AgentCommunicator AgentID = "COMMUNICATOR"
 	AgentUnderwriter  AgentID = "UNDERWRITER"
 	AgentFeeds        AgentID = "FEEDS"
+	AgentEmbedder     AgentID = "EMBEDDER"
+	AgentCopilot      AgentID = "COPILOT"
 )
 
 // AgentLine is one newest-first entry of a pane.
@@ -115,8 +117,34 @@ func classify(ev domain.Event) (AgentID, string, bool) {
 			}
 			return AgentUnderwriter, p.Text, true
 		}
+	case domain.EvMemorySnapshot:
+		return AgentEmbedder, fmt.Sprintf("%s ticker=%s", ev.Type, orDash(ev.Ticker)), true
+	case domain.EvMemoryLabel:
+		if p, ok := ev.Payload.(domain.MemoryLabelPayload); ok {
+			return AgentEmbedder, fmt.Sprintf("label %s=%.2f (%s)", p.Ticker, p.Outcome, orDash(p.LabelSource)), true
+		}
+		return AgentEmbedder, string(ev.Type), true
+	case domain.EvCopilotRequest, domain.EvCopilotResponse, domain.EvCopilotAction, domain.EvDirective:
+		return AgentCopilot, classifyCopilot(ev), true
 	}
 	return "", "", false
+}
+
+// classifyCopilot renders one copilot/action line.
+func classifyCopilot(ev domain.Event) string {
+	switch p := ev.Payload.(type) {
+	case domain.CopilotRequestPayload:
+		return fmt.Sprintf("req %s: %s", ev.Type, orDash(p.Prompt))
+	case domain.CopilotResponsePayload:
+		return fmt.Sprintf("answer %s: %s", ev.Type, truncate(p.Answer, 60))
+	case domain.CopilotActionPayload:
+		return fmt.Sprintf("%s %s %s", p.Kind, orDash(p.Target), orDash(p.Detail))
+	case domain.DirectivePayload:
+		return fmt.Sprintf("directive %s %s %s", p.RequestID, p.Status, p.Scope+"/"+p.Action)
+	case domain.MemoryLabelPayload:
+		return fmt.Sprintf("label %s=%.2f (%s)", p.Ticker, p.Outcome, orDash(p.LabelSource))
+	}
+	return string(ev.Type)
 }
 
 func shortFP(s string) string { return truncate(s, 40) }
@@ -152,6 +180,10 @@ func paneColor(aid AgentID) string {
 		return "\x1b[35m" // magenta
 	case AgentFeeds:
 		return "\x1b[34m" // blue
+	case AgentEmbedder:
+		return "\x1b[90m" // bright black
+	case AgentCopilot:
+		return "\x1b[38;5;208m" // orange
 	}
 	return ""
 }
@@ -165,7 +197,7 @@ func (v *AgentsView) Render() string {
 	if v.filterCorr != "" {
 		fmt.Fprintf(&b, "│ filter: corr=%s\n", v.filterCorr)
 	}
-	for _, aid := range []AgentID{AgentResearch, AgentVerifier, AgentCommunicator, AgentUnderwriter, AgentFeeds} {
+	for _, aid := range []AgentID{AgentResearch, AgentVerifier, AgentCommunicator, AgentUnderwriter, AgentFeeds, AgentEmbedder, AgentCopilot} {
 		lines := v.ring[aid]
 		if len(lines) == 0 {
 			continue

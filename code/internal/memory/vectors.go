@@ -1,0 +1,465 @@
+package memory
+
+// §15.5 analog vectors: derived table (rebuildable), in-process brute-force
+// index rebuilt at boot, point-in-time (I9) queries, settled-outcome labels,
+// tie-out flag, and calibration-seed priors.
+
+import (
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"math"
+	"strconv"
+	"sync"
+	"time"
+)
+
+// LabeledVector is one vector_record row.
+type LabeledVector struct {
+	Ticker        string
+	VectorVersion string
+	Vec           []float32
+	Domain        string
+	Category      string
+	Series        string
+	CloseAt       time.Time
+	Label         *float64 // set ONLY from settled outcomes / tie-outs
+	LabelTS       time.Time
+	LabelSource   string
+	TiedOut       bool // false = flagged (MEMORY tab) + excluded from PriorFor seeds
+}
+
+// AnalogHit is one retrieved settled analog (score = cosine similarity).
+type AnalogHit struct {
+	Ticker   string
+	Domain   string
+	Category string
+	Series   string
+	Label    float64
+	LabelTS  time.Time
+	Score    float64
+}
+
+// AnalogQueryResult is the §15.5 query output (also logged to analog_events).
+type AnalogQueryResult struct {
+	Domain          string
+	At              time.Time
+	BaseRate        float64 // mean label of the retrieved settled group
+	Hits            []AnalogHit
+	TiedOutExcluded int
+}
+
+// PriorBucket is one calibration-seed bucket (settled labels only).
+type PriorBucket struct {
+	Bucket   string // "0.00-0.10" style… actually label bucket index
+	LabelL   float64
+	Count    int
+	BaseRate float64
+}
+
+// vecRow is the in-process analog row.
+type vecRow struct {
+	ticker                   string
+	domain, category, series string
+	vec                      []float32
+	label                    *float64
+	labelTS                  time.Time
+	labelSource              string
+	tiedOut                  bool
+}
+
+// VectorIndex is the in-process brute-force analog index (rebuilt at boot).
+type VectorIndex struct {
+	mu       sync.Mutex
+	byTicker map[string]*vecRow
+}
+
+func newVectorIndex() *VectorIndex {
+	return &VectorIndex{byTicker: map[string]*vecRow{}}
+}
+
+func (ix *VectorIndex) rebuild(rows []*vecRow) {
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	ix.byTicker = map[string]*vecRow{}
+	for _, r := range rows {
+		ix.byTicker[r.ticker] = r
+	}
+}
+
+func (ix *VectorIndex) set(r *vecRow) {
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	ix.byTicker[r.ticker] = r
+}
+
+func vecFromBlob(b []byte) []float32 {
+	out := make([]float32, len(b)/4)
+	for i := range out {
+		out[i] = math.Float32frombits(binary.LittleEndian.Uint32(b[i*4:]))
+	}
+	return out
+}
+
+func blobFromVec(v []float32) []byte {
+	b := make([]byte, len(v)*4)
+	for i, f := range v {
+		binary.LittleEndian.PutUint32(b[i*4:], math.Float32bits(f))
+	}
+	return b
+}
+
+// RebuildFromDB loads all vector_records into the in-process index.
+func (ix *VectorIndex) RebuildFromDB(s *Store) error {
+	return ix.reload(s)
+}
+
+// reload loads all vector_records into the in-process index.
+func (ix *VectorIndex) reload(s *Store) error {
+	rows, err := s.db.Query(`SELECT ticker, vec_blob, domain, category, series,
+		label, label_ts, label_source, tied_out FROM vector_records`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var out []*vecRow
+	for rows.Next() {
+		var (
+			r        vecRow
+			blob     []byte
+			label    *float64
+			labelTS  *string
+			labelSrc string
+			tied     int
+		)
+		if err := rows.Scan(&r.ticker, &blob, &r.domain, &r.category, &r.series,
+			&label, &labelTS, &labelSrc, &tied); err != nil {
+			return err
+		}
+		r.vec = vecFromBlob(blob)
+		r.label = label
+		if labelTS != nil {
+			r.labelTS = parseTS(*labelTS)
+		}
+		r.labelSource = labelSrc
+		r.tiedOut = tied != 0
+		out = append(out, &r)
+	}
+	ix.rebuild(out)
+	return rows.Err()
+}
+
+// UpsertVector writes/updates one vector_record and the in-process index
+// (derived — the row may be replaced on re-embed, vector_version tracked).
+func (s *Store) UpsertVector(lv LabeledVector) error {
+	if len(lv.Vec) == 0 {
+		return nil
+	}
+	var label *float64
+	var labelTS *string
+	if lv.Label != nil {
+		label = lv.Label
+		t := fmtTS(lv.LabelTS)
+		labelTS = &t
+	}
+	tied := 0
+	if lv.TiedOut {
+		tied = 1
+	}
+	s.mu.Lock()
+	_, err := s.db.Exec(`INSERT INTO vector_records(ticker, vector_version, vec_blob, domain, category, series,
+		close_at, label, label_ts, label_source, tied_out) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+		ON CONFLICT(ticker) DO UPDATE SET vector_version=excluded.vector_version, vec_blob=excluded.vec_blob,
+		domain=excluded.domain, category=excluded.category, series=excluded.series, close_at=excluded.close_at,
+		label=COALESCE(excluded.label, vector_records.label),
+		label_ts=COALESCE(excluded.label_ts, vector_records.label_ts),
+		label_source=CASE WHEN excluded.label IS NULL THEN vector_records.label_source ELSE excluded.label_source END,
+		tied_out=excluded.tied_out`,
+		lv.Ticker, lv.VectorVersion, blobFromVec(lv.Vec), lv.Domain, lv.Category, lv.Series,
+		fmtTS(lv.CloseAt), label, labelTS, lv.LabelSource, tied)
+	s.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	s.idx.set(&vecRow{ticker: lv.Ticker, domain: lv.Domain, category: lv.Category, series: lv.Series,
+		vec: lv.Vec, label: label, labelTS: parseTS(tsOf(labelTS)), labelSource: lv.LabelSource, tiedOut: tied != 0})
+	return nil
+}
+
+func tsOf(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return *p
+}
+
+// DeleteVector removes one derived vector row (derived = rebuildable).
+func (s *Store) DeleteVector(ticker string) error {
+	s.idx.mu.Lock()
+	delete(s.idx.byTicker, ticker)
+	s.idx.mu.Unlock()
+	return s.exec(`DELETE FROM vector_records WHERE ticker=?`, ticker)
+}
+
+// ClearVectors drops all derived vectors (used by --rebuild-index before
+// re-embedding from the append-only stores).
+func (s *Store) ClearVectors() error {
+	s.idx.mu.Lock()
+	s.idx.byTicker = map[string]*vecRow{}
+	s.idx.mu.Unlock()
+	return s.exec(`DELETE FROM vector_records`)
+}
+
+// SetSettleLabel stamps a settled outcome label (I9: labels ONLY from settled
+// outcomes / tie-outs), returning (labelWasNew bool).
+func (s *Store) SetSettleLabel(ticker string, outcome float64, labelTS time.Time, source string, tiedOut bool) (bool, error) {
+	t := fmtTS(labelTS)
+	tied := 0
+	if tiedOut {
+		tied = 1
+	}
+	var prev *float64
+	s.mu.Lock()
+	err := s.db.QueryRow(`SELECT label FROM vector_records WHERE ticker=?`, ticker).Scan(&prev)
+	if err != nil {
+		s.mu.Unlock()
+		return false, nil // no vector yet — label applied on next embed (UpsertVector coalesces)
+	}
+	s.mu.Unlock()
+	_, err = s.db.Exec(`UPDATE vector_records SET label=?, label_ts=?, label_source=?, tied_out=? WHERE ticker=?`,
+		outcome, t, source, tied, ticker)
+	if err != nil {
+		return false, err
+	}
+	s.idx.mu.Lock()
+	if r, ok := s.idx.byTicker[ticker]; ok {
+		v := outcome
+		r.label, r.labelTS, r.labelSource, r.tiedOut = &v, labelTS, source, tiedOut
+	}
+	s.idx.mu.Unlock()
+	return prev == nil, nil
+}
+
+// SetTiedOut flips the tie-out flag (false = flagged in MEMORY, excluded from
+// calibration seeds, still queryable as an analog).
+func (s *Store) SetTiedOut(ticker string, tiedOut bool) error {
+	tied := 0
+	if tiedOut {
+		tied = 1
+	}
+	if err := s.exec(`UPDATE vector_records SET tied_out=? WHERE ticker=?`, tied, ticker); err != nil {
+		return err
+	}
+	s.idx.mu.Lock()
+	if r, ok := s.idx.byTicker[ticker]; ok {
+		r.tiedOut = tiedOut
+	}
+	s.idx.mu.Unlock()
+	return nil
+}
+
+// VectorCount returns the number of vectors in the index (telemetry).
+func (s *Store) VectorCount() int {
+	s.idx.mu.Lock()
+	defer s.idx.mu.Unlock()
+	return len(s.idx.byTicker)
+}
+
+// TiedOutTickers returns tickers flagged tied_out=false (MEMORY tab warnings).
+func (s *Store) TiedOutTickers() []string {
+	s.idx.mu.Lock()
+	defer s.idx.mu.Unlock()
+	var out []string
+	for tk, r := range s.idx.byTicker {
+		if r.label != nil && !r.tiedOut {
+			out = append(out, tk)
+		}
+	}
+	return out
+}
+
+func cosine(a, b []float32) float64 {
+	var dot, na, nb float64
+	for i := range a {
+		if i >= len(b) {
+			break
+		}
+		dot += float64(a[i]) * float64(b[i])
+		na += float64(a[i]) * float64(a[i])
+		nb += float64(b[i]) * float64(b[i])
+	}
+	if na == 0 || nb == 0 {
+		return 0
+	}
+	return dot / (math.Sqrt(na) * math.Sqrt(nb))
+}
+
+// scoredAnalog is a cosine-scored analog candidate.
+type scoredAnalog struct {
+	r     *vecRow
+	score float64
+}
+
+// AnalogQuery returns top-k settled analog vectors (I9: label_ts <= t),
+// preferring same-domain, then same-category, then whole-store. Logs the query
+// to analog_events and returns the base rate of the retrieved group.
+func (s *Store) AnalogQuery(ctx context.Context, domain string, features []float32, at time.Time, k int) (AnalogQueryResult, error) {
+	if k <= 0 {
+		k = 5
+	}
+	res := AnalogQueryResult{Domain: domain, At: at}
+	s.idx.mu.Lock()
+	var sameDomain, rest []scoredAnalog
+	for _, r := range s.idx.byTicker {
+		if r.label == nil || (r.labelTS.After(at)) {
+			continue // I9: only settled, label_ts <= t
+		}
+		sc := scoredAnalog{r: r, score: cosine(features, r.vec)}
+		if r.domain == domain {
+			sameDomain = append(sameDomain, sc)
+		} else {
+			rest = append(rest, sc)
+		}
+	}
+	s.idx.mu.Unlock()
+
+	// Same-domain first, then whole-store fallback (category similarity is
+	// already encoded in the identity channel of the vector).
+	var cands []scoredAnalog
+	cands = append(cands, sameDomain...)
+	cands = append(cands, rest...)
+	sortScored(cands)
+	if len(cands) > k {
+		cands = cands[:k]
+	}
+	var sum float64
+	for _, c := range cands {
+		h := AnalogHit{Ticker: c.r.ticker, Domain: c.r.domain, Category: c.r.category,
+			Series: c.r.series, Label: *c.r.label, LabelTS: c.r.labelTS, Score: c.score}
+		res.Hits = append(res.Hits, h)
+		sum += *c.r.label
+	}
+	res.TiedOutExcluded = s.countFlaggedTiedOut(at)
+	if len(cands) > 0 {
+		res.BaseRate = sum / float64(len(cands))
+	}
+	// Log to analog_events (derived log).
+	_ = s.RecordAnalogEvent(domain, fingerprintOf(features), at, len(cands), res.BaseRate, res.Hits)
+	return res, nil
+}
+
+func (s *Store) countFlaggedTiedOut(at time.Time) int {
+	n := 0
+	s.idx.mu.Lock()
+	for _, r := range s.idx.byTicker {
+		if r.label != nil && !r.tiedOut && !r.labelTS.After(at) {
+			n++
+		}
+	}
+	s.idx.mu.Unlock()
+	return n
+}
+
+func sortScored(s []scoredAnalog) {
+	for i := 1; i < len(s); i++ {
+		for j := i; j > 0 && s[j].score > s[j-1].score; j-- {
+			s[j], s[j-1] = s[j-1], s[j]
+		}
+	}
+}
+
+func fingerprintOf(v []float32) string {
+	b := make([]byte, len(v)*4)
+	for i, f := range v {
+		binary.LittleEndian.PutUint32(b[i*4:], math.Float32bits(f))
+	}
+	return strconv.FormatUint(fnv64(b), 16)
+}
+
+func fnv64(b []byte) uint64 {
+	var h uint64 = 14695981039346656037
+	for _, c := range b {
+		h ^= uint64(c)
+		h *= 1099511628211
+	}
+	return h
+}
+
+// RecordAnalogEvent appends one analog_events row (derived log).
+func (s *Store) RecordAnalogEvent(domain, fingerprint string, at time.Time, topK int, baseRate float64, hits []AnalogHit) error {
+	b, _ := json.Marshal(hits)
+	return s.exec(`INSERT INTO analog_events(domain, fingerprint, at, top_k, base_rate, analog_json) VALUES(?,?,?,?,?,?)`,
+		domain, fingerprint, fmtTS(at), topK, baseRate, string(b))
+}
+
+// AnalogEvents returns recent analog_events rows (MEMORY tab).
+type AnalogEventRow struct {
+	Domain      string
+	Fingerprint string
+	At          time.Time
+	TopK        int
+	BaseRate    float64
+	Analogs     []AnalogHit
+}
+
+func (s *Store) AnalogEvents(limit int) ([]AnalogEventRow, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	rows, err := s.db.Query(`SELECT domain, fingerprint, at, top_k, base_rate, analog_json FROM analog_events ORDER BY id DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []AnalogEventRow
+	for rows.Next() {
+		var r AnalogEventRow
+		var at, analogs string
+		if err := rows.Scan(&r.Domain, &r.Fingerprint, &at, &r.TopK, &r.BaseRate, &analogs); err != nil {
+			return nil, err
+		}
+		r.At = parseTS(at)
+		_ = json.Unmarshal([]byte(analogs), &r.Analogs)
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// PriorFor returns the calibration-seed histogram of settled labels in a
+// domain, bucketed by label width (I9: only settled + tied_out=1 vectors seed
+// calibration — tied_out=false analogs are excluded).
+func (s *Store) PriorFor(domain string, width float64) ([]PriorBucket, error) {
+	if width <= 0 {
+		width = 0.1
+	}
+	s.idx.mu.Lock()
+	counts := map[int]int{}
+	sums := map[int]float64{}
+	excluded := 0
+	for _, r := range s.idx.byTicker {
+		if r.label == nil || r.labelTS.IsZero() {
+			continue // not settled — never a seed
+		}
+		if domain != "" && r.domain != domain {
+			continue
+		}
+		if !r.tiedOut {
+			excluded++ // flagged (tied_out=false): excluded from calibration seeds
+			continue
+		}
+		b := int(math.Round(*r.label / width))
+		counts[b]++
+		sums[b] += *r.label
+	}
+	s.idx.mu.Unlock()
+	var out []PriorBucket
+	for b, c := range counts {
+		out = append(out, PriorBucket{
+			Bucket:   strconv.Itoa(b),
+			LabelL:   float64(b) * width,
+			Count:    c,
+			BaseRate: sums[b] / float64(c),
+		})
+	}
+	return out, nil
+}
