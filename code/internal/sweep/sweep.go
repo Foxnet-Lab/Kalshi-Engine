@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"kalshi-v2/internal/exchange"
@@ -51,12 +52,15 @@ type Options struct {
 	MaxPages int     // hard safety cap on pages per walk
 }
 
-// Sweeper walks the board and fans candidate tickers to the hot set.
+// Sweeper walks the board and fans candidate tickers to the hot set. The
+// cadence is an atomic (race-free with the governor lever goroutine —
+// M1-HOTFIX-3 §4); 0 = parked.
 type Sweeper struct {
 	cl       *exchange.Client
 	opts     Options
 	hotFeed  func([]string) // push candidates into the book hub hot set
 	wandered int64
+	cadence  atomic.Int64 // nanos; SetCadence / Run
 }
 
 // New builds a sweeper. hotFeed is invoked with each walk's shortlist.
@@ -117,19 +121,30 @@ func (s *Sweeper) WalkOnce(ctx context.Context) ([]string, error) {
 	return out, nil
 }
 
-// Run loops the walk until ctx is done. Cadence is a *time.Duration so the
-// governor's lever ladder (§12.10) can scale it live; <= 0 parks the sweeper
-// (STARVED/CHOKE — only P0/P1 traffic flows).
-func (s *Sweeper) Run(ctx context.Context, cadence *time.Duration) {
+// SetCadence is the governor-lever hook: scale/disable the walk cadence live
+// (0 = parked). Thread-safe (atomic).
+func (s *Sweeper) SetCadence(d time.Duration) {
+	s.cadence.Store(int64(d))
+}
+
+// Cadence returns the current cadence (tests/telemetry).
+func (s *Sweeper) Cadence() time.Duration {
+	return time.Duration(s.cadence.Load())
+}
+
+// Run loops the walk until ctx is done, executing the FIRST walk immediately on
+// start (M1-HOTFIX-3 §5) and then at the (lever-scaled) cadence; <= 0 parks.
+func (s *Sweeper) Run(ctx context.Context) {
+	_, _ = s.WalkOnce(ctx) // immediate sweep at boot
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		default:
 		}
-		d := *cadence
+		d := time.Duration(s.cadence.Load())
 		if d <= 0 {
-			time.Sleep(500 * time.Millisecond) // paused; recheck cadence
+			time.Sleep(500 * time.Millisecond) // parked; recheck cadence
 			continue
 		}
 		t := time.NewTicker(d)

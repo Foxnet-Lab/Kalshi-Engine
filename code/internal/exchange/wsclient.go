@@ -178,11 +178,32 @@ func (w *WSClient) RequestSnapshots(markets []string) {
 }
 
 // UpdateSubscription applies AsyncAPI add/delete_markets ops (hub hot-set
-// changes). Pre-ack (sid == 0) it is skipped: the fresh subscribe already
-// established the whole set, and an update without a sid errors (code 12).
+// changes). Pre-ack (sid == 0) it becomes the INITIAL subscribe path
+// (M1-HOTFIX-3 §1): the sweeper's first hub.AddMarkets arrival lands here
+// before any sid — the ticks are adopted into the hot set and the initial
+// orderbook_delta subscribe is sent (never with null), with get_snapshot
+// queued until the ack.
 func (w *WSClient) UpdateSubscription(add, remove []string) {
 	conn := w.connOrNil()
-	if conn == nil || w.currentSID() <= 0 {
+	if conn == nil {
+		return
+	}
+	if w.currentSID() <= 0 {
+		if len(add) == 0 {
+			return
+		}
+		w.mu.Lock()
+		w.hot = appendUniq(w.hot, add)
+		subReq := w.subReq
+		w.mu.Unlock()
+		if !subReq {
+			w.write(conn, orderbookSubscribeMsg(w.nextSubID(), add))
+			w.mu.Lock()
+			w.subReq = true
+			w.subscribed = false // await msg.sid ack
+			w.mu.Unlock()
+		}
+		w.requestSnapshotsFor(add) // pre-ack → queued, flushed on ack
 		return
 	}
 	if len(remove) > 0 {
@@ -283,6 +304,7 @@ func (w *WSClient) Run(ctx context.Context) {
 		w.subReq = false
 		w.sid = 0
 		w.mu.Unlock()
+		w.hub.ResetStreamSeq() // fresh subscription: stream seq restarts at 1
 		w.state("connected", "", 0)
 		w.resubscribe(conn) // channels + get_snapshot before trusting deltas
 		if !w.readPump(ctx, conn) {

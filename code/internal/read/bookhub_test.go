@@ -289,6 +289,116 @@ func TestLoadSoakAndOverflowDrops(t *testing.T) {
 	t.Logf("soak: markets=%d attempts=%d drops=%d", st.Markets, attempts, st.Drops)
 }
 
+// §12.9 / M1-HOTFIX-3 §2: `seq` is PER-SUBSCRIPTION across all markets.
+// Interleaved deltas on two hot markets must apply without false gap churn.
+func TestStreamSeqInterleavedMarkets(t *testing.T) {
+	bus, _ := audit.NewBus(t.TempDir(), "t")
+	defer func() { _ = bus.Close() }()
+	h := mkHub(bus, time.Second, 64, nil)
+	h.AddMarkets([]string{"KX-1", "KX-2"})
+
+	h.processFrame(snap("KX-1", 1, map[float64]float64{0.50: 5}, map[float64]float64{0.60: 5}))
+	h.processFrame(snap("KX-2", 2, map[float64]float64{0.45: 4}, map[float64]float64{0.55: 4}))
+	h.processFrame(delta("KX-1", 3, LevelChanges{Set: map[int]float64{px(0.51): 6}}, LevelChanges{}))
+	h.processFrame(delta("KX-2", 4, LevelChanges{Set: map[int]float64{px(0.46): 3}}, LevelChanges{}))
+	h.processFrame(delta("KX-1", 5, LevelChanges{Set: map[int]float64{px(0.52): 2}}, LevelChanges{}))
+
+	st := h.Stats()
+	if st.GapRepairs != 0 || st.StaleDeltas != 0 {
+		t.Fatalf("interleaved stream produced gap/stale churn: %+v", st)
+	}
+	b1, _ := h.Latest("KX-1")
+	if b1.YesBid == nil || math.Abs(*b1.YesBid-0.52) > 1e-6 {
+		t.Fatalf("KX-1 bid = %v, want 0.52", b1.YesBid)
+	}
+	b2, _ := h.Latest("KX-2")
+	if b2.YesBid == nil || math.Abs(*b2.YesBid-0.46) > 1e-6 {
+		t.Fatalf("KX-2 bid = %v, want 0.46", b2.YesBid)
+	}
+}
+
+// M1-HOTFIX-3 §2: every frame refreshes recvAt — a live market never trips Stale.
+func TestRecvAtRefreshedOnFrames(t *testing.T) {
+	bus, _ := audit.NewBus(t.TempDir(), "t")
+	defer func() { _ = bus.Close() }()
+	h := mkHub(bus, 40*time.Millisecond, 64, nil)
+	h.AddMarkets([]string{"KX-1"})
+	h.processFrame(snap("KX-1", 1, map[float64]float64{0.50: 5}, map[float64]float64{0.60: 5}))
+	time.Sleep(60 * time.Millisecond)
+	if !h.Stale("KX-1") {
+		t.Fatal("expected stale after the freeze window")
+	}
+	// A live delta frame refreshes recvAt.
+	h.processFrame(delta("KX-1", 2, LevelChanges{Set: map[int]float64{px(0.51): 6}}, LevelChanges{}))
+	if h.Stale("KX-1") {
+		t.Fatal("live frame must refresh recvAt — market falsely flagged stale")
+	}
+}
+
+// M1-HOTFIX-3 §4: SetHotMax shrinks the hot set and reports the evictions.
+func TestSetHotMaxEvictsExcess(t *testing.T) {
+	bus, _ := audit.NewBus(t.TempDir(), "t")
+	defer func() { _ = bus.Close() }()
+	hk := &hubHooks{}
+	h := mkHub(bus, time.Second, 64, hk)
+	h.AddMarkets([]string{"A", "B", "C", "D", "E"})
+	h.SetHotMax(2)
+	st := h.Stats()
+	if st.Hot != 2 {
+		t.Fatalf("hot = %d, want 2 after SetHotMax(2)", st.Hot)
+	}
+	// Oldest-first: A, B, C evicted; D, E remain.
+	if len(hk.removes) < 3 {
+		t.Fatalf("onHotChange removes = %v, want >= 3", hk.removes)
+	}
+	if len(h.HotList()) != 2 {
+		t.Fatalf("HotList = %v", h.HotList())
+	}
+}
+
+// M1-HOTFIX-3 §5: B4 — nil YesBid stays nil in the emitted record (never a 0¢
+// level), and the record carries the ticker.
+func TestB4NilBidPreservedInRecord(t *testing.T) {
+	bus, _ := audit.NewBus(t.TempDir(), "t")
+	defer func() { _ = bus.Close() }()
+	h := mkHub(bus, time.Second, 64, nil)
+	sub := bus.Subscribe(audit.Lossy, 16)
+	h.AddMarkets([]string{"KXT-1"})
+	// asks only — no bids.
+	h.processFrame(snap("KXT-1", 1, map[float64]float64{}, map[float64]float64{0.60: 5}))
+
+	book, ok := h.CaptureBook("KXT-1", "c-1")
+	if !ok {
+		t.Fatal("capture failed")
+	}
+	if book.YesBid != nil {
+		t.Fatalf("YesBid must stay nil when no bids exist, got %v", *book.YesBid)
+	}
+	deadline := time.Now().Add(200 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		select {
+		case ev := <-sub:
+			if ev.Type != domain.EvBookRecord {
+				continue
+			}
+			if ev.Ticker != "KXT-1" {
+				t.Fatalf("record ticker = %q, want KXT-1", ev.Ticker)
+			}
+			pl, ok := ev.Payload.(domain.BookRecordPayload)
+			if !ok {
+				continue
+			}
+			if pl.YesBid != nil {
+				t.Fatalf("record YesBid must be nil, got %v", *pl.YesBid)
+			}
+			return
+		default:
+			time.Sleep(2 * time.Millisecond)
+		}
+	}
+	t.Fatal("no book.record observed")
+}
+
 // §12.9: hot set is bounded; AddMarkets triggers onHotChange add/remove.
 func TestHotSetBounded(t *testing.T) {
 	bus, _ := audit.NewBus(t.TempDir(), "t")

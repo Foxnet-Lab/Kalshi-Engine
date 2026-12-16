@@ -27,14 +27,12 @@ type M1Options struct {
 
 // M1Runtime owns the live M1 handles (telemetry + tests).
 type M1Runtime struct {
-	Hub             *read.BookHub
-	WS              *exchange.WSClient
-	Sweep           *sweep.Sweeper
-	Fallback        *exchange.RestFallback
-	Gov             *exchange.Governor
-	Console         *tui.Collector // bus-driven console status (M1-BUNDLE-SPEC §3.1)
-	sweepCadence    *time.Duration
-	fallbackCadence *time.Duration
+	Hub      *read.BookHub
+	WS       *exchange.WSClient
+	Sweep    *sweep.Sweeper
+	Fallback *exchange.RestFallback
+	Gov      *exchange.Governor
+	Console  *tui.Collector // bus-driven console status (M1-BUNDLE-SPEC §3.1)
 }
 
 // StartM1 assembles hub/ws/sweep/levers and runs them until ctx is done.
@@ -73,15 +71,15 @@ func StartM1(ctx context.Context, bus *audit.Bus, cl *exchange.Client, gov *exch
 	requestSnap = ws.RequestSnapshots
 	changeSet = ws.UpdateSubscription
 
-	cadence := o.SweepEvery
-	fallbackCadence := 5 * time.Second
-	rt := &M1Runtime{Hub: hub, WS: ws, Gov: gov, sweepCadence: &cadence, fallbackCadence: &fallbackCadence}
-	rt.Fallback = exchange.NewRestFallback(cl, hub, fallbackCadence, o.StaleAfter)
+	rt := &M1Runtime{Hub: hub, WS: ws, Gov: gov}
+	rt.Fallback = exchange.NewRestFallback(cl, hub, 5*time.Second, o.StaleAfter)
 	rt.Sweep = sweep.New(cl, sweep.Options{
 		PageSize: 200,
 		MinDepth: o.SweepMinDepth,
 		MaxPages: 2000,
 	}, func(list []string) { hub.AddMarkets(list) })
+	rt.Sweep.SetCadence(o.SweepEvery)
+	rt.Fallback.SetCadence(5 * time.Second)
 
 	// §12.10 levers: sweep + REST-fallback cadence scale down under choke; the
 	// hot set shrinks (WS resubscription is free in tokens, so it's lever #4).
@@ -103,7 +101,7 @@ func StartM1(ctx context.Context, bus *audit.Bus, cl *exchange.Client, gov *exch
 
 	hub.Start(ctx)
 	go ws.Run(ctx)
-	go rt.Sweep.Run(ctx, rt.sweepCadence)
+	go rt.Sweep.Run(ctx)
 	go rt.Fallback.Run(ctx)
 
 	// Console: bus events -> collector (lossy, non-blocking producers).
@@ -153,28 +151,28 @@ func (l *m1Levers) Apply(level exchange.ChokeLevel) {
 	}
 }
 
-// scaleSweep: 60s base * mult; 0 = parked.
+// scaleSweep: 60s base * mult; 0 = parked (direct, race-free SetCadence).
 func (l *m1Levers) scaleSweep(mult int) {
-	if l.rt == nil || l.rt.sweepCadence == nil {
+	if l.rt == nil || l.rt.Sweep == nil {
 		return
 	}
 	if mult <= 0 {
-		*l.rt.sweepCadence = 0
+		l.rt.Sweep.SetCadence(0)
 		return
 	}
-	*l.rt.sweepCadence = 60 * time.Second * time.Duration(mult)
+	l.rt.Sweep.SetCadence(60 * time.Second * time.Duration(mult))
 }
 
-// scaleFallback: 5s base * mult; 0 = parked (books go stale → gate 4 SKIPs).
+// scaleFallback: 5s base * mult; 0 = parked (books go stale -> gate 4 SKIPs).
 func (l *m1Levers) scaleFallback(mult int) {
-	if l.rt == nil || l.rt.fallbackCadence == nil {
+	if l.rt == nil || l.rt.Fallback == nil {
 		return
 	}
 	if mult <= 0 {
-		*l.rt.fallbackCadence = 0
+		l.rt.Fallback.SetCadence(0)
 		return
 	}
-	*l.rt.fallbackCadence = 5 * time.Second * time.Duration(mult)
+	l.rt.Fallback.SetCadence(5 * time.Second * time.Duration(mult))
 }
 
 // shrinkHot reduces the hot-set cap (WS resubscription is free in tokens).
@@ -182,8 +180,8 @@ func (l *m1Levers) shrinkHot(div int) {
 	if l.rt == nil || l.rt.Hub == nil || div <= 0 {
 		return
 	}
-	cur := l.rt.Hub.Stats().Hot
-	if cur == 0 {
+	cur := l.rt.Hub.HotMaxCap()
+	if cur <= 0 {
 		cur = 500
 	}
 	n := cur / div

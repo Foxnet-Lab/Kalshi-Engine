@@ -16,6 +16,7 @@
 - **Contract Discipline:** Any change to an artifact schema in `contracts/` must keep Draft-07 validation passing in both Go and Python tests.
 - **Atomic Drops:** Runtime outputs written to `artifacts/` (gitignored) must use write-to-`*.tmp` then atomic rename.
 - **Live-Wire Schema Parity:** All `exchange` and `sweep` test fixtures must mirror live Kalshi JSON shapes — string-encoded `*_fp` / `*_dollars` price-qty pairs (e.g. `[["0.4200","13.00"]]`), `status: "active"` on `/markets`, `yes_dollars` / `no_dollars` keys on `/markets/orderbooks`, AsyncAPI `update_subscription` envelopes (`action` + `sids` + `market_tickers`), and logical `clock` vs epoch `sending_ts_ms` on WS frames. Never use simplified float/key mocks (M1-HOTFIX §6).
+- **Wiring Integration Tests:** Every runtime orchestrator package (`internal/app`, `cmd/kalshi`) must have `-race` integration tests covering end-to-end wiring before handoff (M1-HOTFIX-3 §6) — e.g. sweeper → hub → WS initial subscribe from empty boot, lever cadence scaling, and lifecycle shutdown paths.
 - **Verification Before Handoff:** Every code change must pass:
   - `make test-go-race` (`go vet ./...` and `go test -race ./...` inside `code/`)
   - `make test-qpu` (`pytest` inside `qpu-worker/` if QPU/contract files changed)

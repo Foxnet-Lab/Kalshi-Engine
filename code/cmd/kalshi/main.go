@@ -14,7 +14,9 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"kalshi-v2/internal/app"
@@ -179,15 +181,19 @@ func main() {
 	fmt.Println("M0 OK: types + audit bus + signed client boot-validate against the API.")
 
 	// M1 runtime (M1-BUNDLE-SPEC): book hub + persistent WS + sweeper + levers.
+	// Blocking lifecycle (M1-HOTFIX-3 §5): --m1 keeps the process alive until a
+	// shutdown signal, then tears down cleanly.
 	if *m1On {
 		mws, _, derr := exchange.DeriveWSURLs(*base)
 		if *wsURL != "" {
 			mws = *wsURL
 		}
+		runCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
 		if derr != nil && *wsURL == "" {
 			fmt.Printf("  m1: WARN cannot derive WS host: %v (set --ws-url)\n", derr)
 		} else {
-			rt, err := app.StartM1(ctx, bus, cl, cl.Governor(), app.M1Options{
+			rt, err := app.StartM1(runCtx, bus, cl, cl.Governor(), app.M1Options{
 				MarketWS:        mws,
 				HotMax:          500,
 				SweepEvery:      60 * time.Second,
@@ -199,10 +205,14 @@ func main() {
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "  m1: %v\n", err)
 			} else {
-				fmt.Printf("  m1: book hub + ws (%s) + sweeper online (hot=%d) — run_id stays M0-verified\n",
+				fmt.Printf("  m1: book hub + ws (%s) + sweeper online (hot=%d)\n",
 					mws, rt.Hub.Stats().Hot)
 			}
 		}
+		fmt.Println("m1: running — waiting for SIGINT/SIGTERM to shut down")
+		<-runCtx.Done()
+		fmt.Println("m1: shutdown signal received — engine exiting")
+		return
 	}
 }
 

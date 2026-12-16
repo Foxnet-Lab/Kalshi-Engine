@@ -47,6 +47,13 @@ func (f *RestFallback) SetCadence(d time.Duration) {
 	f.mu.Unlock()
 }
 
+// Cadence returns the current cadence (tests/telemetry).
+func (f *RestFallback) Cadence() time.Duration {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.cadence
+}
+
 // Run polls until ctx is done, honoring a lever-scaled, parkable cadence.
 func (f *RestFallback) Run(ctx context.Context) {
 	for {
@@ -74,7 +81,12 @@ func (f *RestFallback) Run(ctx context.Context) {
 	}
 }
 
-// PollOnce fetches orderbooks for the stale hot set and injects snapshots.
+// orderbooksBatchMax is the exchange-imposed per-request ticker cap
+// (GET /markets/orderbooks enforces maxItems: 100 — M1-HOTFIX-3 §3).
+const orderbooksBatchMax = 100
+
+// PollOnce fetches orderbooks for the stale hot set (chunked <= 100) and
+// injects snapshots.
 func (f *RestFallback) PollOnce(ctx context.Context) error {
 	hot := f.hub.HotList()
 	var stale []string
@@ -89,9 +101,22 @@ func (f *RestFallback) PollOnce(ctx context.Context) error {
 	return f.FetchAndInject(ctx, stale)
 }
 
-// FetchAndInject fetches the orderbooks for tickers (explode:true) and plants
+// FetchAndInject chunks tickers into <= orderbooksBatchMax batches and plants
 // them via the hub (exported for tests and app wiring).
 func (f *RestFallback) FetchAndInject(ctx context.Context, tickers []string) error {
+	for i := 0; i < len(tickers); i += orderbooksBatchMax {
+		end := i + orderbooksBatchMax
+		if end > len(tickers) {
+			end = len(tickers)
+		}
+		if err := f.fetchAndInjectChunk(ctx, tickers[i:end]); err != nil {
+			return fmt.Errorf("orderbooks fallback batch %d: %w", i/orderbooksBatchMax, err)
+		}
+	}
+	return nil
+}
+
+func (f *RestFallback) fetchAndInjectChunk(ctx context.Context, tickers []string) error {
 	// explode:true — one `tickers` key per ticker (§12.5).
 	params := url.Values{}
 	for _, tk := range tickers {

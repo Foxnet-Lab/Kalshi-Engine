@@ -86,12 +86,15 @@ type BookHub struct {
 
 	order []string // insertion order for deterministic (oldest-first) eviction
 
+	lastStreamSeq int64 // per-subscription stream seq (increments ACROSS markets)
+
 	drops, resnaps, gaps, staleDeltas int64
 }
 
 type marketState struct {
+	ticker     string
 	bids, asks map[int]float64
-	lastSeq    int64
+	lastSeq    int64 // (retained; per-market seq no longer drives gap detection)
 	known      bool
 	dirty      bool
 	book       domain.Book
@@ -148,8 +151,11 @@ func (h *BookHub) worker(ctx context.Context) {
 	}
 }
 
-// processFrame applies one frame under the applier rules (§12.9.2). Single-
-// threaded by the worker goroutine; also callable directly in tests.
+// processFrame applies one frame under the applier rules (§12.9.2 /
+// M1-HOTFIX-3 §2). Kalshi `orderbook_delta` seq increments per SUBSCRIPTION
+// across all markets (sid-scoped stream), so gap detection is stream-level
+// (h.lastStreamSeq), not per market. Every frame refreshes recvAt so live
+// markets never trip Stale after 5s.
 func (h *BookHub) processFrame(f WSFrame) {
 	h.mu.Lock()
 	st := h.state[f.Market]
@@ -157,36 +163,53 @@ func (h *BookHub) processFrame(f WSFrame) {
 		h.mu.Unlock()
 		return
 	}
+	now := time.Now().UTC()
+	st.recvAt = now
 	switch f.Kind {
 	case FrameSnapshot:
 		st.bids = cloneLevels(f.Bids)
 		st.asks = cloneLevels(f.Asks)
 		st.known = true
 		st.dirty = false
-		st.lastSeq = f.Seq
 		st.at = f.At
 		st.changed = true
+		if f.Seq > h.lastStreamSeq {
+			h.lastStreamSeq = f.Seq
+		}
 	case FrameDelta:
 		if !st.known {
 			st.dirty = true
 			h.resnaps++
 			h.requestSnapshotLocked(f.Market)
-		} else if f.Seq <= st.lastSeq {
-			// Duplicate / out-of-order — count, ignore (seq-guarded).
+			if f.Seq > h.lastStreamSeq {
+				h.lastStreamSeq = f.Seq
+			}
+		} else if f.Seq <= h.lastStreamSeq {
+			// Duplicate / out-of-order stream frame — count, ignore.
 			h.staleDeltas++
-		} else if f.Seq > st.lastSeq+1 {
-			// Real seq gap: dirty + replacement; never patch across a gap.
+		} else if f.Seq > h.lastStreamSeq+1 {
+			// Real stream gap: dirty + replacement; never patch across a gap.
 			st.dirty = true
 			h.gaps++
 			h.requestSnapshotLocked(f.Market)
+			h.lastStreamSeq = f.Seq
 		} else {
 			applyChanges(st.bids, f.Bid)
 			applyChanges(st.asks, f.Ask)
-			st.lastSeq = f.Seq
+			h.lastStreamSeq = f.Seq
 			st.at = f.At
 			st.changed = true
 		}
 	}
+	h.mu.Unlock()
+}
+
+// ResetStreamSeq resets the subscription-scoped stream seq (call on connect /
+// reconnect / after get_snapshot — a fresh subscription restarts seq at 1, and
+// the old stream value must not be treated as a gap).
+func (h *BookHub) ResetStreamSeq() {
+	h.mu.Lock()
+	h.lastStreamSeq = 0
 	h.mu.Unlock()
 }
 
@@ -285,29 +308,34 @@ func (h *BookHub) CaptureBook(ticker, correlationID string) (domain.Book, bool) 
 	st.book.Seq = st.bookSeq
 	book := st.book
 	rec := bookRecordFor(st, "forced", correlationID)
+	tk := st.ticker
 	h.mu.Unlock()
-	h.emitRecord(rec)
+	h.emitRecord(rec, tk)
 	return book, true
 }
 
 // bookRecordFor renders a book.record payload for audit + memory (I7).
+// B4 invariant (M1-HOTFIX-3 §5): a nil YesBid/NoBid stays nil — NEVER converted
+// to a real 0¢ level (null in JSON, indistinguishable-round-trip preserved).
 func bookRecordFor(st *marketState, sampler, corr string) domain.BookRecordPayload {
-	yb, nb := 0.0, 0.0
+	var yb, nb *float64
 	if st.book.YesBid != nil {
-		yb = *st.book.YesBid
+		v := *st.book.YesBid
+		yb = &v
 	}
 	if st.book.NoBid != nil {
-		nb = *st.book.NoBid
+		v := *st.book.NoBid
+		nb = &v
 	}
 	rec := domain.BookRecordPayload{
 		BookUpdatePayload: domain.BookUpdatePayload{
 			Seq:    st.book.Seq,
-			YesBid: &yb,
-			NoBid:  &nb,
+			YesBid: yb,
+			NoBid:  nb,
 			YesAsk: st.book.YesAsk,
 			NoAsk:  st.book.NoAsk,
-			Mid:    (yb + st.book.YesAsk) / 2,
-			Spread: st.book.YesAsk - yb,
+			Mid:    (pbOr(yb) + st.book.YesAsk) / 2,
+			Spread: st.book.YesAsk - pbOr(yb),
 			Depth:  st.book.YesSize,
 			Stale:  st.dirty,
 		},
@@ -319,9 +347,16 @@ func bookRecordFor(st *marketState, sampler, corr string) domain.BookRecordPaylo
 	return rec
 }
 
-func (h *BookHub) emitRecord(rec domain.BookRecordPayload) {
+func pbOr(p *float64) float64 {
+	if p == nil {
+		return 0
+	}
+	return *p
+}
+
+func (h *BookHub) emitRecord(rec domain.BookRecordPayload, ticker string) {
 	if h.bus != nil {
-		_ = h.bus.Publish(domain.Event{V: 1, Type: domain.EvBookRecord, Ticker: "", Payload: rec})
+		_ = h.bus.Publish(domain.Event{V: 1, Type: domain.EvBookRecord, Ticker: ticker, Payload: rec})
 	}
 }
 
@@ -351,7 +386,7 @@ func (h *BookHub) AddMarkets(markets []string) (evicted []string) {
 		h.hot[m] = true
 		h.order = append(h.order, m)
 		if h.state[m] == nil {
-			h.state[m] = &marketState{bids: map[int]float64{}, asks: map[int]float64{}, recvAt: time.Now().UTC()}
+			h.state[m] = &marketState{ticker: m, bids: map[int]float64{}, asks: map[int]float64{}, recvAt: time.Now().UTC()}
 		}
 	}
 	// Deterministic oldest-first eviction beyond the hot-set cap.
@@ -409,17 +444,50 @@ func (h *BookHub) RequestSnapshots(markets []string) {
 	}
 }
 
-// InjectSnapshot allows REST fallback to plant a full book (WS-down path).
+// InjectSnapshot plants a full REST-fallback book WITHOUT touching the stream
+// seq (M1-HOTFIX-3 §2): it updates levels, recvAt, book.At, and increments the
+// monotonic BookSeq — the subscription stream seq belongs to the WS stream.
 func (h *BookHub) InjectSnapshot(market string, bids, asks map[int]float64, at time.Time) {
-	h.processFrame(WSFrame{Kind: FrameSnapshot, Market: market, Seq: 1, Bids: bids, Asks: asks, At: at})
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	st, ok := h.state[market]
+	if !ok {
+		// REST fallback may serve off-hot-set markets at boot: materialize.
+		st = &marketState{ticker: market, bids: map[int]float64{}, asks: map[int]float64{}, recvAt: time.Now().UTC()}
+		h.state[market] = st
+		h.hot[market] = true
+		h.order = append(h.order, market)
+	}
+	st.bids = cloneLevels(bids)
+	st.asks = cloneLevels(asks)
+	st.known = true
+	st.dirty = false
+	st.recvAt = time.Now().UTC()
+	st.at = at
+	st.changed = true
+	st.bookSeq++
 }
 
-// SetHotMax adjusts the hot-set cap live (governor levers shrink it under
-// choke — §12.10 lever #4).
+// SetHotMax adjusts the hot-set cap live and EVICTS the excess (oldest-first),
+// invoking onHotChange(nil, evicted) so the WS client unsubscribes
+// (M1-HOTFIX-3 §4 — governor levers shrink the hot set under choke).
 func (h *BookHub) SetHotMax(n int) {
 	h.mu.Lock()
+	var evicted []string
+	for len(h.hot) > n && len(h.order) > 0 {
+		m := h.order[0]
+		h.order = h.order[1:]
+		if h.hot[m] {
+			delete(h.hot, m)
+			delete(h.state, m)
+			evicted = append(evicted, m)
+		}
+	}
 	h.hotMax = n
 	h.mu.Unlock()
+	if len(evicted) > 0 && h.onHotChange != nil {
+		h.onHotChange(nil, evicted)
+	}
 }
 
 // HotList returns the ordered hot-set tickers (REST fallback + telemetry).
@@ -427,6 +495,13 @@ func (h *BookHub) HotList() []string {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return append([]string(nil), h.order...)
+}
+
+// HotMaxCap returns the current hot-set cap (levers/tests).
+func (h *BookHub) HotMaxCap() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.hotMax
 }
 
 // Stats returns hub telemetry (§12.9.8).

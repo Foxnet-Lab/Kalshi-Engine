@@ -390,6 +390,44 @@ func pb(p *float64) float64 {
 	return *p
 }
 
+// M1-HOTFIX-3 §3: /markets/orderbooks enforces maxItems 100 — tickers chunk.
+func TestRestFallbackChunking(t *testing.T) {
+	var batchSizes []int
+	var mu sync.Mutex
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		batchSizes = append(batchSizes, len(r.URL.Query()["tickers"]))
+		mu.Unlock()
+		_, _ = fmt.Fprint(w, `{"orderbooks":[]}`)
+	}))
+	t.Cleanup(srv.Close)
+	_, priv, _ := ed25519.GenerateKey(rand.Reader)
+	cl := &Client{cfg: Config{BaseURL: srv.URL, KeyID: "k"}, priv: priv, hc: srv.Client(),
+		costs: map[string]int{}, defaultCost: 10, gov: NewBasicGovernor()}
+	bus, _ := audit.NewBus(t.TempDir(), "t")
+	defer func() { _ = bus.Close() }()
+	hub := read.NewBookHub(bus, 64, time.Minute, 5*time.Second, 2, 100, nil, nil)
+	fallback := NewRestFallback(cl, hub, time.Second, time.Second)
+
+	var tickers []string
+	for i := 0; i < 250; i++ {
+		tickers = append(tickers, fmt.Sprintf("KX-%03d", i))
+	}
+	if err := fallback.FetchAndInject(context.Background(), tickers); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(batchSizes) != 3 {
+		t.Fatalf("batches = %d, want 3 (250 tickers / 100 per request)", len(batchSizes))
+	}
+	for _, n := range batchSizes {
+		if n < 1 || n > orderbooksBatchMax {
+			t.Fatalf("batch size %d exceeds the exchange maxItems 100", n)
+		}
+	}
+}
+
 type atomicBool struct{ v int32 }
 
 func (a *atomicBool) set(b bool) {
