@@ -112,10 +112,12 @@ func (b *tokenBucket) setTokens(tokens float64) {
 	b.tokens = tokens
 }
 
-// Governor owns the Read and Write buckets (§12.3) + the §12.10 ladder.
+// Governor owns the Read and Write buckets (§12.3) + the dedicated balance
+// bucket (§12.4/F4 — 1/s, zero burst) + the §12.10 ladder.
 type Governor struct {
-	read  *tokenBucket
-	write *tokenBucket
+	read    *tokenBucket
+	write   *tokenBucket
+	balance *tokenBucket // dedicated 1/s, zero-burst (capacity 1) — §12.4/F4
 
 	reserveP0 float64 // fraction of each bucket reserved for P0 (§18.3 --gov-reserve-p0)
 	reserveP1 float64 // fraction reserved for P1 (§18.3 --gov-reserve-p1)
@@ -140,8 +142,9 @@ func NewGovernor(readRefill, writeRefill, readBurstSecs, writeBurstSecs float64)
 	g := &Governor{
 		read:      newBucket(readRefill, readBurstSecs),
 		write:     newBucket(writeRefill, writeBurstSecs),
-		reserveP0: 0.25, // §18.3 --gov-reserve-p0 default
-		reserveP1: 0.15, // §18.3 --gov-reserve-p1 default
+		balance:   newBucket(1, 1), // dedicated bucket: 1 token/sec, no burst (§12.4)
+		reserveP0: 0.25,            // §18.3 --gov-reserve-p0 default
+		reserveP1: 0.15,            // §18.3 --gov-reserve-p1 default
 		window:    30 * time.Second,
 		evalAt:    time.Now(),
 	}
@@ -309,6 +312,26 @@ func (g *Governor) onChange(from, to ChokeLevel, headroom, p0Spend float64) {
 			LeversChanged: nil,
 			ClassMean60s:  map[string]float64{"P0": p0Spend},
 		})
+	}
+}
+
+// AcquireBalance blocks until cost tokens are available in the dedicated
+// balance bucket (1/s, zero burst — §12.4/F4). Never touches the shared Read
+// bucket, so a balance poll cannot starve market/order reads (or vice versa).
+func (g *Governor) AcquireBalance(ctx context.Context, cost int) (time.Duration, error) {
+	start := time.Now()
+	for {
+		if g.balance.tryTake(float64(cost), 0) {
+			return time.Since(start), nil
+		}
+		if err := ctx.Err(); err != nil {
+			return time.Since(start), fmt.Errorf("governor balance: %w", err)
+		}
+		select {
+		case <-ctx.Done():
+			return time.Since(start), ctx.Err()
+		case <-time.After(10 * time.Millisecond):
+		}
 	}
 }
 

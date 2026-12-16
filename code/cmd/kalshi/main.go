@@ -149,11 +149,20 @@ func main() {
 		if derr != nil {
 			fmt.Printf("  ws-probe: WARN %v\n", derr)
 		} else {
-			res, err := cl.ProbeWS(ctx, marketWS, userWS, nil)
-			if err != nil || !res.OK() {
-				fmt.Printf("  ws-probe: WARN %s\n", res.Detail)
+			// Market-data probe needs a REAL ticker (a tickerless orderbook_delta
+			// subscribe returns asyncapi error code 2 — Params required).
+			if ticks, terr := cl.FetchProbeTickers(ctx, 1); terr == nil {
+				if len(ticks) == 0 {
+					fmt.Println("  ws-probe market: skipped (no open probe ticker)")
+				} else if res, err := cl.ProbeWS(ctx, marketWS, userWS, ticks); err != nil || !res.MarketConnected {
+					fmt.Printf("  ws-probe market + user: WARN %s\n", res.Detail)
+				} else if !res.UserAllowListVerified {
+					fmt.Printf("  ws-probe: market OK, user host WARN %s\n", res.Detail)
+				} else {
+					fmt.Printf("  ws-probe: OK (%s)\n", res.Detail)
+				}
 			} else {
-				fmt.Printf("  ws-probe: OK (%s)\n", res.Detail)
+				fmt.Printf("  ws-probe: WARN fetch probe ticker: %v\n", terr)
 			}
 		}
 	}

@@ -149,7 +149,7 @@ func wsSigValid(c *Client, ts, sigB64 string) (bool, error) {
 func TestDeriveWSURLs(t *testing.T) {
 	cases := map[string][]string{
 		"https://external-api.kalshi.com":     {"wss://external-api-ws.kalshi.com/trade-api/ws/v2", "wss://user-ws.kalshi.com/trade-api/ws/v2"},
-		"https://external-api.demo.kalshi.co": {"wss://external-api-ws.demo.kalshi.co/trade-api/ws/v2", "wss://user-ws.kalshi.com/trade-api/ws/v2"},
+		"https://external-api.demo.kalshi.co": {"wss://external-api-ws.demo.kalshi.co/trade-api/ws/v2", "wss://user-ws.demo.kalshi.co/trade-api/ws/v2"},
 		"https://api.elections.kalshi.com":    {"wss://external-api-ws.kalshi.com/trade-api/ws/v2", "wss://user-ws.kalshi.com/trade-api/ws/v2"},
 	}
 	for base, want := range cases {

@@ -35,14 +35,25 @@ Code lives under `code/` (module `kalshi-v2`) per §4. **v2.6 spec** + artifact-
 1. **Demo creds → true demo boot** (§19 M0 exit criterion; prod read-only boot
    verified — demo shape parity must be proven, not assumed, §12.6).
 2. WS **streaming** hub (reconnect, deltas, conflation, hot set, book store) —
-   the §12.9 pipeline; the boot probe is done, the hub is M1.
+   the §12.9 pipeline; the boot probe is done, the hub is M1 (adopt SBE + `use_yes_price`
+   + `market_positions`/`market_lifecycle_v2` channels per docs/API-OPPORTUNITIES.md).
 3. Governor lever → app cadence wiring (sweep cadence / hot-set size / REST poll
    as the lever ladder §12.10) — `governor.SetLevers` is ready, the sweep/books
    wiring lands with M1.
-4. Balance dedicated-bucket modeling in the governor (currently read-classed,
-   noted in code) — M1.
-5. Encrypted PKCS#8 keys (OpenSSH passphrase supported today).
-6. Replay harness against the v1 CSV (§19.1) — with research/decision stubs (M2–M3).
+4. Encrypted PKCS#8 keys (OpenSSH passphrase supported today).
+5. Replay harness against the v1 CSV (§19.1) — with research/decision stubs (M2–M3).
+6. **M4 write-plane backstops** (docs/API-OPPORTUNITIES.md #1): order groups,
+   `cancel_order_on_pause`, native exit triggers, `exchange_index` echo.
+7. `/live_data/weather|milestone|events` feeds + `/historical/*` for the deep
+   researcher / memory plane (API-OPPORTUNITIES #5–#6, M2).
+
+## Review-applied (2026-12-15, verified live)
+
+- `DiscoverTier` now queries **`GET /account/limits`** (`usage_tier` + live
+  per-second budgets) before the costs-field/header sources.
+- Template cost matching handles Kalshi's live `:param` and `*endpoint` syntax
+  (orders `2`, cfbenchmarks `50`); static overrides for `/events` and
+  `/markets/trades` = 50; balance charges its own 1/s zero-burst bucket.
 
 ## How to run
 

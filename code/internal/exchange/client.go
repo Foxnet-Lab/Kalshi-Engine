@@ -200,12 +200,17 @@ func (c *Client) get(ctx context.Context, path string, params url.Values) ([]byt
 	}
 
 	// §12.10: token acquisition BEFORE the request. Boot/contract calls are
-	// survival-class (P0). Bucket: balance has its own dedicated bucket (§12.4)
-	// — modeled as read here at M0; per-bucket modeling lands with M1 wiring.
+	// survival-class (P0). Bucket: balance has its own dedicated 1/s bucket
+	// (§12.4/F4 — zero burst, modeled on the governor) and is never charged to
+	// the shared Read bucket (review item §1.6).
 	cost := c.Cost("GET", u.Path)
 	var waited time.Duration
 	if c.gov != nil {
-		waited, err = c.gov.Acquire(ctx, P0, false, cost)
+		if isBalancePath(u.Path) {
+			waited, err = c.gov.AcquireBalance(ctx, cost)
+		} else {
+			waited, err = c.gov.Acquire(ctx, P0, false, cost)
+		}
 		if err != nil {
 			return nil, nil, err
 		}
@@ -236,14 +241,10 @@ func (c *Client) get(ctx context.Context, path string, params url.Values) ([]byt
 
 	// §12.8 telemetry: bucket state + rate-limit headers + status + governor wait.
 	c.publishRateLimit(u.Path, resp.Header, resp.StatusCode, cost, waited)
-	// Capture rate-limit headers so the §12.6 header probe can reuse them
-	// (balance has a dedicated 1/s bucket — a second call in the same second
-	// 429s, which is what the probe used to hit and fail the live boot).
+	// Capture rate-limit headers (+ X-Kalshi-Tier) so the §12.6 header probe can
+	// reuse them (balance has a dedicated 1/s bucket — a second call in the same
+	// second 429s, which is what the probe used to hit and fail the live boot).
 	c.captureRLHeaders(resp.Header)
-	// Capture X-Kalshi-Tier for §18.6 tier discovery.
-	if v := resp.Header.Get("X-Kalshi-Tier"); v != "" {
-		c.tierHdr = strings.ToLower(strings.TrimSpace(v))
-	}
 
 	if resp.StatusCode == http.StatusUnauthorized {
 		// §12.2/§18.7 ex.auth: header_timestamp_expired → re-sync, never retry.
@@ -270,8 +271,8 @@ func (c *Client) publishRateLimit(path string, h http.Header, status, cost int, 
 		return
 	}
 	bucket := "read"
-	if strings.HasSuffix(path, "/portfolio/balance") {
-		bucket = "balance" // dedicated bucket (§12.4)
+	if isBalancePath(path) {
+		bucket = "balance" // dedicated bucket (§12.4) — never the shared Read bucket
 	}
 	tokens, _ := strconv.ParseFloat(h.Get("X-RateLimit-Remaining"), 64)
 	var refill float64
@@ -338,10 +339,55 @@ func (c *Client) FetchEndpointCosts(ctx context.Context) error {
 	return nil
 }
 
+// matchTemplate matches a concrete path against a template. Segment forms
+// (checked against the LIVE /account/endpoint_costs response, 2026-12-15):
+//   - {param}              OpenAPI form (/portfolio/orders/{order_id})
+//   - :param               Kalshi live form (/portfolio/orders/:order_id)
+//   - *endpoint            catch-all, matches the rest of the path
+//     (e.g. /cfbenchmarks/*endpoint — cost 50)
+func matchTemplate(tmpl, path string) bool {
+	ts := strings.Split(strings.Trim(tmpl, "/"), "/")
+	ps := strings.Split(strings.Trim(path, "/"), "/")
+	for i, seg := range ts {
+		if strings.HasPrefix(seg, "*") {
+			return true // catch-all: matches the remaining segments
+		}
+		if i >= len(ps) {
+			return false
+		}
+		switch {
+		case strings.HasPrefix(seg, "{") && strings.HasSuffix(seg, "}"):
+			if ps[i] == "" {
+				return false
+			}
+		case strings.HasPrefix(seg, ":") && len(seg) > 1:
+			if ps[i] == "" {
+				return false
+			}
+		default:
+			if seg != ps[i] {
+				return false
+			}
+		}
+	}
+	return len(ts) == len(ps)
+}
+
+// costOverrides is the §12.4 documented-cost layer for endpoints NOT enumerated
+// by /account/endpoint_costs but with known costs in practice: balance charges
+// its OWN 1/s bucket at 1 token (capacity 1 — a 10-token default here would
+// deadlock the bucket); GET /events and GET /markets/trades cost 50 tokens.
+// Checked against live Demo behavior 2026-12-15; re-verify at boot (§12.6).
+var costOverrides = map[string]int{
+	"GET /trade-api/v2/portfolio/balance": 1,
+	"GET /trade-api/v2/events":            50,
+	"GET /trade-api/v2/markets/trades":    50,
+}
+
 // Cost returns the token cost for a CONCRETE endpoint path: exact match first,
-// then template match — the table keys are path templates like
-// /portfolio/orders/{order_id}, so a concrete /portfolio/orders/abc-123 must
-// resolve to the template's cost, never silently to default_cost.
+// then template match against the endpoint_costs table, then the static
+// documented overrides, then default_cost — never silently 10 for a path the
+// table or overrides cover.
 func (c *Client) Cost(method, path string) int {
 	method = strings.ToUpper(method)
 	if i := strings.IndexByte(path, '?'); i >= 0 {
@@ -359,30 +405,15 @@ func (c *Client) Cost(method, path string) int {
 			return v
 		}
 	}
+	if v, ok := costOverrides[method+" "+path]; ok {
+		return v
+	}
 	return c.defaultCost
 }
 
-// matchTemplate matches a concrete path against a /a/{param}/b template
-// (segment-wise; {param} matches exactly one non-empty segment).
-func matchTemplate(tmpl, path string) bool {
-	ts := strings.Split(strings.Trim(tmpl, "/"), "/")
-	ps := strings.Split(strings.Trim(path, "/"), "/")
-	if len(ts) != len(ps) {
-		return false
-	}
-	for i, seg := range ts {
-		if strings.HasPrefix(seg, "{") && strings.HasSuffix(seg, "}") {
-			if ps[i] == "" {
-				return false
-			}
-			continue
-		}
-		if seg != ps[i] {
-			return false
-		}
-	}
-	return true
-}
+// isBalancePath reports whether the call targets the dedicated balance bucket
+// (§12.4/F4: 1/s, zero burst, separate from the shared Read bucket).
+func isBalancePath(p string) bool { return strings.HasSuffix(p, "/portfolio/balance") }
 
 // DefaultCost exposes the current fallback (report + RATE LIMITS tab).
 func (c *Client) DefaultCost() int { return c.defaultCost }
@@ -462,13 +493,17 @@ func (c *Client) ValidateRateLimitHeaders(ctx context.Context) error {
 	return nil
 }
 
-// captureRLHeaders stores the last-seen rate-limit headers (thread-safe).
+// captureRLHeaders stores the last-seen rate-limit headers + X-Kalshi-Tier
+// (thread-safe under rlMu).
 func (c *Client) captureRLHeaders(h http.Header) {
 	if h == nil {
 		return
 	}
 	c.rlMu.Lock()
 	c.rlHdr = h.Clone()
+	if v := h.Get("X-Kalshi-Tier"); v != "" {
+		c.tierHdr = strings.ToLower(strings.TrimSpace(v))
+	}
 	c.rlMu.Unlock()
 }
 
@@ -486,7 +521,11 @@ func (c *Client) snapshotRLHeaders() http.Header {
 func (c *Client) tierFromCosts() string { return c.costsTier }
 
 // snapshotTierHeader returns the last-seen X-Kalshi-Tier header value.
-func (c *Client) snapshotTierHeader() string { return c.tierHdr }
+func (c *Client) snapshotTierHeader() string {
+	c.rlMu.Lock()
+	defer c.rlMu.Unlock()
+	return c.tierHdr
+}
 
 // check fetches the group snapshot and resolves path:
 //

@@ -9,6 +9,10 @@ import "time"
 // ---------- §5 core domain model ----------
 
 // Market is a Kalshi market, verified from the exchange at boot (§12.6).
+// Price-grid fields matter (§12.5 review): Kalshi markets have non-uniform
+// price levels — sub-penny grids (deci_cent, tapered_deci_cent, ...) reject
+// hardcoded $0.01/2¢/5¢ increments with 400 invalid_price. The write plane
+// must size/step orders on PriceRanges, never round to a fixed cent.
 type Market struct {
 	Ticker   string
 	Series   string
@@ -17,6 +21,11 @@ type Market struct {
 	CloseAt  time.Time
 	Rules    string
 	Strike   float64
+
+	PriceRanges              []string // allowed price levels ("0.01", "0.02", ...) — grid-validated
+	PriceLevelStructure      string   // grid name, e.g. "centi_cent" / "deci_cent"
+	ExchangeIndex            int      // §2.6 exchange sharding — orders must echo exchange_index
+	FractionalTradingEnabled bool     // fractional shares allowed on this market
 }
 
 // Book is one internally-consistent order book state. Seq is the per-subscription

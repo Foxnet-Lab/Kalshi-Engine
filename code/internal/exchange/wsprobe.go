@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -56,13 +57,24 @@ func (c *Client) wsAuthHeader() (http.Header, error) {
 }
 
 func subscribeMsg(id int, channels []string, tickers []string) []byte {
-	m := map[string]any{
-		"id":     id,
-		"cmd":    "subscribe",
-		"params": map[string]any{"channels": channels, "market_tickers": tickers},
+	params := map[string]any{"channels": channels}
+	if len(tickers) > 0 {
+		// Omit (never `null`) when empty — a first orderbook_delta subscribe
+		// without a market returns error code 2 ("Params required"), and
+		// `"market_tickers": null` is a request-shape bug (review §1.4).
+		params["market_tickers"] = tickers
 	}
+	m := map[string]any{"id": id, "cmd": "subscribe", "params": params}
 	b, _ := json.Marshal(m)
 	return b
+}
+
+// isErrorFrame classifies a WS frame as an exchange error (e.g. asyncapi error
+// code 2 = Params required, code 8 = Unknown channel name). A probe must NOT
+// count an error frame as a successful connection.
+func isErrorFrame(s string) bool {
+	return strings.Contains(s, `"success":false`) || strings.Contains(s, `"success": false`) ||
+		strings.Contains(s, `"error"`) || strings.Contains(s, "Error") || strings.Contains(s, `"code":`)
 }
 
 // readUntil reads ws messages until pred matches a text frame, or ctx times out.
@@ -105,8 +117,11 @@ func (c *Client) dialWS(ctx context.Context, url string) (*websocket.Conn, error
 	return conn, err
 }
 
-// ProbeWS runs the full §12.1 probe. marketWS = market-data host (orderbook_delta),
-// userWS = the dedicated user host (fill/user_orders only).
+// ProbeWS runs the full §12.1 probe with a REAL market ticker (a tickerless
+// orderbook_delta subscribe returns error code 2 — "Params required", so the
+// market-data check requires tickers; main supplies one via FetchProbeTickers).
+// marketWS = market-data host (orderbook_delta), userWS = the dedicated user
+// host (fill/user_orders only — verified tickerless by ProbeUserWS).
 func (c *Client) ProbeWS(ctx context.Context, marketWS, userWS string, marketTickers []string) (*WSProbeResult, error) {
 	res := &WSProbeResult{}
 
@@ -121,41 +136,86 @@ func (c *Client) ProbeWS(ctx context.Context, marketWS, userWS string, marketTic
 		res.Detail = fmt.Sprintf("market host subscribe failed: %v", err)
 		return res, nil
 	}
-	if _, err := readUntil(ctx, conn, func(s string) bool { return s != "" }); err != nil {
+	// First non-empty frame must be a real response — an error frame (asyncapi
+	// code 2 when no market is subscribed) fails the probe (§1.4).
+	frame, err := readUntil(ctx, conn, func(s string) bool { return s != "" })
+	if err != nil {
 		res.Detail = fmt.Sprintf("market host: no frame within deadline: %v", err)
+		return res, nil
+	}
+	if isErrorFrame(frame) {
+		res.Detail = "market host: error frame on orderbook_delta subscribe: " + clip([]byte(frame), 160)
 		return res, nil
 	}
 	res.MarketConnected = true
 	_ = conn.Close()
 	conn = nil
 
-	// User host: fill + user_orders must be accepted…
+	ures, _ := c.ProbeUserWS(ctx, userWS)
+	res.UserOrderChannelsOK = ures.UserOrderChannelsOK
+	res.UserAllowListVerified = ures.UserAllowListVerified
+	res.UserError8Seen = ures.UserError8Seen
+	res.Detail = "market host OK; " + ures.Detail
+	return res, nil
+}
+
+// ProbeUserWS verifies the user-host allow-list WITHOUT markets: fill +
+// user_orders must subscribe cleanly, and orderbook_delta must be rejected with
+// error 8 ("Unknown channel name"). Tickerless by design (§1.4 — user channels
+// need no market_tickers).
+func (c *Client) ProbeUserWS(ctx context.Context, userWS string) (*WSProbeResult, error) {
+	res := &WSProbeResult{}
 	uconn, err := c.dialWS(ctx, userWS)
 	if err != nil {
 		res.Detail = fmt.Sprintf("user host dial failed: %v", err)
 		return res, nil
 	}
 	defer uconn.Close()
-	if err := uconn.WriteMessage(websocket.TextMessage, subscribeMsg(2, []string{"fill", "user_orders"}, marketTickers)); err != nil {
+	if err := uconn.WriteMessage(websocket.TextMessage, subscribeMsg(2, []string{"fill", "user_orders"}, nil)); err != nil {
 		res.Detail = fmt.Sprintf("user host subscribe failed: %v", err)
 		return res, nil
 	}
 	// …and orderbook_delta on the user host must be rejected with error 8.
-	if err := uconn.WriteMessage(websocket.TextMessage, subscribeMsg(3, []string{"orderbook_delta"}, marketTickers)); err != nil {
+	if err := uconn.WriteMessage(websocket.TextMessage, subscribeMsg(3, []string{"orderbook_delta"}, nil)); err != nil {
 		res.Detail = fmt.Sprintf("user host forbidden-subscribe failed: %v", err)
 		return res, nil
 	}
-	msg, err := readUntil(ctx, uconn, isError8)
-	if err != nil {
+	if _, err := readUntil(ctx, uconn, isError8); err != nil {
 		res.Detail = fmt.Sprintf("user host: expected error 8 for orderbook_delta but none arrived: %v", err)
 		return res, nil
 	}
 	res.UserError8Seen = true
-	_ = msg
 	res.UserOrderChannelsOK = true   // the allowed channels subscribed without error 8
 	res.UserAllowListVerified = true // and the forbidden one errored with 8
-	res.Detail = "market host OK; user host fill/user_orders OK; orderbook_delta rejected (error 8) as documented"
+	res.Detail = "user host fill/user_orders OK; orderbook_delta rejected (error 8) as documented"
 	return res, nil
+}
+
+// FetchProbeTickers returns up to n open market tickers for the WS probe (§1.4:
+// a market-data subscribe needs real tickers; this supplies them from the board).
+func (c *Client) FetchProbeTickers(ctx context.Context, n int) ([]string, error) {
+	body, err := c.authedGet(ctx, "/trade-api/v2/markets", url.Values{
+		"limit":  {fmt.Sprintf("%d", n)},
+		"status": {"open"},
+	})
+	if err != nil {
+		return nil, err
+	}
+	var resp struct {
+		Markets []struct {
+			Ticker string `json:"ticker"`
+		} `json:"markets"`
+	}
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(resp.Markets))
+	for _, m := range resp.Markets {
+		if m.Ticker != "" {
+			out = append(out, m.Ticker)
+		}
+	}
+	return out, nil
 }
 
 // DeriveWSURLs from a REST base host (§12.1): market-data host = external-api-ws.*
@@ -170,7 +230,7 @@ func DeriveWSURLs(restBase string) (marketWS, userWS string, err error) {
 	switch {
 	case strings.Contains(host, "external-api.demo"):
 		return "wss://external-api-ws.demo.kalshi.co/trade-api/ws/v2",
-			"wss://user-ws.kalshi.com/trade-api/ws/v2", nil
+			"wss://user-ws.demo.kalshi.co/trade-api/ws/v2", nil // demo user host — prod user-ws 401s demo keys (review §1.3)
 	case strings.Contains(host, "external-api") || strings.Contains(host, "api.elections"):
 		return "wss://external-api-ws.kalshi.com/trade-api/ws/v2",
 			"wss://user-ws.kalshi.com/trade-api/ws/v2", nil

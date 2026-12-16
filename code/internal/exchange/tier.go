@@ -4,14 +4,17 @@ package exchange
 // governor's Read/Write budgets derive from the account tier at boot;
 // config.tier is only a fallback, so a wrong config value can't over-admit).
 //
-// Sources tried in order at boot:
-//   1. a `tier` field in the /account/endpoint_costs response (if present),
-//   2. the `X-Kalshi-Tier` response header on any signed call,
-//   3. the explicit fallback (--tier flag / config.tier) — with a banner.
-// The token budgets per tier are fixed by the docs (§12.3).
+// Sources tried in order at boot (review-verified 2026-12-15):
+//   1. GET /account/limits  — the canonical endpoint: {"usage_tier", "read",
+//                              "write", "grants"}; live per-second budgets win
+//                              over the static table when present.
+//   2. a `tier` field in the /account/endpoint_costs response (sometimes present),
+//   3. the `X-Kalshi-Tier` response header on any signed call,
+//   4. the explicit fallback (--tier flag / config.tier) — with a banner.
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 )
@@ -54,23 +57,75 @@ func (c *Client) SetTier(tier Tier) {
 	c.gov.SetBudgets(tier.Read, tier.Write, tier.ReadBurstS, tier.WriteBurstS)
 }
 
-// DiscoverTier resolves the account tier at boot (§18.6). It inspects the
-// endpoint_costs response tier field (captured by FetchEndpointCosts), then the
-// X-Kalshi-Tier header of the most recent signed call, then falls back to the
-// provided fallback name with a non-nil error (banner), never silently.
+// accountLimitsResp mirrors GET /account/limits (canonical tier source).
+type accountLimitsResp struct {
+	UsageTier string          `json:"usage_tier"`
+	Read      json.RawMessage `json:"read"`
+	Write     json.RawMessage `json:"write"`
+	Grants    []string        `json:"grants,omitempty"`
+}
+
+// findRate extracts a per-second budget from the read/write sub-object,
+// tolerating field-name drift ("tokens_per_second", "limit_per_second",
+// "per_second", "limit").
+func findRate(raw json.RawMessage) float64 {
+	if len(raw) == 0 {
+		return 0
+	}
+	var m map[string]any
+	if json.Unmarshal(raw, &m) != nil {
+		return 0
+	}
+	for _, k := range []string{"tokens_per_second", "limit_per_second", "per_second", "tps", "limit"} {
+		if v, ok := m[k].(float64); ok && v > 0 {
+			return v
+		}
+	}
+	return 0
+}
+
+// fetchAccountLimits is the PRIMARY tier source (§1 of the review): the
+// canonical GET /account/limits endpoint. Returns ok=false on any failure
+// (caller falls through to the next source — never fatal).
+func (c *Client) fetchAccountLimits(ctx context.Context) (Tier, bool) {
+	body, err := c.authedGet(ctx, "/trade-api/v2/account/limits", nil)
+	if err != nil {
+		return Tier{}, false
+	}
+	var resp accountLimitsResp
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return Tier{}, false
+	}
+	t, err := TierFromName(resp.UsageTier)
+	if err != nil {
+		return Tier{}, false
+	}
+	if r := findRate(resp.Read); r > 0 {
+		t.Read = r
+	}
+	if w := findRate(resp.Write); w > 0 {
+		t.Write = w
+	}
+	return t, true
+}
+
+// DiscoverTier resolves the account tier at boot (§18.6). Primary source:
+// GET /account/limits (canonical). Secondary: endpoint_costs.tier, then the
+// X-Kalshi-Tier header. Last: the explicit fallback, with a non-nil error
+// (banner) so the operator knows discovery failed — never silent.
 func (c *Client) DiscoverTier(ctx context.Context, fallbackName string) (Tier, error) {
-	// 1. endpoint_costs `tier` field.
+	if t, ok := c.fetchAccountLimits(ctx); ok {
+		return t, nil
+	}
 	if t, err := TierFromName(c.tierFromCosts()); err == nil {
 		return t, nil
 	}
-	// 2. X-Kalshi-Tier header captured by get().
 	if t, err := TierFromName(c.snapshotTierHeader()); err == nil {
 		return t, nil
 	}
-	// 3. Explicit fallback (--tier / config.tier) with a banner.
 	t, err := TierFromName(fallbackName)
 	if err != nil {
 		t = tierTable["basic"]
 	}
-	return t, fmt.Errorf("tier not discoverable from live sources; using %s (config/flag fallback)", t.Name)
+	return t, fmt.Errorf("tier not discoverable from /account/limits, endpoint_costs, or headers; using %s (config/flag fallback)", t.Name)
 }

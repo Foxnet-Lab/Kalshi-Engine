@@ -313,6 +313,20 @@ The demo REST prefix is validated at boot (§12.6) — never assume prod and dem
 - **Side means the YES leg only:** `bid` = **buy YES**, `ask` = **sell YES**. Buying NO is an `ask` order at `1 − no_price`. As written in the Create Order V2 docs — an implementer must not map "ask" to a NO buy.
 - **Required fields:** `time_in_force` and `self_trade_prevention_type` are mandatory on every order; `reduce_only` is valid **only** with IOC (directly relevant to §11 exits — a reduce-only IOC for position unwinds, never a plain GTC).
 - Prices are **fixed-point dollar strings** (e.g. `"0.5000"`).
+- **Price grids are market-specific (§12.5 review):** tiers include sub-penny
+  grids (`centi_cent`, `deci_cent`, `tapered_deci_cent`, …). `Market` carries
+  `price_ranges` / `price_level_structure`; the write plane must step/size
+  orders on the market's own grid and surface `400 invalid_price` — never
+  hardcode $0.01/2¢/5¢ increments. Echo `exchange_index` on every order so
+  Write budgets are billed to the correct shard (§2.6).
+- **V2 response shapes (checked live 2026-12-15):** `POST /portfolio/events/orders`
+  returns `order_id`, `remaining_count`, and `fill_count` at the **top level**
+  (not under an `order` object); `GET /portfolio/orders/{order_id}` wraps the
+  order with `remaining_count_fp`, `outcome_side`, `book_side`. Decoders must
+  match both — never assume one shape (§12.6 asserts field presence at boot).
+- **`GET /markets/orderbooks` must use `explode: true`** (`?tickers=A&tickers=B`);
+  CSV (`?tickers=A,B`) is treated as one non-existent ticker and returns `200`
+  with empty arrays — a silent empty-book failure (§12.9 REST fallback).
 - **Outcome-unknown protocol (I1-class):** a 408, 5xx, or dropped connection after submit does **not** prove the order failed — **never blindly resubmit**. Confirm via `user_orders` WS / `GET /portfolio/orders/{order_id}` first; only resubmit when the order provably never reached the book. Duplicated orders from blind retries are the same class of state lie as v1's stacked fills.
 
 ### 12.6 Boot-time response contract validation
