@@ -340,34 +340,37 @@ func clip(s string, n int) string {
 // FeedRegistry owns feed freshness and observations (I9). Refresh is
 // goroutine-safe; Start runs the per-interval fetch loop at the (lever-scaled)
 // cadence. A feed with no active target (ErrNoTarget) is SKIPPED: never stale,
-// never banner, never an error streak.
+// never banner, never an error streak — but it is RE-CHECKED every interval so
+// a feed transitions to active the moment a target appears (M2-AUD-07).
 type FeedRegistry struct {
 	bus     *audit.Bus
 	fetcher KalshiFetcher
 
-	mu         sync.Mutex
-	specs      map[string]FeedSpec
-	lastFetch  map[string]time.Time
-	lastObs    map[string][]domain.FeedObservationPayload
-	lastErr    map[string]string
-	inFlight   map[string]bool
-	staleShown map[string]bool
-	skipped    map[string]bool
+	mu          sync.Mutex
+	specs       map[string]FeedSpec
+	lastFetch   map[string]time.Time
+	lastAttempt map[string]time.Time // skip re-check pacing (M2-AUD-07)
+	lastObs     map[string][]domain.FeedObservationPayload
+	lastErr     map[string]string
+	inFlight    map[string]bool
+	staleShown  map[string]bool
+	skipped     map[string]bool
 
 	cadence atomic.Int64 // P3 loop cadence nanos (0 = paused); default 1s
 }
 
 func NewFeedRegistry(bus *audit.Bus, fetcher KalshiFetcher, specs []FeedSpec) *FeedRegistry {
 	r := &FeedRegistry{
-		bus:        bus,
-		fetcher:    fetcher,
-		specs:      map[string]FeedSpec{},
-		lastFetch:  map[string]time.Time{},
-		lastObs:    map[string][]domain.FeedObservationPayload{},
-		lastErr:    map[string]string{},
-		inFlight:   map[string]bool{},
-		staleShown: map[string]bool{},
-		skipped:    map[string]bool{},
+		bus:         bus,
+		fetcher:     fetcher,
+		specs:       map[string]FeedSpec{},
+		lastFetch:   map[string]time.Time{},
+		lastAttempt: map[string]time.Time{},
+		lastObs:     map[string][]domain.FeedObservationPayload{},
+		lastErr:     map[string]string{},
+		inFlight:    map[string]bool{},
+		staleShown:  map[string]bool{},
+		skipped:     map[string]bool{},
 	}
 	r.cadence.Store(int64(time.Second))
 	for _, s := range specs {
@@ -456,9 +459,13 @@ func (r *FeedRegistry) Refresh(ctx context.Context, id string) error {
 	r.mu.Lock()
 	delete(r.inFlight, id)
 	if errors.Is(err, ErrNoTarget) {
+		// Graceful skip: no banner, no error streak — but the feed is
+		// RE-CHECKED every interval so it un-skips once a target appears
+		// (M2-AUD-07).
 		r.skipped[id] = true
+		r.lastAttempt[id] = time.Now().UTC()
 		r.mu.Unlock()
-		return nil // graceful skip — no error streak, no stale banner
+		return nil
 	}
 	delete(r.skipped, id)
 	if err != nil {
@@ -526,10 +533,21 @@ func (r *FeedRegistry) due(now time.Time) []string {
 	defer r.mu.Unlock()
 	var out []string
 	for id, s := range r.specs {
-		if r.inFlight[id] || r.skipped[id] {
+		if r.inFlight[id] {
 			continue
 		}
 		iv := time.Duration(s.IntervalS) * time.Second
+		if r.skipped[id] {
+			// Skipped (no active target): re-check the in-memory resolver every
+			// interval so the feed un-skips the moment a target appears
+			// (M2-AUD-07).
+			last, ok := r.lastAttempt[id]
+			if !ok || now.Sub(last) < iv {
+				continue
+			}
+			out = append(out, id)
+			continue
+		}
 		last, ok := r.lastFetch[id]
 		if !ok || now.Sub(last) >= iv {
 			out = append(out, id)

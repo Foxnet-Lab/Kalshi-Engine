@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -140,8 +141,9 @@ func TestBoardEventsWalkAndLiveDataResolver(t *testing.T) {
 	if path, _, ok := b.Resolve(research.FeedSpec{ID: "sports.game_stats", Kind: "kalshi.milestone", Path: "/trade-api/v2/live_data/milestone/{milestone_id}/game_stats"}); !ok || !strings.Contains(path, "/ms-123/") {
 		t.Fatalf("game_stats path = %q ok=%v", path, ok)
 	}
-	if path, q, ok := b.Resolve(research.FeedSpec{ID: "live_data.batch", Kind: "kalshi.live_data.batch", Path: "/trade-api/v2/live_data/batch"}); !ok || q.Get("milestone_ids") != "ms-123,ms-456" {
-		t.Fatalf("batch = %q %v ok=%v", path, q, ok)
+	if path, q, ok := b.Resolve(research.FeedSpec{ID: "live_data.batch", Kind: "kalshi.live_data.batch", Path: "/trade-api/v2/live_data/batch"}); !ok ||
+		!reflect.DeepEqual(q["milestone_ids"], []string{"ms-123", "ms-456"}) {
+		t.Fatalf("batch = %q milestone_ids=%v ok=%v (want repeated explode:true keys)", path, q["milestone_ids"], ok)
 	}
 
 	// Forecast enrichment: series/event pair with required params.
@@ -156,5 +158,75 @@ func TestBoardEventsWalkAndLiveDataResolver(t *testing.T) {
 	// Unresolvable / no-target -> skip (never literal "{...}").
 	if _, _, ok := b.Resolve(research.FeedSpec{ID: "x", Kind: "nope", Path: "/trade-api/v2/live_data/weather/{city}"}); ok {
 		t.Fatal("unknown kind resolved a target")
+	}
+}
+
+// M2-AUD-06: /live_data/batch caps milestone_ids to maxItems: 100 and keeps
+// the explode:true repeated-key encoding.
+func TestBoardBatchMilestoneCap(t *testing.T) {
+	ids := make([]string, 150)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("ms-%03d", i)
+	}
+	b := &board{}
+	b.mu.Lock()
+	b.milestones = ids
+	b.mu.Unlock()
+
+	path, q, ok := b.Resolve(research.FeedSpec{ID: "live_data.batch", Kind: "kalshi.live_data.batch", Path: "/trade-api/v2/live_data/batch"})
+	if !ok {
+		t.Fatal("batch resolve failed with milestones present")
+	}
+	if path != "/trade-api/v2/live_data/batch" {
+		t.Fatalf("batch path = %q", path)
+	}
+	if got := q["milestone_ids"]; len(got) != 100 {
+		t.Fatalf("milestone_ids count = %d, want 100 (openapi maxItems)", len(got))
+	}
+	if got := q["milestone_ids"]; got[0] != "ms-000" || got[99] != "ms-099" {
+		t.Fatalf("milestone_ids = %v, want the first 100 in order", got)
+	}
+	// The >100 overflow is deterministically dropped, not app-broken.
+	if got := q.Encode(); len(got) == 0 {
+		t.Fatal("empty batch query")
+	}
+}
+
+// M2-AUD-07: Markets() triggers a PERIODIC board refresh (transient boot
+// failures recover; newly opened events update targets).
+func TestBoardPeriodicRefresh(t *testing.T) {
+	var calls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		_, _ = fmt.Fprint(w, eventsFixture)
+	}))
+	t.Cleanup(srv.Close)
+
+	cl := testExchangeClient(t, srv.URL)
+	b := newBoard(cl)
+	b.walk(context.Background())
+	base := calls
+
+	// Within the interval: no re-walk.
+	_ = b.Markets()
+	if calls != base {
+		t.Fatalf("Markets() re-walked inside the interval (calls=%d want %d)", calls, base)
+	}
+	// Aged past the interval: Markets() re-walks once.
+	b.mu.Lock()
+	b.lastWalk = time.Now().Add(-(boardWalkInterval + time.Second))
+	b.mu.Unlock()
+	_ = b.Markets()
+	if calls != base+1 {
+		t.Fatalf("Markets() did not refresh after the interval (calls=%d want %d)", calls, base+1)
+	}
+	// Concurrent refresh is single-flight: back-to-back Markets() calls walk once.
+	b.mu.Lock()
+	b.lastWalk = time.Now().Add(-(boardWalkInterval + time.Second))
+	b.mu.Unlock()
+	_ = b.Markets()
+	_ = b.Markets()
+	if calls != base+2 {
+		t.Fatalf("single-flight walk broken (calls=%d want %d)", calls, base+2)
 	}
 }

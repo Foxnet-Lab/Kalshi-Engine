@@ -270,6 +270,64 @@ func feedTestClient(t *testing.T, base string) *exchange.Client {
 	return cl
 }
 
+// M2-AUD-07: a feed skipped for ErrNoTarget is RE-CHECKED every interval and
+// transitions to active once a target appears (never latched permanently).
+func TestSkippedFeedRecoversWhenTargetAppears(t *testing.T) {
+	bus := mustBus(t)
+	sub := bus.Subscribe(audit.Lossy, 64)
+	faker := &fakeFetcher{err: ErrNoTarget}
+	reg := NewFeedRegistry(bus, faker, []FeedSpec{{ID: "sports.game_stats", Kind: "kalshi.milestone", IntervalS: 1, Path: "/trade-api/v2/live_data/milestone/{milestone_id}/game_stats"}})
+
+	if err := reg.Refresh(context.Background(), "sports.game_stats"); err != nil {
+		t.Fatalf("skip must not surface an error: %v", err)
+	}
+	if !reg.Stats()[0].Skipped {
+		t.Fatal("feed not marked skipped")
+	}
+	if obs := reg.Latest("sports.game_stats"); len(obs) != 0 {
+		t.Fatalf("skipped feed served observations: %+v", obs)
+	}
+
+	// A target appears: the in-memory resolver now has observations.
+	faker.err = nil
+	faker.obs = []domain.FeedObservationPayload{{FeedID: "sports.game_stats", Key: "pbp_periods", Value: 2, Source: "kalshi"}}
+
+	// Inside the feed's interval the skip persists...
+	now := time.Now().UTC()
+	if due := reg.due(now); contains(due, "sports.game_stats") {
+		t.Fatalf("feed re-checked before its interval: %v", due)
+	}
+	// ...and after the interval the feed is re-checked, un-latching.
+	reg.mu.Lock()
+	reg.lastAttempt["sports.game_stats"] = now.Add(-2 * time.Second)
+	reg.mu.Unlock()
+	if due := reg.due(time.Now().UTC()); !contains(due, "sports.game_stats") {
+		t.Fatalf("feed not scheduled for re-check after interval: %v", due)
+	}
+	if err := reg.Refresh(context.Background(), "sports.game_stats"); err != nil {
+		t.Fatal(err)
+	}
+	if reg.Stale("sports.game_stats") || len(reg.Latest("sports.game_stats")) != 1 {
+		t.Fatalf("feed did not un-skip: stats=%+v", reg.Stats())
+	}
+	select {
+	case ev := <-sub:
+		if ev.Type != domain.EvFeedObs {
+			t.Fatalf("unexpected event during recovery: %+v", ev)
+		}
+	default: // no banner expected on recovery
+	}
+}
+
+func contains(s []string, want string) bool {
+	for _, v := range s {
+		if v == want {
+			return true
+		}
+	}
+	return false
+}
+
 // M2-AUD-04: Refresh publishes EvFeedObs on success (I7 + the FEEDS pane).
 func TestRefreshPublishesFeedObservations(t *testing.T) {
 	bus := mustBus(t)

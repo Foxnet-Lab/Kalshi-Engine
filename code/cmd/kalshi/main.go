@@ -303,7 +303,11 @@ func main() {
 // paged /events?status=open&with_nested_markets=true&with_milestones=true walk
 // (P2 class) supplies market metadata (REAL close_time/status/rules — the
 // underwriter never guesses) and the active city / milestone / event targets
-// that /live_data/* feeds resolve against (M2-AUD-01).
+// that /live_data/* feeds resolve against (M2-AUD-01). The walk is refreshed
+// PERIODICALLY (M2-AUD-07): Markets() re-walks at most every boardWalkInterval
+// — driven by the research pass cadence, so P2/P3 choke parking naturally
+// throttles it — letting transient boot failures recover and newly
+// opened/closed events update the board + feed targets.
 type board struct {
 	mu           sync.Mutex
 	cl           *exchange.Client
@@ -312,7 +316,13 @@ type board struct {
 	milestones   []string
 	eventTickers []string
 	seriesOf     map[string]string // event_ticker -> series_ticker (forecast feed)
+	lastWalk     time.Time         // periodic-refresh guard (M2-AUD-07)
+	walking      bool              // single-flight walk guard
 }
+
+// boardWalkInterval bounds board refresh frequency (the research pass cadence
+// is the actual pacing; this is a safety floor).
+const boardWalkInterval = 60 * time.Second
 
 // newBoard wires the events-walk board.
 func newBoard(cl *exchange.Client) *board {
@@ -341,9 +351,40 @@ type eventResp struct {
 	Cursor string `json:"cursor"`
 }
 
-// walk fetches the open board and refreshes markets + targets (called by the
-// research pass; errors degrade to last-known, never halt).
+// walk fetches the open board and refreshes markets + targets. Single-flight
+// (a concurrent walk returns immediately); errors degrade to last-known.
 func (b *board) walk(ctx context.Context) {
+	b.mu.Lock()
+	if b.walking {
+		b.mu.Unlock()
+		return
+	}
+	b.walking = true
+	b.lastWalk = time.Now()
+	b.mu.Unlock()
+	defer func() {
+		b.mu.Lock()
+		b.walking = false
+		b.mu.Unlock()
+	}()
+	b.doWalk(ctx)
+}
+
+// maybeWalk triggers a periodic refresh if the last walk aged past the
+// interval AND no walk is in flight (called from Markets()).
+func (b *board) maybeWalk() {
+	b.mu.Lock()
+	stale := !b.walking && time.Since(b.lastWalk) >= boardWalkInterval
+	b.mu.Unlock()
+	if !stale {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	b.walk(ctx)
+}
+
+func (b *board) doWalk(ctx context.Context) {
 	var (
 		cursor string
 		events []eventResp
@@ -457,8 +498,12 @@ var cityAliases = []struct{ Name, ID string }{
 	{"new orleans", "neworleans"},
 }
 
-// Markets returns the current board (live metadata for research).
+// Markets returns the current board (live metadata for research), refreshing
+// it periodically (M2-AUD-07): a walk older than boardWalkInterval triggers a
+// re-walk so transient boot failures recover and newly opened/closed events
+// update both the board and the feed targets.
 func (b *board) Markets() []domain.Market {
+	b.maybeWalk()
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return append([]domain.Market(nil), b.markets...)
@@ -517,7 +562,13 @@ func (b *board) Resolve(spec research.FeedSpec) (string, url.Values, bool) {
 		if len(b.milestones) == 0 {
 			return "", nil, false
 		}
-		return spec.Path, url.Values{"milestone_ids": {strings.Join(b.milestones, ",")}}, true
+		// openapi.yaml: milestone_ids is style=form, explode=true (repeated
+		// query keys) with maxItems: 100 (M2-AUD-06).
+		ids := b.milestones
+		if len(ids) > 100 {
+			ids = ids[:100]
+		}
+		return spec.Path, url.Values{"milestone_ids": append([]string(nil), ids...)}, true
 	}
 	return "", nil, false
 }

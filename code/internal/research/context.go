@@ -40,7 +40,10 @@ func DefaultRegistry() *Registry {
 	r := &Registry{specs: map[string]DomainSpec{}}
 	sports := []string{"sports.nfl", "sports.nba", "sports.mlb", "sports.nhl", "sports.ncaa", "sports.soccer"}
 	for _, s := range sports {
-		r.specs[s] = DomainSpec{Name: s, Feeds: []string{"sports.game_stats", "sports.events"},
+		// M2-AUD-07: batch + forecast added so buildContext injects their
+		// polled observations alongside the per-milestone feeds.
+		r.specs[s] = DomainSpec{Name: s,
+			Feeds:       []string{"sports.game_stats", "sports.events", "live_data.batch", "sports.forecast"},
 			LabelSource: "league.pbp", FactKinds: []string{"injury", "roster", "lineup", "score", "stat"}}
 	}
 	r.specs["weather"] = DomainSpec{Name: "weather", Feeds: []string{"weather.venue", "weather.calibrations"},
