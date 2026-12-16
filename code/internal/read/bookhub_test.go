@@ -399,6 +399,32 @@ func TestB4NilBidPreservedInRecord(t *testing.T) {
 	t.Fatal("no book.record observed")
 }
 
+// M1-AUD-02: a stream gap dirties ALL known hot markets and repairs the whole
+// set once (a missed seq may belong to any market on the sid).
+func TestStreamGapDirtiesAllHotMarkets(t *testing.T) {
+	bus, _ := audit.NewBus(t.TempDir(), "t")
+	defer func() { _ = bus.Close() }()
+	hk := &hubHooks{}
+	h := mkHub(bus, time.Second, 64, hk)
+	h.AddMarkets([]string{"A", "B", "C"})
+	h.processFrame(snap("A", 1, map[float64]float64{0.50: 5}, map[float64]float64{0.60: 5}))
+	h.processFrame(snap("B", 2, map[float64]float64{0.45: 4}, map[float64]float64{0.55: 4}))
+	h.processFrame(snap("C", 3, map[float64]float64{0.40: 3}, map[float64]float64{0.50: 3}))
+	// Stream seq jumps 3 -> 5: gap.
+	h.processFrame(delta("A", 5, LevelChanges{Set: map[int]float64{px(0.52): 2}}, LevelChanges{}))
+
+	st := h.Stats()
+	if st.GapRepairs != 1 {
+		t.Fatalf("gaps = %d, want 1", st.GapRepairs)
+	}
+	if st.Dirty != 3 {
+		t.Fatalf("dirty = %d, want 3 (ALL known hot markets flagged, M1-AUD-02)", st.Dirty)
+	}
+	if len(hk.snapshots) != 3 {
+		t.Fatalf("snapshot repair requested %v, want the whole hot set once", hk.snapshots)
+	}
+}
+
 // §12.9: hot set is bounded; AddMarkets triggers onHotChange add/remove.
 func TestHotSetBounded(t *testing.T) {
 	bus, _ := audit.NewBus(t.TempDir(), "t")

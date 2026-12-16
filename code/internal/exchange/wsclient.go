@@ -20,6 +20,7 @@ package exchange
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"math/rand"
 	"strconv"
 	"strings"
@@ -35,10 +36,11 @@ import (
 
 // WSClientConfig mirrors §18.3 book streaming flags plus backoff knobs.
 type WSClientConfig struct {
-	URL         string
-	RawBuffer   int
-	BaseBackoff time.Duration // default 500ms
-	MaxBackoff  time.Duration // default 30s
+	URL              string
+	RawBuffer        int
+	BaseBackoff      time.Duration // default 500ms
+	MaxBackoff       time.Duration // default 30s
+	UpdateIntervalMS int           // orderbook_delta update_interval_ms: 0|100|1000 (M1-AUD-06)
 }
 
 type WSClient struct {
@@ -53,11 +55,13 @@ type WSClient struct {
 	subID  int
 	paused bool
 
-	writeMu     sync.Mutex // serializes ALL ws writes (gorilla not write-safe)
-	subscribed  bool       // a `subscribed` ack has been received for this conn
-	subReq      bool       // a subscribe command was sent on this conn (awaiting ack)
-	sid         int64      // server-assigned subscription id (echoed on updates)
-	pendingSnap []string   // get_snapshot requests queued pre-ack, flushed on ack
+	writeMu       sync.Mutex // serializes ALL ws writes (gorilla not write-safe)
+	subscribed    bool       // a `subscribed` ack has been received for this conn
+	subReq        bool       // a subscribe command was sent on this conn (awaiting ack)
+	sid           int64      // server-assigned subscription id (echoed on updates)
+	pendingSnap   []string   // get_snapshot requests queued pre-ack, flushed on ack
+	pendingAdd    []string   // add_markets diffs queued pre-ack, flushed on ack (M1-AUD-01)
+	pendingRemove []string   // delete_markets diffs queued pre-ack, flushed on ack
 }
 
 // NewWSClient wires the client to a hub; hotSet drives update_subscription.
@@ -77,7 +81,7 @@ func NewWSClient(client *Client, bus *audit.Bus, hub *read.BookHub, cfg WSClient
 func (w *WSClient) state(kind, detail string, backoff time.Duration) {
 	if w.bus != nil {
 		_ = w.bus.Publishf("ws", domain.EvWSState, "", "", domain.WSStatePayload{
-			State: kind, Markets: len(w.hot), BackoffMS: backoff.Milliseconds(),
+			State: kind, Markets: len(w.snapshotHotSet()), BackoffMS: backoff.Milliseconds(),
 		})
 	}
 	_ = detail
@@ -91,11 +95,15 @@ func (w *WSClient) write(conn *websocket.Conn, msg []byte) {
 }
 
 // orderbookSubscribeMsg builds the AsyncAPI subscribe command for orderbook_delta.
-func orderbookSubscribeMsg(id int, tickers []string) []byte {
+// updateIntervalMS (0|100|1000, M1-AUD-06) is included only when > 0.
+func orderbookSubscribeMsg(id int, tickers []string, updateIntervalMS int) []byte {
 	params := map[string]any{"channels": []string{"orderbook_delta"}}
 	// NEVER send "market_tickers": null — omit entirely when empty.
 	if len(tickers) > 0 {
 		params["market_tickers"] = tickers
+	}
+	if updateIntervalMS > 0 {
+		params["update_interval_ms"] = updateIntervalMS
 	}
 	m, _ := json.Marshal(map[string]any{"id": id, "cmd": "subscribe", "params": params})
 	return m
@@ -142,33 +150,22 @@ func (w *WSClient) connOrNil() *websocket.Conn {
 	return w.conn
 }
 
-// SetHotSet replaces the subscription set: (re)subscribe if needed, then
-// request snapshots for the whole set (snapshot-first).
+// SetHotSet replaces the subscription set: updates w.hot FIRST (under mu),
+// then diffs against the previous set through the shared applyHotDelta path
+// (initial subscribe if unsubscribed, live update post-ack, queued pre-ack).
 func (w *WSClient) SetHotSet(markets []string) {
 	w.mu.Lock()
 	prev := w.hot
 	w.hot = append([]string(nil), markets...)
-	subReq := w.subReq
 	conn := w.conn
 	w.mu.Unlock()
 	if conn == nil {
 		return
 	}
-	diff := stringDiff(prev, markets)
-	if !subReq {
-		if len(markets) == 0 {
-			return // empty boot: wait for tickers (never subscribe with null)
-		}
-		w.write(conn, orderbookSubscribeMsg(w.nextSubID(), markets))
-		w.mu.Lock()
-		w.subReq = true
-		w.subscribed = false // await the `subscribed` ack + sid
-		w.mu.Unlock()
-	} else {
-		w.UpdateSubscription(diff.add, diff.remove)
-	}
+	d := stringDiff(prev, markets)
+	w.applyHotDelta(conn, d.add, d.remove)
 	if len(markets) > 0 {
-		w.requestSnapshotsFor(markets)
+		w.requestSnapshotsFor(markets) // pre-ack -> queues; post-ack -> sends
 	}
 }
 
@@ -177,43 +174,77 @@ func (w *WSClient) RequestSnapshots(markets []string) {
 	w.requestSnapshotsFor(markets)
 }
 
-// UpdateSubscription applies AsyncAPI add/delete_markets ops (hub hot-set
-// changes). Pre-ack (sid == 0) it becomes the INITIAL subscribe path
-// (M1-HOTFIX-3 §1): the sweeper's first hub.AddMarkets arrival lands here
-// before any sid — the ticks are adopted into the hot set and the initial
-// orderbook_delta subscribe is sent (never with null), with get_snapshot
-// queued until the ack.
+// UpdateSubscription applies hot-set add/delete ops (hub onHotChange). The hot
+// set is updated FIRST under w.mu even when disconnected (M1-AUD-01), so a
+// reconnect always resubscribes the current set; diffs then flow through
+// applyHotDelta (initial subscribe / live update / pre-ack queue).
 func (w *WSClient) UpdateSubscription(add, remove []string) {
+	w.mu.Lock()
+	w.hot = removeFrom(w.hot, remove...)
+	w.hot = appendUniq(w.hot, add)
+	conn := w.conn
+	w.mu.Unlock()
+	if conn != nil {
+		w.applyHotDelta(conn, add, remove)
+	}
+}
+
+// applyHotDelta routes a hot-set diff based on subscription state (no mu held):
+//   - !subReq: atomic claim + initial orderbook_delta subscribe (once),
+//   - subReq && sid == 0: queue the diff for flush on the subscribed ack,
+//   - subReq && sid > 0: send add/delete_markets now.
+func (w *WSClient) applyHotDelta(conn *websocket.Conn, add, remove []string) {
+	w.mu.Lock()
+	subReq, sid := w.subReq, w.sid
+	w.mu.Unlock()
+	switch {
+	case subReq && sid > 0:
+		if len(remove) > 0 {
+			w.write(conn, w.updateCmd("delete_markets", remove))
+		}
+		if len(add) > 0 {
+			w.write(conn, w.updateCmd("add_markets", add))
+		}
+		if len(add) > 0 {
+			go w.requestSnapshotsFor(add)
+		}
+	case subReq:
+		w.queueDiff(add, remove) // pre-ack: flushed on `subscribed` ack
+	default:
+		// Atomic subReq claim: exactly one caller sends the subscribe.
+		w.mu.Lock()
+		w.subReq = true
+		w.subscribed = false
+		hot := append([]string(nil), w.hot...)
+		w.mu.Unlock()
+		w.write(conn, orderbookSubscribeMsg(w.nextSubID(), hot, w.cfg.UpdateIntervalMS))
+		w.requestSnapshotsFor(hot)
+	}
+}
+
+func (w *WSClient) queueDiff(add, remove []string) {
+	w.mu.Lock()
+	w.pendingAdd = appendUniq(w.pendingAdd, add)
+	w.pendingRemove = appendUniq(w.pendingRemove, remove)
+	w.mu.Unlock()
+}
+
+// flushPendingDiffs sends queued pre-ack add/delete_markets once the sid lands
+// (get_snapshot alone does NOT add tickers to the subscription — M1-AUD-01).
+func (w *WSClient) flushPendingDiffs() {
+	w.mu.Lock()
+	adds, removals := w.pendingAdd, w.pendingRemove
+	w.pendingAdd, w.pendingRemove = nil, nil
+	w.mu.Unlock()
 	conn := w.connOrNil()
 	if conn == nil {
 		return
 	}
-	if w.currentSID() <= 0 {
-		if len(add) == 0 {
-			return
-		}
-		w.mu.Lock()
-		w.hot = appendUniq(w.hot, add)
-		subReq := w.subReq
-		w.mu.Unlock()
-		if !subReq {
-			w.write(conn, orderbookSubscribeMsg(w.nextSubID(), add))
-			w.mu.Lock()
-			w.subReq = true
-			w.subscribed = false // await msg.sid ack
-			w.mu.Unlock()
-		}
-		w.requestSnapshotsFor(add) // pre-ack → queued, flushed on ack
-		return
+	if len(removals) > 0 {
+		w.write(conn, w.updateCmd("delete_markets", removals))
 	}
-	if len(remove) > 0 {
-		w.write(conn, w.updateCmd("delete_markets", remove))
-	}
-	if len(add) > 0 {
-		w.write(conn, w.updateCmd("add_markets", add))
-	}
-	if len(add) > 0 {
-		go w.requestSnapshotsFor(add)
+	if len(adds) > 0 {
+		w.write(conn, w.updateCmd("add_markets", adds))
 	}
 }
 
@@ -251,6 +282,24 @@ func (w *WSClient) flushPendingSnapshots() {
 	if conn != nil {
 		w.write(conn, w.updateCmd("get_snapshot", pend))
 	}
+}
+
+// removeFrom removes a set of markets from a slice, preserving order.
+func removeFrom(dst []string, remove ...string) []string {
+	if len(remove) == 0 {
+		return dst
+	}
+	rm := map[string]bool{}
+	for _, r := range remove {
+		rm[r] = true
+	}
+	out := dst[:0:0]
+	for _, d := range dst {
+		if !rm[d] {
+			out = append(out, d)
+		}
+	}
+	return out
 }
 
 // appendUniq appends markets not already present in the slice.
@@ -303,6 +352,7 @@ func (w *WSClient) Run(ctx context.Context) {
 		w.subscribed = false
 		w.subReq = false
 		w.sid = 0
+		w.pendingAdd, w.pendingRemove, w.pendingSnap = nil, nil, nil
 		w.mu.Unlock()
 		w.hub.ResetStreamSeq() // fresh subscription: stream seq restarts at 1
 		w.state("connected", "", 0)
@@ -346,7 +396,7 @@ func (w *WSClient) resubscribe(conn *websocket.Conn) {
 	if len(hot) == 0 {
 		return // empty boot — SetHotSet will subscribe when tickers arrive
 	}
-	w.write(conn, orderbookSubscribeMsg(w.nextSubID(), hot))
+	w.write(conn, orderbookSubscribeMsg(w.nextSubID(), hot, w.cfg.UpdateIntervalMS))
 	w.mu.Lock()
 	w.subReq = true
 	w.subscribed = false
@@ -369,13 +419,44 @@ func (w *WSClient) readPump(ctx context.Context, conn *websocket.Conn) bool {
 			return false
 		}
 		_ = conn.SetReadDeadline(time.Now().Add(60 * time.Second))
+		// Terminal channel errors (code 10/25) and `unsubscribed` resets the
+		// subscription state and forces a clean re-arm (M1-AUD-03).
+		if code, ok := parseTerminalCode(raw); ok {
+			w.mu.Lock()
+			w.sid = 0
+			w.subscribed = false
+			w.subReq = false
+			w.mu.Unlock()
+			w.hub.ResetStreamSeq()
+			w.state("terminal_error", fmt.Sprintf("code=%d", code), 0)
+			return false // clean reconnect
+		}
+		if sid, ok := parseUnsubscribed(raw); ok && (w.currentSID() == 0 || w.currentSID() == sid) {
+			w.mu.Lock()
+			w.sid = 0
+			w.subscribed = false
+			w.subReq = false
+			w.mu.Unlock()
+			w.hub.ResetStreamSeq()
+			w.state("unsubscribed", "", 0)
+			hot := w.snapshotHotSet()
+			if len(hot) > 0 {
+				w.write(conn, orderbookSubscribeMsg(w.nextSubID(), hot, w.cfg.UpdateIntervalMS))
+				w.mu.Lock()
+				w.subReq = true
+				w.mu.Unlock()
+				w.requestSnapshotsFor(hot)
+			}
+			continue
+		}
 		// Capture the server-assigned sid from the `subscribed` ack.
 		if sid, ok := parseSubscribed(raw); ok {
 			w.mu.Lock()
 			w.sid = sid
 			w.subscribed = true
 			w.mu.Unlock()
-			w.flushPendingSnapshots() // send queued pre-ack get_snapshot requests
+			w.flushPendingSnapshots() // queued pre-ack get_snapshot requests
+			w.flushPendingDiffs()     // queued pre-ack add/delete_markets (M1-AUD-01)
 			continue
 		}
 		frame, ok := parseFrame(raw)
@@ -385,11 +466,53 @@ func (w *WSClient) readPump(ctx context.Context, conn *websocket.Conn) bool {
 		select {
 		case w.hub.Raw() <- frame:
 		default:
-			// Overflow: drop + count + mark dirty + request replacement.
+			// Overflow: drop + count (hub-owned atomic) + mark dirty + replace.
 			w.hub.RequestSnapshots([]string{frame.Market})
-			w.client.countHubDrop()
+			w.hub.CountDrop()
 		}
 	}
+}
+
+// parseUnsubscribed extracts a matching `unsubscribed` notification sid.
+func parseUnsubscribed(raw []byte) (int64, bool) {
+	var a struct {
+		Type string `json:"type"`
+		SID  int64  `json:"sid"`
+		Msg  struct {
+			SID int64 `json:"sid"`
+		} `json:"msg"`
+	}
+	if json.Unmarshal(raw, &a) != nil || a.Type != "unsubscribed" {
+		return 0, false
+	}
+	sid := a.Msg.SID
+	if sid <= 0 {
+		sid = a.SID
+	}
+	return sid, true
+}
+
+// parseTerminalCode reports terminal channel error codes (10/25 — M1-AUD-03),
+// reading `msg.code` then top-level `code`.
+func parseTerminalCode(raw []byte) (int, bool) {
+	var e struct {
+		Type string `json:"type"`
+		Code int    `json:"code"`
+		Msg  struct {
+			Code int `json:"code"`
+		} `json:"msg"`
+	}
+	if json.Unmarshal(raw, &e) != nil || e.Type != "error" {
+		return 0, false
+	}
+	code := e.Msg.Code
+	if code <= 0 {
+		code = e.Code
+	}
+	if code != 10 && code != 25 {
+		return 0, false
+	}
+	return code, true
 }
 
 // parseSubscribed extracts the server-assigned subscription id from the AsyncAPI

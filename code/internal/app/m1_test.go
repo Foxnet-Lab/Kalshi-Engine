@@ -163,11 +163,22 @@ func TestM1LeversScaleCadences(t *testing.T) {
 		t.Fatalf("constrained fallback cadence = %v, want 10s", c)
 	}
 	if got := hub.HotMaxCap(); got != 250 {
-		t.Fatalf("constrained hot cap = %d, want 250 (500 shrunk by 2)", got)
+		t.Fatalf("constrained hot cap = %d, want 250 (baseHotMax 500 / 2, absolute)", got)
 	}
 	lv.Apply(exchange.Choke)
-	if got := hub.HotMaxCap(); got != 62 {
-		t.Fatalf("choke hot cap = %d, want 62 (250 shrunk by 4)", got)
+	if c := sw.Cadence(); c != 0 {
+		t.Fatalf("choke sweep cadence = %v, want 0 (paused, M1-AUD-04)", c)
+	}
+	if c := fb.Cadence(); c != 20*time.Second {
+		t.Fatalf("choke fallback cadence = %v, want 20s (5s * 4)", c)
+	}
+	if got := hub.HotMaxCap(); got != 125 {
+		t.Fatalf("choke hot cap = %d, want 125 (baseHotMax 500 / 4, absolute from baseline)", got)
+	}
+	// Monotonic recovery: Constrained after Choke must not compound (/2 on /4).
+	lv.Apply(exchange.Constrained)
+	if got := hub.HotMaxCap(); got != 250 {
+		t.Fatalf("constrained-after-choke hot cap = %d, want 250 (no compounding, M1-AUD-04)", got)
 	}
 	lv.Apply(exchange.Starved)
 	if c := sw.Cadence(); c != 0 {

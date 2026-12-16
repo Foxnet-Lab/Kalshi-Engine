@@ -1,7 +1,7 @@
 # Kalshi-Engine Audit Report
 
 - **Target Commit:** `<sha>` (`main` or branch)
-- **Reference:** `xnet-admin-1/kalshi` vs `Foxnet-Lab/Kalshi-Engine`
+- **Reference:** `Foxnet-Lab/kalshi` vs `Foxnet-Lab/Kalshi-Engine`
 - **Auditor:** Antigravity
 
 ## Summary

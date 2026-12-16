@@ -25,6 +25,7 @@ import (
 	"context"
 	"math"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"kalshi-v2/internal/audit"
@@ -86,9 +87,11 @@ type BookHub struct {
 
 	order []string // insertion order for deterministic (oldest-first) eviction
 
-	lastStreamSeq int64 // per-subscription stream seq (increments ACROSS markets)
+	lastStreamSeq int64         // per-subscription stream seq (increments ACROSS markets)
+	conflate      time.Duration // coalescer tick (book.update/sampler, default 150ms)
 
-	drops, resnaps, gaps, staleDeltas int64
+	drops                      atomic.Int64 // rawCh overflow drops (M1-AUD-05: real drops in Stats)
+	resnaps, gaps, staleDeltas int64
 }
 
 type marketState struct {
@@ -126,6 +129,7 @@ func NewBookHub(bus *audit.Bus, rawBuffer int, recordInterval, staleAfter time.D
 		bus:             bus,
 		onReqSnapshot:   onReqSnapshot,
 		onHotChange:     onHotChange,
+		conflate:        150 * time.Millisecond,
 	}
 }
 
@@ -133,11 +137,23 @@ func NewBookHub(bus *audit.Bus, rawBuffer int, recordInterval, staleAfter time.D
 // overflow drops and is counted, with the market marked dirty).
 func (h *BookHub) Raw() chan<- WSFrame { return h.rawCh }
 
-// Start runs the worker (frame drain) + emits ws.state; returns cancel.
-// Conflation/sampling in M1 runs on the app's cadence (per-market ticker);
-// processFrame + CaptureBook are the deterministic cores tests drive.
+// Start runs the worker (frame drain) + the coalescer/sampler loop.
 func (h *BookHub) Start(ctx context.Context) {
 	go h.worker(ctx)
+	go h.sampler(ctx)
+}
+
+func (h *BookHub) sampler(ctx context.Context) {
+	tk := time.NewTicker(h.conflate)
+	defer tk.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tk.C:
+			h.emitCoalesced(time.Now().UTC())
+		}
+	}
 }
 
 func (h *BookHub) worker(ctx context.Context) {
@@ -188,10 +204,11 @@ func (h *BookHub) processFrame(f WSFrame) {
 			// Duplicate / out-of-order stream frame — count, ignore.
 			h.staleDeltas++
 		} else if f.Seq > h.lastStreamSeq+1 {
-			// Real stream gap: dirty + replacement; never patch across a gap.
-			st.dirty = true
+			// Real STREAM gap: a missed seq may belong to ANY market on this
+			// sid, so dirty ALL currently-known hot markets and repair the
+			// whole set once (M1-AUD-02); never patch across the gap.
 			h.gaps++
-			h.requestSnapshotLocked(f.Market)
+			h.markAllDirtyLocked()
 			h.lastStreamSeq = f.Seq
 		} else {
 			applyChanges(st.bids, f.Bid)
@@ -206,12 +223,36 @@ func (h *BookHub) processFrame(f WSFrame) {
 
 // ResetStreamSeq resets the subscription-scoped stream seq (call on connect /
 // reconnect / after get_snapshot — a fresh subscription restarts seq at 1, and
-// the old stream value must not be treated as a gap).
+// the old stream value must not be treated as a gap). All currently-known hot
+// markets are marked dirty until replaced by a fresh snapshot (M1-AUD-02).
 func (h *BookHub) ResetStreamSeq() {
 	h.mu.Lock()
 	h.lastStreamSeq = 0
+	for _, m := range h.order {
+		if st := h.state[m]; st != nil && st.known {
+			st.dirty = true
+		}
+	}
 	h.mu.Unlock()
 }
+
+// markAllDirtyLocked dirties every known hot market and requests ONE
+// get_snapshot for the whole set (caller holds h.mu; M1-AUD-02).
+func (h *BookHub) markAllDirtyLocked() {
+	var all []string
+	for _, m := range h.order {
+		if st := h.state[m]; st != nil && st.known {
+			st.dirty = true
+			all = append(all, m)
+		}
+	}
+	if len(all) > 0 {
+		h.requestSnapshotLocked(all...)
+	}
+}
+
+// CountDrop records a bounded-ingest overflow drop (atomic — M1-AUD-05).
+func (h *BookHub) CountDrop() { h.drops.Add(1) }
 
 func cloneLevels(m map[int]float64) map[int]float64 {
 	out := make(map[int]float64, len(m))
@@ -240,9 +281,9 @@ func applyChanges(levels map[int]float64, c LevelChanges) {
 	}
 }
 
-func (h *BookHub) requestSnapshotLocked(market string) {
-	if h.onReqSnapshot != nil {
-		_ = h.onReqSnapshot(context.Background(), []string{market})
+func (h *BookHub) requestSnapshotLocked(markets ...string) {
+	if h.onReqSnapshot != nil && len(markets) > 0 {
+		_ = h.onReqSnapshot(context.Background(), markets)
 	}
 }
 
@@ -519,6 +560,50 @@ func (h *BookHub) Stats() HubStats {
 		}
 	}
 	s.Hot = len(h.hot)
-	s.Drops, s.Resnapshots, s.GapRepairs, s.StaleDeltas = h.drops, h.resnaps, h.gaps, h.staleDeltas
+	s.Drops = h.drops.Load()
+	s.Resnapshots, s.GapRepairs, s.StaleDeltas = h.resnaps, h.gaps, h.staleDeltas
 	return s
+}
+
+// emitCoalesced publishes coalesced book.update (observability, NOT audited)
+// and the hub-owned book.record sampler (`periodic` on the record interval,
+// `move` on >= recordMoveCents) for every changed, known market (M1-AUD-05).
+func (h *BookHub) emitCoalesced(now time.Time) {
+	type out struct {
+		tk  string
+		rec domain.BookRecordPayload
+	}
+	var pending []out
+	h.mu.Lock()
+	for _, m := range h.order {
+		st := h.state[m]
+		if st == nil || !st.known || !st.changed {
+			continue
+		}
+		st.changed = false
+		prevBid := pbOr(st.book.YesBid)
+		st.compile(now)
+		moved := prevBid > 0 && st.book.YesBid != nil &&
+			math.Abs(*st.book.YesBid-prevBid) >= h.recordMoveCents/100.0
+		sampler := ""
+		switch {
+		case moved:
+			sampler = "move"
+		case h.recordInterval > 0 && now.Sub(st.lastRec) >= h.recordInterval:
+			sampler = "periodic"
+		case st.lastRec.IsZero():
+			sampler = "periodic"
+		}
+		if sampler != "" {
+			st.lastRec = now
+			pending = append(pending, out{m, bookRecordFor(st, sampler, "")})
+		}
+	}
+	h.mu.Unlock()
+	if h.bus == nil {
+		return
+	}
+	for _, p := range pending {
+		_ = h.bus.Publish(domain.Event{V: 1, Type: domain.EvBookRecord, Ticker: p.tk, Payload: p.rec})
+	}
 }

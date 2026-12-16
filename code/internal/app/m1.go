@@ -16,13 +16,14 @@ import (
 
 // M1Options carries the M1 runtime configuration (flags land in main.go).
 type M1Options struct {
-	MarketWS        string
-	HotMax          int
-	SweepEvery      time.Duration
-	SweepMinDepth   float64
-	StaleAfter      time.Duration
-	RecordEvery     time.Duration
-	RecordMoveCents float64
+	MarketWS         string
+	HotMax           int
+	SweepEvery       time.Duration
+	SweepMinDepth    float64
+	StaleAfter       time.Duration
+	RecordEvery      time.Duration
+	RecordMoveCents  float64
+	UpdateIntervalMS int // orderbook_delta update_interval_ms: 0|100|1000 (M1-AUD-06)
 }
 
 // M1Runtime owns the live M1 handles (telemetry + tests).
@@ -67,7 +68,7 @@ func StartM1(ctx context.Context, bus *audit.Bus, cl *exchange.Client, gov *exch
 			}
 		})
 
-	ws := exchange.NewWSClient(cl, bus, hub, exchange.WSClientConfig{URL: o.MarketWS})
+	ws := exchange.NewWSClient(cl, bus, hub, exchange.WSClientConfig{URL: o.MarketWS, UpdateIntervalMS: o.UpdateIntervalMS})
 	requestSnap = ws.RequestSnapshots
 	changeSet = ws.UpdateSubscription
 
@@ -83,7 +84,7 @@ func StartM1(ctx context.Context, bus *audit.Bus, cl *exchange.Client, gov *exch
 
 	// §12.10 levers: sweep + REST-fallback cadence scale down under choke; the
 	// hot set shrinks (WS resubscription is free in tokens, so it's lever #4).
-	gov.SetLevers(&m1Levers{rt: rt})
+	gov.SetLevers(&m1Levers{rt: rt, baseHotMax: o.HotMax, baseSweepEvery: o.SweepEvery, baseFallbackEvery: 5 * time.Second})
 
 	// Governor evaluation loop (window = 30s; per-G3 the configurable window lands via flags).
 	go func() {
@@ -125,54 +126,61 @@ func rtID(bus *audit.Bus) string {
 	return "m1"
 }
 
-// m1Levers applies the §12.10 degradation ladder to the M1 cadences.
-type m1Levers struct{ rt *M1Runtime }
+// m1Levers applies the §12.10 degradation ladder to the M1 cadences, always
+// recomputing ABSOLUTE values from the configured baselines (idempotent,
+// monotonic both directions — Choke -> Constrained restores baseHotMax/2, not
+// another /2 on top — M1-AUD-04).
+type m1Levers struct {
+	rt                *M1Runtime
+	baseHotMax        int
+	baseSweepEvery    time.Duration
+	baseFallbackEvery time.Duration
+}
 
 func (l *m1Levers) Apply(level exchange.ChokeLevel) {
+	hot := l.baseHotMax
+	if hot <= 0 {
+		hot = 500
+	}
+	sweep := l.baseSweepEvery
+	if sweep <= 0 {
+		sweep = 60 * time.Second
+	}
+	fb := l.baseFallbackEvery
+	if fb <= 0 {
+		fb = 5 * time.Second
+	}
+
 	switch level {
 	case exchange.Economy:
-		l.scaleSweep(2)
-		l.scaleFallback(1)
+		sweep *= 2 // P3 cadences x0.5 (slower = *2 period)
 	case exchange.Constrained:
-		l.scaleSweep(4)
-		l.scaleFallback(2)
-		l.shrinkHot(2)
+		sweep *= 4
+		fb *= 2
+		hot /= 2
 	case exchange.Choke:
-		l.scaleSweep(8)
-		l.scaleFallback(4)
-		l.shrinkHot(4)
+		sweep = 0 // pause the sweeper (§12.10) — resumable on recovery
+		fb *= 4
+		hot /= 4
 	case exchange.Starved:
-		l.scaleSweep(0)
-		l.scaleFallback(0) // parked: only survival traffic (I11)
-	default:
-		l.scaleSweep(1)
-		l.scaleFallback(1)
-		l.restoreHot()
+		sweep = 0
+		fb = 0 // parked: only survival traffic (I11)
+		hot /= 4
+	default: // NOMINAL
+		// baselines as-is; restores any previous shrink
 	}
-}
-
-// scaleSweep: 60s base * mult; 0 = parked (direct, race-free SetCadence).
-func (l *m1Levers) scaleSweep(mult int) {
-	if l.rt == nil || l.rt.Sweep == nil {
+	if l.rt == nil {
 		return
 	}
-	if mult <= 0 {
-		l.rt.Sweep.SetCadence(0)
-		return
+	if l.rt.Sweep != nil {
+		l.rt.Sweep.SetCadence(sweep)
 	}
-	l.rt.Sweep.SetCadence(60 * time.Second * time.Duration(mult))
-}
-
-// scaleFallback: 5s base * mult; 0 = parked (books go stale -> gate 4 SKIPs).
-func (l *m1Levers) scaleFallback(mult int) {
-	if l.rt == nil || l.rt.Fallback == nil {
-		return
+	if l.rt.Fallback != nil {
+		l.rt.Fallback.SetCadence(fb)
 	}
-	if mult <= 0 {
-		l.rt.Fallback.SetCadence(0)
-		return
+	if l.rt.Hub != nil && hot > 0 {
+		l.rt.Hub.SetHotMax(hot)
 	}
-	l.rt.Fallback.SetCadence(5 * time.Second * time.Duration(mult))
 }
 
 // shrinkHot reduces the hot-set cap (WS resubscription is free in tokens).
