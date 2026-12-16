@@ -9,19 +9,39 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"strconv"
+	"strings"
 	"time"
 
 	"kalshi-v2/internal/exchange"
 )
 
-// MarketRow is a minimal board row the sweeper classifies.
+// MarketRow is a minimal board row the sweeper classifies. Live /markets
+// returns `status:"active"` and fixed-point STRING _fp fields (M1-HOTFIX §4).
 type MarketRow struct {
-	Ticker       string  `json:"ticker"`
-	Series       string  `json:"series_ticker"`
-	Status       string  `json:"status"`
-	Liquidity    float64 `json:"liquidity"`
-	OpenInterest float64 `json:"open_interest"`
-	Volume       float64 `json:"volume"`
+	Ticker         string `json:"ticker"`
+	Series         string `json:"series_ticker"`
+	Status         string `json:"status"`
+	OpenInterestFP string `json:"open_interest_fp"`
+	VolumeFP       string `json:"volume_fp"`
+	Volume24hFP    string `json:"volume_24h_fp"`
+}
+
+// depth approximates board liquidity from the live _fp fields (safe 0 on junk).
+func (m MarketRow) depth() float64 {
+	return parseFP(m.OpenInterestFP) + parseFP(m.Volume24hFP)
+}
+
+// parseFP safely parses a fixed-point string field.
+func parseFP(s string) float64 {
+	if s == "" {
+		return 0
+	}
+	f, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
+	if err != nil || f < 0 {
+		return 0
+	}
+	return f
 }
 
 // Options bounds a walk.
@@ -77,10 +97,11 @@ func (s *Sweeper) WalkOnce(ctx context.Context) ([]string, error) {
 		}
 		pages++
 		for _, m := range resp.Markets {
-			if m.Status != "open" {
+			// Live /markets returns status "active" (not "open") — accept both.
+			if m.Status != "active" && m.Status != "open" {
 				continue
 			}
-			if m.Liquidity+m.OpenInterest >= s.opts.MinDepth {
+			if m.depth() >= s.opts.MinDepth {
 				out = append(out, m.Ticker)
 			}
 		}

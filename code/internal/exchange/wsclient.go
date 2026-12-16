@@ -1,28 +1,28 @@
 package exchange
 
-// Persistent market-data WebSocket client (§12.7 / M1-BUNDLE-SPEC §1.1).
+// Persistent market-data WebSocket client (§12.7 / M1-BUNDLE-SPEC §1.1 /
+// M1-HOTFIX-SPEC).
 //
-// Responsibilities:
-//   - persistent authenticated connection to the market-data host
-//     (orderbook_delta channel; update_subscription add/delete/get_snapshot),
-//   - reconnect with exponential backoff + jitter: 500ms base, x2, 30s cap,
-//     ±20% jitter (§18.7),
-//   - ws.state events on the audit bus at connect / disconnect / reconnect,
-//   - snapshot-first: after every connect/reconnect the client requests
-//     get_snapshot for the hot set before deltas are trusted (the hub holds
-//     deltas as dirty until a snapshot lands — §12.9.7),
-//   - non-blocking read pump feeding the hub's bounded ingest channel (overflow
-//     frames are dropped, counted, and the market marked dirty + resnapped).
-//
-// The frame adapter below maps the documented normalized JSON shape; the exact
-// asyncapi field names are mapped in parseFrame and are the seam to extend as
-// the M1 wire integration broadens (SBE etc. land later, API-OPPORTUNITIES.md).
+// Live-wire conformance (Antigravity audit, 2026-12-16):
+//   - ALL concurrency of WebSocket writes is serialized under `writeMu`
+//     (SetHotSet / UpdateSubscription / requestSnapshotsFor / resubscribe) —
+//     gorilla/websocket connections are not safe for concurrent writes.
+//   - `update_subscription` uses the AsyncAPI `updateSubscriptionCommandPayload`
+//     envelope: {cmd:"update_subscription", params:{action, sids, market_tickers}};
+//     the server-assigned `sid` is captured from the `subscribed` ack and
+//     echoed back on update commands.
+//   - An empty hot set is NEVER subscribed with "market_tickers": null — the
+//     orderbook_delta subscribe is deferred until tickers exist.
+//   - Frame timestamps come from `sending_ts_ms` (exchange `clock` is a logical
+//     counter, not an epoch) falling back to receive time.
+//   - Price/qty pairs parse strings ("0.4200") and numbers alike.
 
 import (
 	"context"
 	"encoding/json"
 	"math/rand"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -46,11 +46,17 @@ type WSClient struct {
 	client *Client // for signing (wsAuthHeader) — same package
 	bus    *audit.Bus
 	hub    *read.BookHub
-	mu     sync.Mutex
+
+	mu     sync.Mutex // guards conn/hot/subId/subscription state
 	conn   *websocket.Conn
 	hot    []string
 	subID  int
-	paused bool // true between disconnect and resubscribe
+	paused bool
+
+	writeMu    sync.Mutex // serializes ALL ws writes (gorilla not write-safe)
+	subscribed bool       // a `subscribed` ack has been received for this conn
+	subReq     bool       // a subscribe command was sent on this conn (awaiting ack)
+	sid        int64      // server-assigned subscription id (echoed on updates)
 }
 
 // NewWSClient wires the client to a hub; hotSet drives update_subscription.
@@ -76,69 +82,42 @@ func (w *WSClient) state(kind, detail string, backoff time.Duration) {
 	_ = detail
 }
 
-// SetHotSet replaces the subscription set (adds + deletes in one diff).
-func (w *WSClient) SetHotSet(markets []string) {
-	w.mu.Lock()
-	w.hot = append([]string(nil), markets...)
-	conn := w.conn
-	w.mu.Unlock()
-	if conn == nil {
-		return
-	}
-	w.sendUpdate(conn, markets, nil)
-	// Snapshot-first after any set change.
-	go w.requestSnapshotsFor(markets)
-}
-
-// RequestSnapshots is the public get_snapshot wrapper (hub overflows / captures).
-func (w *WSClient) RequestSnapshots(markets []string) {
-	w.requestSnapshotsFor(markets)
-}
-
-// UpdateSubscription applies add/delete hot-set ops (hub hot-set changes).
-func (w *WSClient) UpdateSubscription(add, remove []string) {
-	w.mu.Lock()
-	conn := w.conn
-	w.mu.Unlock()
-	if conn != nil {
-		w.sendUpdate(conn, add, remove)
-	}
-	if len(add) > 0 {
-		go w.requestSnapshotsFor(add)
-	}
-}
-
-func (w *WSClient) requestSnapshotsFor(markets []string) {
-	// get_snapshot for the (new/changed) hot set, best-effort.
-	if len(markets) == 0 {
-		return
-	}
-	msg, _ := json.Marshal(map[string]any{
-		"id": w.nextSubID(), "cmd": "update_subscription", "params": map[string]any{"get_snapshot": markets},
-	})
-	w.mu.Lock()
-	conn := w.conn
-	w.mu.Unlock()
-	if conn != nil {
-		_ = conn.WriteMessage(websocket.TextMessage, msg)
-	}
-}
-
-func (w *WSClient) sendUpdate(conn *websocket.Conn, add, remove []string) {
-	params := map[string]any{}
-	if len(add) > 0 {
-		params["add_markets"] = add
-	}
-	if len(remove) > 0 {
-		params["delete_markets"] = remove
-	}
-	if len(params) == 0 {
-		return
-	}
-	msg, _ := json.Marshal(map[string]any{
-		"id": w.nextSubID(), "cmd": "update_subscription", "params": params,
-	})
+// write serializes one WS write (gorilla is not safe for concurrent writes).
+func (w *WSClient) write(conn *websocket.Conn, msg []byte) {
+	w.writeMu.Lock()
+	defer w.writeMu.Unlock()
 	_ = conn.WriteMessage(websocket.TextMessage, msg)
+}
+
+// orderbookSubscribeMsg builds the AsyncAPI subscribe command for orderbook_delta.
+func orderbookSubscribeMsg(id int, tickers []string) []byte {
+	params := map[string]any{"channels": []string{"orderbook_delta"}}
+	// NEVER send "market_tickers": null — omit entirely when empty.
+	if len(tickers) > 0 {
+		params["market_tickers"] = tickers
+	}
+	m, _ := json.Marshal(map[string]any{"id": id, "cmd": "subscribe", "params": params})
+	return m
+}
+
+// updateCmd builds the AsyncAPI updateSubscriptionCommandPayload:
+// {cmd:"update_subscription", params:{action, sids:[sid], market_tickers}}.
+func (w *WSClient) updateCmd(action string, tickers []string) []byte {
+	params := map[string]any{"action": action}
+	if sid := w.currentSID(); sid > 0 {
+		params["sids"] = []int64{sid}
+	}
+	if len(tickers) > 0 {
+		params["market_tickers"] = tickers
+	}
+	m, _ := json.Marshal(map[string]any{"id": w.nextSubID(), "cmd": "update_subscription", "params": params})
+	return m
+}
+
+func (w *WSClient) currentSID() int64 {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.sid
 }
 
 func (w *WSClient) nextSubID() int {
@@ -149,8 +128,93 @@ func (w *WSClient) nextSubID() int {
 	return id
 }
 
+// snapshotHotSet returns a copy of the current hot set.
+func (w *WSClient) snapshotHotSet() []string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return append([]string(nil), w.hot...)
+}
+
+func (w *WSClient) connOrNil() *websocket.Conn {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.conn
+}
+
+// SetHotSet replaces the subscription set: (re)subscribe if needed, then
+// request snapshots for the whole set (snapshot-first).
+func (w *WSClient) SetHotSet(markets []string) {
+	w.mu.Lock()
+	prev := w.hot
+	w.hot = append([]string(nil), markets...)
+	subReq := w.subReq
+	conn := w.conn
+	w.mu.Unlock()
+	if conn == nil {
+		return
+	}
+	diff := stringDiff(prev, markets)
+	if !subReq {
+		if len(markets) == 0 {
+			return // empty boot: wait for tickers (never subscribe with null)
+		}
+		w.write(conn, orderbookSubscribeMsg(w.nextSubID(), markets))
+		w.mu.Lock()
+		w.subReq = true
+		w.subscribed = false // await the `subscribed` ack + sid
+		w.mu.Unlock()
+	} else {
+		w.UpdateSubscription(diff.add, diff.remove)
+	}
+	if len(markets) > 0 {
+		w.requestSnapshotsFor(markets)
+	}
+}
+
+// RequestSnapshots is the public get_snapshot wrapper (hub overflows / captures).
+func (w *WSClient) RequestSnapshots(markets []string) {
+	w.requestSnapshotsFor(markets)
+}
+
+// UpdateSubscription applies AsyncAPI add/delete_markets ops (hub hot-set changes).
+func (w *WSClient) UpdateSubscription(add, remove []string) {
+	conn := w.connOrNil()
+	if conn == nil {
+		return
+	}
+	if len(remove) > 0 {
+		w.write(conn, w.updateCmd("delete_markets", remove))
+	}
+	if len(add) > 0 {
+		w.write(conn, w.updateCmd("add_markets", add))
+	}
+	if len(add) > 0 {
+		go w.requestSnapshotsFor(add)
+	}
+}
+
+func (w *WSClient) requestSnapshotsFor(markets []string) {
+	if len(markets) == 0 {
+		return
+	}
+	conn := w.connOrNil()
+	if conn != nil {
+		w.write(conn, w.updateCmd("get_snapshot", markets))
+	}
+}
+
 // Run blocks until ctx is done: connect loop with backoff + jitter, read pump.
 func (w *WSClient) Run(ctx context.Context) {
+	// Cancel must unblock a blocked ReadMessage promptly (gorilla reads ignore
+	// ctx): closing the active connection interrupts it.
+	go func() {
+		<-ctx.Done()
+		w.mu.Lock()
+		if w.conn != nil {
+			_ = w.conn.Close()
+		}
+		w.mu.Unlock()
+	}()
 	backoff := w.cfg.BaseBackoff
 	for {
 		select {
@@ -171,6 +235,9 @@ func (w *WSClient) Run(ctx context.Context) {
 		w.mu.Lock()
 		w.conn = conn
 		w.paused = false
+		w.subscribed = false
+		w.subReq = false
+		w.sid = 0
 		w.mu.Unlock()
 		w.state("connected", "", 0)
 		w.resubscribe(conn) // channels + get_snapshot before trusting deltas
@@ -205,23 +272,20 @@ func (w *WSClient) dial(ctx context.Context) (*websocket.Conn, error) {
 	return conn, nil
 }
 
-// resubscribe re-sends the base subscription + requests snapshots so deltas are
-// only trusted after a fresh snapshot (snapshot-first, §12.9.7).
+// resubscribe: on connect/reconnect, subscribe orderbook_delta only once the
+// hot set is non-empty (never "market_tickers": null), then request snapshots.
+// A fresh `subscribed` ack + sid is required before deltas are trusted.
 func (w *WSClient) resubscribe(conn *websocket.Conn) {
-	w.mu.Lock()
-	hot := append([]string(nil), w.hot...)
-	w.mu.Unlock()
-	msg, _ := json.Marshal(map[string]any{
-		"id": w.nextSubID(), "cmd": "subscribe",
-		"params": map[string]any{
-			"channels":       []string{"orderbook_delta"},
-			"market_tickers": hot,
-		},
-	})
-	_ = conn.WriteMessage(websocket.TextMessage, msg)
-	if len(hot) > 0 {
-		w.requestSnapshotsFor(hot)
+	hot := w.snapshotHotSet()
+	if len(hot) == 0 {
+		return // empty boot — SetHotSet will subscribe when tickers arrive
 	}
+	w.write(conn, orderbookSubscribeMsg(w.nextSubID(), hot))
+	w.mu.Lock()
+	w.subReq = true
+	w.subscribed = false
+	w.mu.Unlock()
+	w.requestSnapshotsFor(hot)
 }
 
 // readPump reads frames and feeds the hub's bounded ingest. Returns false to
@@ -239,6 +303,14 @@ func (w *WSClient) readPump(ctx context.Context, conn *websocket.Conn) bool {
 			return false
 		}
 		_ = conn.SetReadDeadline(time.Now().Add(60 * time.Second))
+		// Capture the server-assigned sid from the `subscribed` ack.
+		if sid, ok := parseSubscribed(raw); ok {
+			w.mu.Lock()
+			w.sid = sid
+			w.subscribed = true
+			w.mu.Unlock()
+			continue
+		}
 		frame, ok := parseFrame(raw)
 		if !ok {
 			continue
@@ -253,24 +325,61 @@ func (w *WSClient) readPump(ctx context.Context, conn *websocket.Conn) bool {
 	}
 }
 
+// parseSubscribed extracts the server-assigned subscription id from the
+// AsyncAPI `subscribed` ack: {"type":"subscribed", "sid": N, ...}.
+func parseSubscribed(raw []byte) (int64, bool) {
+	var a struct {
+		Type string `json:"type"`
+		SID  int64  `json:"sid"`
+	}
+	if json.Unmarshal(raw, &a) != nil || a.Type != "subscribed" || a.SID <= 0 {
+		return 0, false
+	}
+	return a.SID, true
+}
+
+// stringDiff computes add/remove between an old and new hot set (order ≅ set).
+func stringDiff(old, new []string) (d struct{ add, remove []string }) {
+	o, n := map[string]bool{}, map[string]bool{}
+	for _, s := range old {
+		o[s] = true
+	}
+	for _, s := range new {
+		n[s] = true
+	}
+	for s := range n {
+		if !o[s] {
+			d.add = append(d.add, s)
+		}
+	}
+	for s := range o {
+		if !n[s] {
+			d.remove = append(d.remove, s)
+		}
+	}
+	return d
+}
+
 // parseFrame maps the CANONICAL asyncapi.yaml orderbook frames onto a hub
 // WSFrame (verified against the Kalshi corpus specs/asyncapi.yaml):
 //
-//	orderbook_snapshot: {type:"orderbook_snapshot", seq, msg:{market_ticker,
-//	  clock, yes_dollars_fp:[[price,qty]...], no_dollars_fp:[[price,qty]...]}}
-//	orderbook_delta:    {type:"orderbook_delta", seq, msg:{market_ticker,
-//	  price_dollars:"0.5000", delta_fp:"1.0000", side:"yes"|"no"}}
+//	orderbook_snapshot: {type:"orderbook_snapshot", seq, sending_ts_ms,
+//	  msg:{market_ticker, clock(logical), yes_dollars_fp:[[price,qty]...],
+//	  no_dollars_fp:[[price,qty]...]}}
+//	orderbook_delta:    {type:"orderbook_delta", seq, sending_ts_ms,
+//	  msg:{market_ticker, price_dollars:"0.5000", delta_fp:"1.0000", side}}
 //
 // yes-side levels map to hub BIDS; no-side levels map to hub ASKS at
 // (1 - no_price). A delta is ONE per-order SIGNED change (accumulated by the
-// hub — several orders rest at one price).
+// hub). `At` comes from sending_ts_ms (exchange `clock` is a LOGICAL counter,
+// not an epoch — M1-HOTFIX §1); fallback is receive time.
 func parseFrame(raw []byte) (read.WSFrame, bool) {
 	var m struct {
-		Type string `json:"type"`
-		Seq  int64  `json:"seq"`
-		Msg  struct {
+		Type        string `json:"type"`
+		Seq         int64  `json:"seq"`
+		SendingTSMS int64  `json:"sending_ts_ms"`
+		Msg         struct {
 			MarketTicker string           `json:"market_ticker"`
-			Clock        int64            `json:"clock"`
 			YesDollarsFP *[][]interface{} `json:"yes_dollars_fp"`
 			NoDollarsFP  *[][]interface{} `json:"no_dollars_fp"`
 			PriceDollars string           `json:"price_dollars"`
@@ -282,7 +391,11 @@ func parseFrame(raw []byte) (read.WSFrame, bool) {
 		(m.Type != "orderbook_snapshot" && m.Type != "orderbook_delta") {
 		return read.WSFrame{}, false
 	}
-	f := read.WSFrame{Market: m.Msg.MarketTicker, Seq: m.Seq, At: time.UnixMilli(m.Msg.Clock).UTC()}
+	at := time.Now().UTC()
+	if m.SendingTSMS > 0 {
+		at = time.UnixMilli(m.SendingTSMS).UTC()
+	}
+	f := read.WSFrame{Market: m.Msg.MarketTicker, Seq: m.Seq, At: at}
 	switch m.Type {
 	case "orderbook_snapshot":
 		f.Kind = read.FrameSnapshot
@@ -306,8 +419,8 @@ func parseFrame(raw []byte) (read.WSFrame, bool) {
 	return f, true
 }
 
-// pricePairsToCents converts [price_dollars, qty_fp] pairs to cents-keyed
-// absolute levels (yes-side bids).
+// pricePairsToCents converts [price, qty] pairs (numbers OR strings — live
+// sends [["0.4200","13.00"]]) to cents-keyed absolute levels (yes-side bids).
 func pricePairsToCents(pairs *[][]interface{}) map[int]float64 {
 	out := map[int]float64{}
 	if pairs == nil {
@@ -342,12 +455,17 @@ func noPairsToYesAskCents(pairs *[][]interface{}) map[int]float64 {
 	return out
 }
 
+// num parses a JSON number OR a numeric string ("0.4200") — live schema sends
+// fixed-point strings for *_dollars / *_fp fields.
 func num(v any) (float64, bool) {
 	switch n := v.(type) {
 	case float64:
 		return n, true
 	case json.Number:
 		f, err := n.Float64()
+		return f, err == nil
+	case string:
+		f, err := strconv.ParseFloat(strings.TrimSpace(n), 64)
 		return f, err == nil
 	}
 	return 0, false

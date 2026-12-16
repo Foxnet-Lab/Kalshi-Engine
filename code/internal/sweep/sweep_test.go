@@ -16,23 +16,24 @@ import (
 	"kalshi-v2/internal/exchange"
 )
 
-// M1-BUNDLE-SPEC §2.1: cursor-paginated walk feeds the hot set; only open
-// markets above MinDepth make the shortlist.
+// M1-BUNDLE-SPEC §2.1: cursor-paginated walk feeds the hot set; only ACTIVE
+// markets (live /markets uses status:"active") above MinDepth make the
+// shortlist, with _fp parsed from fixed-point STRING fields (M1-HOTFIX §4/§5).
 func TestWalkOnceCursorPaginationAndShortlist(t *testing.T) {
 	var pages int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		pages++
 		if r.URL.Query().Get("cursor") == "" {
 			_, _ = fmt.Fprint(w, `{"markets":[
-				{"ticker":"KX-1","series_ticker":"KX","status":"open","liquidity":90,"open_interest":10},
-				{"ticker":"KX-2","series_ticker":"KX","status":"open","liquidity":1,"open_interest":0},
-				{"ticker":"KX-3","series_ticker":"KX","status":"closed","liquidity":500,"open_interest":0}
+				{"ticker":"KX-1","series_ticker":"KX","status":"active","open_interest_fp":"10.00","volume_fp":"5.00","volume_24h_fp":"80.00"},
+				{"ticker":"KX-2","series_ticker":"KX","status":"active","open_interest_fp":"1.00","volume_fp":"0.00","volume_24h_fp":"0.00"},
+				{"ticker":"KX-3","series_ticker":"KX","status":"closed","open_interest_fp":"500.00","volume_fp":"0.00","volume_24h_fp":"0.00"}
 			],"cursor":"p2"}`)
 			return
 		}
 		_, _ = fmt.Fprint(w, `{"markets":[
-			{"ticker":"KX-4","series_ticker":"KX","status":"open","liquidity":60,"open_interest":5},
-			{"ticker":"KX-5","series_ticker":"KX","status":"open","liquidity":0,"open_interest":0}
+			{"ticker":"KX-4","series_ticker":"KX","status":"active","open_interest_fp":"5.00","volume_fp":"1.00","volume_24h_fp":"55.00"},
+			{"ticker":"KX-5","series_ticker":"KX","status":"active","open_interest_fp":"0.00","volume_fp":"0.00","volume_24h_fp":"0.00"}
 		],"cursor":""}`)
 	}))
 	t.Cleanup(srv.Close)
@@ -56,10 +57,10 @@ func TestWalkOnceCursorPaginationAndShortlist(t *testing.T) {
 	if pages != 2 {
 		t.Fatalf("pages = %d, want 2 (cursor pagination)", pages)
 	}
-	// KX-1 (90+10>=50, open), KX-4 (60+5>=50, open); KX-2 below depth; KX-3 closed.
+	// KX-1 (10+80>=50, active), KX-4 (5+55>=50, active); KX-2 below depth; KX-3 closed.
 	want := map[string]bool{"KX-1": true, "KX-4": true}
 	if len(out) != 2 || !want[out[0]] || !want[out[1]] {
-		t.Fatalf("shortlist = %v", out)
+		t.Fatalf("shortlist = %v (want KX-1+KX-4)", out)
 	}
 	if len(fed) != 2 {
 		t.Fatalf("hot feed = %v", fed)

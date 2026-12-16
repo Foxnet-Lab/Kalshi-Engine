@@ -105,8 +105,8 @@ func (f *RestFallback) FetchAndInject(ctx context.Context, tickers []string) err
 		Orderbooks []struct {
 			Ticker string `json:"ticker"`
 			BookFp struct {
-				Yes [][]interface{} `json:"yes"`
-				No  [][]interface{} `json:"no"`
+				YesDollars [][]interface{} `json:"yes_dollars"`
+				NoDollars  [][]interface{} `json:"no_dollars"`
 			} `json:"orderbook_fp"`
 		} `json:"orderbooks"`
 	}
@@ -118,7 +118,7 @@ func (f *RestFallback) FetchAndInject(ctx context.Context, tickers []string) err
 		if ob.Ticker == "" {
 			continue
 		}
-		f.hub.InjectSnapshot(ob.Ticker, pricePairsToCents(&ob.BookFp.Yes), noPairsToYesAskCents(&ob.BookFp.No), now)
+		f.hub.InjectSnapshot(ob.Ticker, pricePairsToCents(&ob.BookFp.YesDollars), noPairsToYesAskCents(&ob.BookFp.NoDollars), now)
 	}
 	return nil
 }
