@@ -25,6 +25,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -47,10 +48,13 @@ type Publisher interface {
 type Config struct {
 	BaseURL string // scheme+host ONLY; client appends /trade-api/v2 (§12.1/§18.3)
 	KeyID   string // KALSHI-ACCESS-KEY
-	KeyFile string // private-key PEM: Ed25519 (PKCS#8) or RSA (detected from parsed key)
+	KeyFile string // private-key PEM: Ed25519 (PKCS#8/OpenSSH) or RSA; encrypted PKCS#8 via KALSHI_KEY_PASSPHRASE
 	DryRun  bool   // I8: true = simulate (paper), never sends orders
 	Timeout time.Duration
 }
+
+// keyPassphraseEnv names the env var carrying the PKCS#8 passphrase (§18.2).
+const keyPassphraseEnv = "KALSHI_KEY_PASSPHRASE"
 
 type Client struct {
 	cfg         Config
@@ -66,6 +70,8 @@ type Client struct {
 
 	rlMu  sync.Mutex
 	rlHdr http.Header // last-seen rate-limit headers, captured by get() (probe reuse)
+
+	hubDrops int64 // §12.9 ingest-overflow drops (atomic)
 }
 
 func New(cfg Config) (*Client, error) {
@@ -89,7 +95,7 @@ func New(cfg Config) (*Client, error) {
 // SetPublisher wires the audit bus for §12.8 ratelimit telemetry.
 func (c *Client) SetPublisher(p Publisher) { c.pub = p }
 
-// Governor exposes the token governor (app wiring / RATE LIMITS tab).
+// Governor exposes the token governor (app wiring / levers, §12.10).
 func (c *Client) Governor() *Governor { return c.gov }
 
 // loadKey parses the PEM (PKCS#8, PKCS#1 RSA, or OpenSSH format) and detects
@@ -112,6 +118,19 @@ func loadKey(path string) (any, error) {
 	block, _ := pem.Decode(raw)
 	if block == nil {
 		return nil, errors.New("no PEM block in key file")
+	}
+	// Encrypted PKCS#8 (§18.2 / M1 carryover): decrypt with KALSHI_KEY_PASSPHRASE
+	// before parsing (stdlib x509 path, no cgo). Deprecated-but-only-stdlib.
+	der := block.Bytes
+	if x509.IsEncryptedPEMBlock(block) {
+		pass := os.Getenv("KALSHI_KEY_PASSPHRASE")
+		if pass == "" {
+			return nil, fmt.Errorf("encrypted PKCS#8 key requires KALSHI_KEY_PASSPHRASE (§18.2)")
+		}
+		der, err = x509.DecryptPEMBlock(block, []byte(pass))
+		if err != nil {
+			return nil, fmt.Errorf("decrypt PKCS#8 key: %w", err)
+		}
 	}
 	if block.Type == "OPENSSH PRIVATE KEY" {
 		k, err := ssh.ParseRawPrivateKey(raw)
@@ -137,7 +156,7 @@ func loadKey(path string) (any, error) {
 			return nil, fmt.Errorf("unsupported OpenSSH key type %T", k)
 		}
 	}
-	if k, err := x509.ParsePKCS8PrivateKey(block.Bytes); err == nil {
+	if k, err := x509.ParsePKCS8PrivateKey(der); err == nil {
 		switch k.(type) {
 		case ed25519.PrivateKey, *rsa.PrivateKey:
 			return k, nil
@@ -184,12 +203,24 @@ func stripQuery(u *url.URL) string {
 // authedGet performs one signed GET through the governor (§12.10), publishing
 // a ratelimit event per call (§12.8 — no call is silent).
 func (c *Client) authedGet(ctx context.Context, path string, params url.Values) ([]byte, error) {
-	body, _, err := c.get(ctx, path, params)
+	return c.authedGetClass(ctx, P0, path, params)
+}
+
+// authedGetClass is authedGet with an explicit governor priority class (§12.10
+// — the sweeper walks as P2, books fallback as P1, survival stays P0).
+func (c *Client) authedGetClass(ctx context.Context, class GovClass, path string, params url.Values) ([]byte, error) {
+	body, _, err := c.get(ctx, class, path, params)
 	return body, err
 }
 
-// get is authedGet with response headers (boot rate-limit-header validation).
-func (c *Client) get(ctx context.Context, path string, params url.Values) ([]byte, http.Header, error) {
+// AuthedGetClass is the exported form (used by internal/sweep — that package
+// must not depend on unexported identifiers).
+func (c *Client) AuthedGetClass(ctx context.Context, class GovClass, path string, params url.Values) ([]byte, error) {
+	return c.authedGetClass(ctx, class, path, params)
+}
+
+// get is the signed GET core with an explicit class + response headers.
+func (c *Client) get(ctx context.Context, class GovClass, path string, params url.Values) ([]byte, http.Header, error) {
 	full := strings.TrimSuffix(c.cfg.BaseURL, "/") + path
 	if len(params) > 0 {
 		full += "?" + params.Encode()
@@ -209,7 +240,7 @@ func (c *Client) get(ctx context.Context, path string, params url.Values) ([]byt
 		if isBalancePath(u.Path) {
 			waited, err = c.gov.AcquireBalance(ctx, cost)
 		} else {
-			waited, err = c.gov.Acquire(ctx, P0, false, cost)
+			waited, err = c.gov.Acquire(ctx, class, false, cost)
 		}
 		if err != nil {
 			return nil, nil, err
@@ -415,6 +446,12 @@ func (c *Client) Cost(method, path string) int {
 // (§12.4/F4: 1/s, zero burst, separate from the shared Read bucket).
 func isBalancePath(p string) bool { return strings.HasSuffix(p, "/portfolio/balance") }
 
+// countHubDrop records a bounded-ingest overflow drop (§12.9.1).
+func (c *Client) countHubDrop() { atomic.AddInt64(&c.hubDrops, 1) }
+
+// HubDrops exposes the drop counter (RATE LIMITS / BOOKS telemetry).
+func (c *Client) HubDrops() int64 { return atomic.LoadInt64(&c.hubDrops) }
+
 // DefaultCost exposes the current fallback (report + RATE LIMITS tab).
 func (c *Client) DefaultCost() int { return c.defaultCost }
 
@@ -477,11 +514,11 @@ func (c *Client) ValidateRateLimitHeaders(ctx context.Context) error {
 	// Fallback probe: only when nothing was captured. One call; on 429 (the
 	// dedicated bucket), back off >1s once and retry — never blind-retry.
 	var h http.Header
-	_, h, err := c.get(ctx, "/trade-api/v2/portfolio/balance", nil)
+	_, h, err := c.get(ctx, P0, "/trade-api/v2/portfolio/balance", nil)
 	if err != nil {
 		if strings.Contains(err.Error(), "429") {
 			time.Sleep(1100 * time.Millisecond)
-			_, h, err = c.get(ctx, "/trade-api/v2/portfolio/balance", nil)
+			_, h, err = c.get(ctx, P0, "/trade-api/v2/portfolio/balance", nil)
 		}
 		if err != nil {
 			return fmt.Errorf("rate-limit header probe: %w", err)

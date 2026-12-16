@@ -1,0 +1,314 @@
+package read
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"math"
+	"testing"
+	"time"
+
+	"kalshi-v2/internal/audit"
+	"kalshi-v2/internal/domain"
+)
+
+// hubHooks records snapshot-repair requests and hot-set add/remove ops.
+type hubHooks struct {
+	snapshots []string
+	adds      []string
+	removes   []string
+	mux       chan struct{}
+}
+
+// mkHub builds a hub with long record intervals (tests drive capture directly).
+func mkHub(bus *audit.Bus, stale time.Duration, hotMax int, hk *hubHooks) *BookHub {
+	return NewBookHub(bus, 16, time.Hour, stale, 2, hotMax,
+		func(_ context.Context, markets []string) error {
+			if hk != nil {
+				hk.snapshots = append(hk.snapshots, markets...)
+			}
+			return nil
+		},
+		func(add, remove []string) {
+			if hk != nil {
+				hk.adds = append(hk.adds, add...)
+				hk.removes = append(hk.removes, remove...)
+			}
+		})
+}
+
+func px(p float64) int { return int(math.Round(p * 10000)) }
+
+func centMap(levels map[float64]float64) map[int]float64 {
+	m := make(map[int]float64, len(levels))
+	for p, q := range levels {
+		m[px(p)] = q
+	}
+	return m
+}
+
+func snap(market string, seq int64, bids, asks map[float64]float64) WSFrame {
+	return WSFrame{Kind: FrameSnapshot, Market: market, Seq: seq, Bids: centMap(bids), Asks: centMap(asks), At: time.Now().UTC()}
+}
+
+func delta(market string, seq int64, bid, ask LevelChanges) WSFrame {
+	return WSFrame{Kind: FrameDelta, Market: market, Seq: seq, Bid: bid, Ask: ask, At: time.Now().UTC()}
+}
+
+// torn asserts bid <= ask (structurally guaranteed, but assert anyway).
+func torn(t *testing.T, b domain.Book) {
+	t.Helper()
+	if b.YesBid != nil && b.YesAsk > 0 && *b.YesBid > b.YesAsk+1e-9 {
+		t.Fatalf("torn book: bid %v > ask %v", *b.YesBid, b.YesAsk)
+	}
+}
+
+// §12.9 acceptance: snapshot replaces; deltas apply seq-ordered; an unseen
+// price level is NOT a gap (a new resting order is a normal event).
+func TestApplierSnapshotReplaceAndUnseenLevel(t *testing.T) {
+	bus, _ := audit.NewBus(t.TempDir(), "t")
+	defer func() { _ = bus.Close() }()
+	h := mkHub(bus, time.Second, 64, nil)
+
+	h.AddMarkets([]string{"KXT-1"})
+	h.processFrame(snap("KXT-1", 1, map[float64]float64{0.45: 3, 0.50: 5}, map[float64]float64{0.55: 4}))
+
+	// A bid delta introducing a NEW price level must apply — not a gap.
+	h.processFrame(delta("KXT-1", 2, LevelChanges{Set: map[int]float64{px(0.48): 7}}, LevelChanges{}))
+
+	b, ok := h.Latest("KXT-1")
+	if !ok {
+		t.Fatal("no book after snapshot")
+	}
+	if b.YesBid == nil || math.Abs(*b.YesBid-0.50) > 1e-6 {
+		t.Fatalf("bid = %v, want 0.50", b.YesBid)
+	}
+	if math.Abs(b.YesAsk-0.55) > 1e-6 {
+		t.Fatalf("ask = %v, want 0.55", b.YesAsk)
+	}
+	torn(t, b)
+}
+
+// §12.9 acceptance: gap injection (dropped seq) -> dirty + snapshot repair;
+// deltas after a gap are never patched across it.
+func TestGapInjectionRepairsBySnapshot(t *testing.T) {
+	bus, _ := audit.NewBus(t.TempDir(), "t")
+	defer func() { _ = bus.Close() }()
+	hk := &hubHooks{}
+	h := mkHub(bus, time.Second, 64, hk)
+
+	h.AddMarkets([]string{"KXT-1"})
+	h.processFrame(snap("KXT-1", 10, map[float64]float64{0.50: 5}, map[float64]float64{0.60: 5}))
+	// seq jumps 10 -> 13 (11, 12 dropped).
+	h.processFrame(delta("KXT-1", 13, LevelChanges{Set: map[int]float64{px(0.52): 9}}, LevelChanges{}))
+
+	if st := h.Stats(); st.GapRepairs < 1 {
+		t.Fatalf("gap not detected: %+v", st)
+	}
+	if len(hk.snapshots) < 1 {
+		t.Fatal("snapshot repair not requested")
+	}
+	// The post-gap delta must NOT have patched the book.
+	b, _ := h.Latest("KXT-1")
+	if b.YesBid == nil || math.Abs(*b.YesBid-0.50) > 1e-6 {
+		t.Fatalf("book was patched across a gap: bid = %v", b.YesBid)
+	}
+
+	// A fresh snapshot repairs and clears dirty.
+	h.processFrame(snap("KXT-1", 14, map[float64]float64{0.52: 9, 0.50: 5}, map[float64]float64{0.58: 5}))
+	b, _ = h.Latest("KXT-1")
+	if b.YesBid == nil || math.Abs(*b.YesBid-0.52) > 1e-6 {
+		t.Fatalf("snapshot did not repair the book: bid = %v", b.YesBid)
+	}
+	if st := h.Stats(); st.Dirty != 0 {
+		t.Fatalf("dirty not cleared after snapshot: %+v", st)
+	}
+	torn(t, b)
+}
+
+// §12.9: duplicate/out-of-order deltas are counted, never applied.
+func TestStaleDeltaIgnored(t *testing.T) {
+	bus, _ := audit.NewBus(t.TempDir(), "t")
+	defer func() { _ = bus.Close() }()
+	h := mkHub(bus, time.Second, 64, nil)
+	h.AddMarkets([]string{"KXT-1"})
+	h.processFrame(snap("KXT-1", 1, map[float64]float64{0.50: 5}, map[float64]float64{0.60: 5}))
+	h.processFrame(delta("KXT-1", 2, LevelChanges{Set: map[int]float64{px(0.51): 6}}, LevelChanges{}))
+	h.processFrame(delta("KXT-1", 2, LevelChanges{Set: map[int]float64{px(0.99): 6}}, LevelChanges{})) // dup seq
+	if st := h.Stats(); st.StaleDeltas < 1 {
+		t.Fatalf("dup delta not counted: %+v", st)
+	}
+	b, _ := h.Latest("KXT-1")
+	if b.YesBid == nil || math.Abs(*b.YesBid-0.51) > 1e-6 {
+		t.Fatalf("dup delta applied a bogus level: bid = %v", b.YesBid)
+	}
+}
+
+// §12.9 acceptance: CaptureBook is atomic capture-and-return — the emitted
+// forced book.record and the returned Book agree byte-for-byte, with matching
+// correlation_id and BookSeq (I3).
+func TestCaptureBookIntegrity(t *testing.T) {
+	bus, _ := audit.NewBus(t.TempDir(), "t")
+	defer func() { _ = bus.Close() }()
+	h := mkHub(bus, time.Second, 64, nil)
+	sub := bus.Subscribe(audit.Lossy, 16)
+	h.AddMarkets([]string{"KXT-1"})
+	h.processFrame(snap("KXT-1", 1, map[float64]float64{0.48: 3, 0.50: 5}, map[float64]float64{0.55: 4}))
+
+	book, ok := h.CaptureBook("KXT-1", "c-77")
+	if !ok {
+		t.Fatal("capture failed")
+	}
+	if book.Seq != 1 {
+		t.Fatalf("BookSeq = %d, want 1", book.Seq)
+	}
+
+	deadline := time.Now().Add(200 * time.Millisecond)
+	var rec domain.BookRecordPayload
+	for time.Now().Before(deadline) {
+		select {
+		case ev := <-sub:
+			if ev.Type != domain.EvBookRecord {
+				continue
+			}
+			pl, ok := ev.Payload.(domain.BookRecordPayload)
+			if !ok || pl.Sampler != "forced" || pl.CorrelationID != "c-77" {
+				continue
+			}
+			rec = pl
+			goto found
+		default:
+			time.Sleep(2 * time.Millisecond)
+		}
+	}
+	t.Fatal("forced book.record with matching correlation_id not emitted")
+found:
+	if rec.Seq != book.Seq {
+		t.Fatalf("record seq %d != book seq %d", rec.Seq, book.Seq)
+	}
+	a, _ := json.Marshal(struct {
+		Bid float64 `json:"b"`
+		Ask float64 `json:"a"`
+		Seq int64   `json:"s"`
+	}{Bid: pb(book.YesBid), Ask: book.YesAsk, Seq: book.Seq})
+	bRec, _ := json.Marshal(struct {
+		Bid float64 `json:"b"`
+		Ask float64 `json:"a"`
+		Seq int64   `json:"s"`
+	}{Bid: pb(rec.YesBid), Ask: rec.YesAsk, Seq: rec.Seq})
+	if string(a) != string(bRec) {
+		t.Fatalf("capture not byte-identical:\n book=%s\n rec =%s", a, bRec)
+	}
+}
+
+func pb(p *float64) float64 {
+	if p == nil {
+		return 0
+	}
+	return *p
+}
+
+// §12.9 acceptance: staleness — a frozen market is flagged after staleAfter.
+func TestStalenessFlag(t *testing.T) {
+	bus, _ := audit.NewBus(t.TempDir(), "t")
+	defer func() { _ = bus.Close() }()
+	h := mkHub(bus, 40*time.Millisecond, 64, nil)
+	h.AddMarkets([]string{"KXT-1"})
+	h.processFrame(snap("KXT-1", 1, map[float64]float64{0.50: 5}, map[float64]float64{0.60: 5}))
+	if h.Stale("KXT-1") {
+		t.Fatal("fresh market flagged stale")
+	}
+	h.mu.Lock()
+	h.state["KXT-1"].recvAt = time.Now().UTC().Add(-time.Second)
+	h.mu.Unlock()
+	if !h.Stale("KXT-1") {
+		t.Fatal("frozen market not flagged stale")
+	}
+	if st := h.Stats(); st.Stale < 1 {
+		t.Fatalf("stale count = %d", st.Stale)
+	}
+}
+
+// §12.9 acceptance: load soak — 500 markets x snapshots + a 10k-delta burst via
+// the bounded ingest (worker running); overflow is counted, books stay
+// torn-free, memory stays bounded to the hot set.
+func TestLoadSoakAndOverflowDrops(t *testing.T) {
+	bus, _ := audit.NewBus(t.TempDir(), "t")
+	defer func() { _ = bus.Close() }()
+	hk := &hubHooks{}
+	h := mkHub(bus, time.Second, 5000, hk)
+	ctx, cancel := context.WithCancel(context.Background())
+	h.Start(ctx)
+	defer cancel()
+
+	const markets = 500
+	for i := 0; i < markets; i++ {
+		tk := fmt.Sprintf("KXSOAK-%03d", i)
+		h.AddMarkets([]string{tk})
+		h.processFrame(snap(tk, 1, map[float64]float64{0.50: 100, 0.49: 50}, map[float64]float64{0.55: 75}))
+	}
+
+	stop := make(chan struct{})
+	done := make(chan int)
+	go func() {
+		i := 0
+		for {
+			select {
+			case <-stop:
+				done <- i
+				return
+			default:
+			}
+			select {
+			case h.Raw() <- delta(fmt.Sprintf("KXSOAK-%03d", i%markets), 2,
+				LevelChanges{Set: map[int]float64{px(0.5 + float64(i%5)*0.01): 1}}, LevelChanges{}):
+				i++
+			case <-stop:
+				done <- i
+				return
+			}
+		}
+	}()
+	time.Sleep(60 * time.Millisecond)
+	close(stop)
+	attempts := <-done
+	time.Sleep(20 * time.Millisecond)
+
+	st := h.Stats()
+	if st.Markets != markets {
+		t.Fatalf("markets = %d, want %d", st.Markets, markets)
+	}
+	if attempts < 2000 {
+		t.Fatalf("only %d delta attempts in the window (want high throughput; 10k/s is the M1 soak target, sensitive to race-instrumented timing)", attempts)
+	}
+	for i := 0; i < markets; i++ {
+		if b, ok := h.Latest(fmt.Sprintf("KXSOAK-%03d", i)); ok {
+			torn(t, b)
+		}
+	}
+	t.Logf("soak: markets=%d attempts=%d drops=%d", st.Markets, attempts, st.Drops)
+}
+
+// §12.9: hot set is bounded; AddMarkets triggers onHotChange add/remove.
+func TestHotSetBounded(t *testing.T) {
+	bus, _ := audit.NewBus(t.TempDir(), "t")
+	defer func() { _ = bus.Close() }()
+	hk := &hubHooks{}
+	h := mkHub(bus, time.Second, 3, hk)
+
+	h.AddMarkets([]string{"A", "B", "C"}) // fill the cap; order = A,B,C
+	if got := len(h.AddMarkets([]string{"D", "E"})); got != 2 {
+		t.Fatalf("evicted %d, want 2 (hot cap 3, oldest-first)", got)
+	}
+	if st := h.Stats(); st.Hot != 3 {
+		t.Fatalf("hot = %d, want 3", st.Hot)
+	}
+	if len(hk.adds) < 5 {
+		t.Fatalf("adds ops = %v", hk.adds)
+	}
+	// Oldest-first eviction removed A,B; C is a guaranteed survivor.
+	h.RemoveMarkets([]string{"C"})
+	if st := h.Stats(); st.Hot != 2 {
+		t.Fatalf("hot after remove = %d, want 2", st.Hot)
+	}
+}

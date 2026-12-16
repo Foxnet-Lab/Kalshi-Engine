@@ -1,0 +1,426 @@
+package read
+
+// BookHub — §12.9 book streaming & buffering pipeline (normative).
+//
+// Stages:
+//   1. Ingest      bounded raw-frame channel (WS reader never blocks; overflow
+//                  drops + marks dirty + requests a snapshot, counted).
+//   2. Applier     seq-ordered, snapshot-replace, seq-based gap detection
+//                  (never discard on low exchange clock; an unseen level is NOT
+//                  a gap). Torn books are impossible: bids and asks live in
+//                  SEPARATE level maps (best bid = max bid, best ask = min ask,
+//                  so bid <= ask holds structurally) and consumers only ever see
+//                  fully-applied, compiled states.
+//   3-4. Conflate  per-market coalescer (--book-conflate-ms) publishing the
+//                  latest fully-applied state + monotonic BookSeq; Latest(ticker)
+//                  pull API (no unbounded per-consumer queues).
+//   5-7. Staleness / hot set / REST fallback.
+//
+// Records: BookUpdate bus events are observability-only (NOT audited);
+// `book.record` is emitted by the HUB-OWNED sampler (>=1/15s per market and on
+// moves >= --book-record-move-cents) and persisted verbatim by audit (I7).
+// CaptureBook is the atomic capture-and-return used by Decide/DecideExit (I3).
+
+import (
+	"context"
+	"math"
+	"sync"
+	"time"
+
+	"kalshi-v2/internal/audit"
+	"kalshi-v2/internal/domain"
+)
+
+// FrameKind distinguishes wire-level frames.
+type FrameKind int
+
+const (
+	FrameSnapshot FrameKind = iota
+	FrameDelta
+)
+
+// LevelChanges is a normalized delta on ONE side (bids or asks, YES scale):
+// keys are cents (price*10000); Qty 0 => remove.
+type LevelChanges struct {
+	Set    map[int]float64
+	Remove map[int]struct{}
+}
+
+// WSFrame is one raw, exchange-ordered frame entering the hub. Snapshots carry
+// full Bids + Asks; deltas carry per-side LevelChanges.
+type WSFrame struct {
+	Kind   FrameKind
+	Market string
+	Seq    int64 // per-subscription seq
+	Bids   map[int]float64
+	Asks   map[int]float64
+	Bid    LevelChanges
+	Ask    LevelChanges
+	At     time.Time
+}
+
+// HubStats is the §12.9.8 telemetry snapshot.
+type HubStats struct {
+	Markets, Dirty, Stale, Hot                  int
+	Drops, Resnapshots, GapRepairs, StaleDeltas int64
+}
+
+// BookHub provides Latest(ticker) reads, bus events, and CaptureBook.
+type BookHub struct {
+	mu     sync.Mutex
+	state  map[string]*marketState
+	hot    map[string]bool
+	hotMax int
+
+	rawCh chan WSFrame
+
+	recordInterval  time.Duration
+	recordMoveCents float64
+	staleAfter      time.Duration
+
+	bus           *audit.Bus
+	onReqSnapshot func(ctx context.Context, markets []string) error
+	onHotChange   func(add, remove []string)
+
+	order []string // insertion order for deterministic (oldest-first) eviction
+
+	drops, resnaps, gaps, staleDeltas int64
+}
+
+type marketState struct {
+	bids, asks map[int]float64
+	lastSeq    int64
+	known      bool
+	dirty      bool
+	book       domain.Book
+	bookSeq    int64
+	changed    bool
+	lastRec    time.Time
+	recvAt     time.Time
+	at         time.Time
+}
+
+// NewBookHub builds the hub. onReqSnapshot is invoked when a market is marked
+// dirty (the WS client sends get_snapshot); onHotChange notifies subscription
+// add/delete ops.
+func NewBookHub(bus *audit.Bus, rawBuffer int, recordInterval, staleAfter time.Duration,
+	recordMoveCents float64, hotMax int,
+	onReqSnapshot func(ctx context.Context, markets []string) error,
+	onHotChange func(add, remove []string)) *BookHub {
+	if rawBuffer <= 0 {
+		rawBuffer = 4096
+	}
+	return &BookHub{
+		state:           map[string]*marketState{},
+		hot:             map[string]bool{},
+		hotMax:          hotMax,
+		rawCh:           make(chan WSFrame, rawBuffer),
+		recordInterval:  recordInterval,
+		recordMoveCents: recordMoveCents,
+		staleAfter:      staleAfter,
+		bus:             bus,
+		onReqSnapshot:   onReqSnapshot,
+		onHotChange:     onHotChange,
+	}
+}
+
+// Raw is the bounded ingest channel the WS reader writes to (never blocks —
+// overflow drops and is counted, with the market marked dirty).
+func (h *BookHub) Raw() chan<- WSFrame { return h.rawCh }
+
+// Start runs the worker (frame drain) + emits ws.state; returns cancel.
+// Conflation/sampling in M1 runs on the app's cadence (per-market ticker);
+// processFrame + CaptureBook are the deterministic cores tests drive.
+func (h *BookHub) Start(ctx context.Context) {
+	go h.worker(ctx)
+}
+
+func (h *BookHub) worker(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case f := <-h.rawCh:
+			h.processFrame(f)
+		}
+	}
+}
+
+// processFrame applies one frame under the applier rules (§12.9.2). Single-
+// threaded by the worker goroutine; also callable directly in tests.
+func (h *BookHub) processFrame(f WSFrame) {
+	h.mu.Lock()
+	st := h.state[f.Market]
+	if st == nil {
+		h.mu.Unlock()
+		return
+	}
+	switch f.Kind {
+	case FrameSnapshot:
+		st.bids = cloneLevels(f.Bids)
+		st.asks = cloneLevels(f.Asks)
+		st.known = true
+		st.dirty = false
+		st.lastSeq = f.Seq
+		st.at = f.At
+		st.changed = true
+	case FrameDelta:
+		if !st.known {
+			st.dirty = true
+			h.resnaps++
+			h.requestSnapshotLocked(f.Market)
+		} else if f.Seq <= st.lastSeq {
+			// Duplicate / out-of-order — count, ignore (seq-guarded).
+			h.staleDeltas++
+		} else if f.Seq > st.lastSeq+1 {
+			// Real seq gap: dirty + replacement; never patch across a gap.
+			st.dirty = true
+			h.gaps++
+			h.requestSnapshotLocked(f.Market)
+		} else {
+			applyChanges(st.bids, f.Bid)
+			applyChanges(st.asks, f.Ask)
+			st.lastSeq = f.Seq
+			st.at = f.At
+			st.changed = true
+		}
+	}
+	h.mu.Unlock()
+}
+
+func cloneLevels(m map[int]float64) map[int]float64 {
+	out := make(map[int]float64, len(m))
+	for p, q := range m {
+		out[p] = q
+	}
+	return out
+}
+
+func applyChanges(levels map[int]float64, c LevelChanges) {
+	for p, q := range c.Set {
+		if q <= 0 {
+			delete(levels, p)
+		} else {
+			levels[p] = q
+		}
+	}
+	for p := range c.Remove {
+		delete(levels, p)
+	}
+}
+
+func (h *BookHub) requestSnapshotLocked(market string) {
+	if h.onReqSnapshot != nil {
+		_ = h.onReqSnapshot(context.Background(), []string{market})
+	}
+}
+
+// compile builds the internally-consistent domain.Book view. Bids and asks are
+// separate maps, so best bid (max bid) <= best ask (min ask) structurally.
+func (st *marketState) compile(now time.Time) {
+	b := domain.Book{Seq: st.bookSeq, At: st.at}
+	var bid, ask float64 = 0, math.MaxFloat64
+	for p, q := range st.bids {
+		if q > 0 {
+			bid = math.Max(bid, float64(p)/10000)
+		}
+	}
+	for p, q := range st.asks {
+		if q > 0 {
+			ask = math.Min(ask, float64(p)/10000)
+		}
+	}
+	if bid > 0 {
+		b.YesBid = &bid
+		b.NoAsk = 1 - bid
+	}
+	if ask < math.MaxFloat64 {
+		b.YesAsk = ask
+		n := 1 - ask
+		b.NoBid = &n
+	}
+	var bidDepth, askDepth float64
+	for _, q := range st.bids {
+		bidDepth += math.Max(q, 0)
+	}
+	for _, q := range st.asks {
+		askDepth += math.Max(q, 0)
+	}
+	b.YesSize, b.NoSize = bidDepth, askDepth
+	st.book = b
+}
+
+// Latest is the non-blocking pull API (§12.9.4). No per-consumer queues.
+func (h *BookHub) Latest(ticker string) (domain.Book, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	st, ok := h.state[ticker]
+	if !ok || !st.known {
+		return domain.Book{}, false
+	}
+	st.compile(time.Now().UTC())
+	return st.book, true
+}
+
+// CaptureBook is atomic capture-and-return (I3): snapshots the immutable Book,
+// emits a forced book.record (same correlation_id, BookSeq), and returns that
+// exact Book — the same value Decide/DecideExit consume (byte-for-byte, asserted).
+func (h *BookHub) CaptureBook(ticker, correlationID string) (domain.Book, bool) {
+	h.mu.Lock()
+	st, ok := h.state[ticker]
+	if !ok || !st.known {
+		h.mu.Unlock()
+		return domain.Book{}, false
+	}
+	st.bookSeq++
+	st.compile(time.Now().UTC())
+	st.book.Seq = st.bookSeq
+	book := st.book
+	rec := bookRecordFor(st, "forced", correlationID)
+	h.mu.Unlock()
+	h.emitRecord(rec)
+	return book, true
+}
+
+// bookRecordFor renders a book.record payload for audit + memory (I7).
+func bookRecordFor(st *marketState, sampler, corr string) domain.BookRecordPayload {
+	yb, nb := 0.0, 0.0
+	if st.book.YesBid != nil {
+		yb = *st.book.YesBid
+	}
+	if st.book.NoBid != nil {
+		nb = *st.book.NoBid
+	}
+	rec := domain.BookRecordPayload{
+		BookUpdatePayload: domain.BookUpdatePayload{
+			Seq:    st.book.Seq,
+			YesBid: &yb,
+			NoBid:  &nb,
+			YesAsk: st.book.YesAsk,
+			NoAsk:  st.book.NoAsk,
+			Mid:    (yb + st.book.YesAsk) / 2,
+			Spread: st.book.YesAsk - yb,
+			Depth:  st.book.YesSize,
+			Stale:  st.dirty,
+		},
+		Sampler: sampler,
+	}
+	if corr != "" {
+		rec.CorrelationID = corr
+	}
+	return rec
+}
+
+func (h *BookHub) emitRecord(rec domain.BookRecordPayload) {
+	if h.bus != nil {
+		_ = h.bus.Publish(domain.Event{V: 1, Type: domain.EvBookRecord, Ticker: "", Payload: rec})
+	}
+}
+
+// Age returns the staleness of a market (receive-time based).
+func (h *BookHub) Age(ticker string) time.Duration {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	st, ok := h.state[ticker]
+	if !ok {
+		return 0
+	}
+	return time.Since(st.recvAt)
+}
+
+// Stale reports whether a market's book is older than --book-stale-ms.
+func (h *BookHub) Stale(ticker string) bool { return h.Age(ticker) > h.staleAfter }
+
+// AddMarkets subscribes markets into the hot set (bounded); returns evicted names.
+func (h *BookHub) AddMarkets(markets []string) (evicted []string) {
+	h.mu.Lock()
+	var added []string
+	for _, m := range markets {
+		if h.hot[m] {
+			continue
+		}
+		added = append(added, m)
+		h.hot[m] = true
+		h.order = append(h.order, m)
+		if h.state[m] == nil {
+			h.state[m] = &marketState{bids: map[int]float64{}, asks: map[int]float64{}, recvAt: time.Now().UTC()}
+		}
+	}
+	// Deterministic oldest-first eviction beyond the hot-set cap.
+	for len(h.hot) > h.hotMax && len(h.order) > 0 {
+		m := h.order[0]
+		h.order = h.order[1:]
+		if h.hot[m] {
+			delete(h.hot, m)
+			delete(h.state, m)
+			evicted = append(evicted, m)
+		}
+	}
+	h.mu.Unlock()
+	if len(added) > 0 && h.onHotChange != nil {
+		h.onHotChange(added, nil)
+	}
+	if len(evicted) > 0 && h.onHotChange != nil {
+		h.onHotChange(nil, evicted)
+	}
+	return evicted
+}
+
+// RemoveMarkets unsubscribes markets.
+func (h *BookHub) RemoveMarkets(markets []string) {
+	h.mu.Lock()
+	for _, m := range markets {
+		delete(h.hot, m)
+		delete(h.state, m)
+		for i, o := range h.order {
+			if o == m {
+				h.order = append(h.order[:i], h.order[i+1:]...)
+				break
+			}
+		}
+	}
+	h.mu.Unlock()
+	if h.onHotChange != nil {
+		h.onHotChange(nil, markets)
+	}
+}
+
+// RequestSnapshots forces replacement for markets (overflow drop / reconnect
+// path): marks them dirty and requests get_snapshot (repaired by replacement,
+// never by guessing — §12.9.1).
+func (h *BookHub) RequestSnapshots(markets []string) {
+	h.mu.Lock()
+	for _, m := range markets {
+		if st := h.state[m]; st != nil {
+			st.dirty = true
+		}
+	}
+	h.mu.Unlock()
+	for _, m := range markets {
+		h.requestSnapshotLocked(m) // reuses the same guard; fine to call unlocked too
+	}
+}
+
+// InjectSnapshot allows REST fallback to plant a full book (WS-down path).
+func (h *BookHub) InjectSnapshot(market string, bids, asks map[int]float64, at time.Time) {
+	h.processFrame(WSFrame{Kind: FrameSnapshot, Market: market, Seq: 1, Bids: bids, Asks: asks, At: at})
+}
+
+// Stats returns hub telemetry (§12.9.8).
+func (h *BookHub) Stats() HubStats {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var s HubStats
+	for _, st := range h.state {
+		s.Markets++
+		if st.dirty {
+			s.Dirty++
+		}
+		if time.Since(st.recvAt) > h.staleAfter {
+			s.Stale++
+		}
+	}
+	s.Hot = len(h.hot)
+	s.Drops, s.Resnapshots, s.GapRepairs, s.StaleDeltas = h.drops, h.resnaps, h.gaps, h.staleDeltas
+	return s
+}

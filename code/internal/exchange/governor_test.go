@@ -62,6 +62,52 @@ func TestGovernorSqueezeLadderAndHysteresis(t *testing.T) {
 	}
 }
 
+// §12.10: recovery ramps DOWN one level at a time (reverse order) as headroom
+// improves, each release requiring 2 consecutive windows (hysteresis).
+func TestGovernorRecoveryRampReverseOrder(t *testing.T) {
+	g := NewGovernor(200, 100, 3, 1)
+	g.SetWindow(time.Millisecond)
+	now := time.Now()
+	capv := 600.0
+
+	// Settle at CHOKE.
+	g.setReadTokens(capv * 0.03)
+	now = now.Add(time.Millisecond)
+	if got := g.Evaluate(now); got != Choke {
+		t.Fatalf("start: got %s, want CHOKE", got)
+	}
+	// Improve to CONSTRAINED-range headroom: 1 window holds, 2nd releases.
+	g.setReadTokens(capv * 0.10)
+	now = now.Add(time.Millisecond)
+	if got := g.Evaluate(now); got != Choke {
+		t.Fatalf("ramp hold 1: got %s, want CHOKE", got)
+	}
+	now = now.Add(time.Millisecond)
+	if got := g.Evaluate(now); got != Constrained {
+		t.Fatalf("ramp to CONSTRAINED failed: got %s", got)
+	}
+	// ECONOMY.
+	g.setReadTokens(capv * 0.20)
+	now = now.Add(time.Millisecond)
+	if got := g.Evaluate(now); got != Constrained { // hold
+		t.Fatalf("ramp hold 2: got %s", got)
+	}
+	now = now.Add(time.Millisecond)
+	if got := g.Evaluate(now); got != Economy {
+		t.Fatalf("ramp to ECONOMY failed: got %s", got)
+	}
+	// NOMINAL.
+	g.setReadTokens(capv)
+	now = now.Add(time.Millisecond)
+	if got := g.Evaluate(now); got != Economy { // hold
+		t.Fatalf("ramp hold 3: got %s", got)
+	}
+	now = now.Add(time.Millisecond)
+	if got := g.Evaluate(now); got != Nominal {
+		t.Fatalf("ramp to NOMINAL failed: got %s", got)
+	}
+}
+
 func TestGovernorStarvedOnP0Saturation(t *testing.T) {
 	g := NewGovernor(200, 100, 3, 1)
 	g.SetWindow(time.Millisecond)

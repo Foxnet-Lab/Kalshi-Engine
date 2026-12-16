@@ -1,0 +1,67 @@
+// Package tui renders a lightweight operator status console from engine state
+// (M1-BUNDLE-SPEC §3.1 — minimal M1 console; a full multitab lipgloss console
+// is the M2c deliverable). Pure function: never writes, never blocks producers.
+package tui
+
+import (
+	"fmt"
+	"strings"
+)
+
+// Status is the M1 console view model (app fills it from bus events + stores).
+type Status struct {
+	RunID         string
+	WSState       string // connected | reconnecting | disconnected
+	BackoffMS     int64
+	Markets       int
+	Hot           int
+	Dirty         int
+	Stale         int
+	Drops         int64
+	Resnaps       int64
+	GapRepairs    int64
+	Choke         string // NOMINAL..STARVED
+	Starved       bool
+	SweepWandered int64
+	QPUFeed       string // "on: <path>" or "off"
+}
+
+// Render returns the ANSI status pane (single fixed-width block).
+func Render(s Status) string {
+	var b strings.Builder
+	b.WriteString("┌─ KALSHI ENGINE · M1 CONSOLE ─────────────────────────\n")
+	fmt.Fprintf(&b, "│ run=%s  ws=%s", s.RunID, stateColor(s.WSState))
+	if s.WSState == "reconnecting" && s.BackoffMS > 0 {
+		fmt.Fprintf(&b, " (backoff %dms)", s.BackoffMS)
+	}
+	b.WriteString("\n")
+	fmt.Fprintf(&b, "│ books: %d markets · hot=%d · dirty=%d · stale=%d\n", s.Markets, s.Hot, s.Dirty, s.Stale)
+	fmt.Fprintf(&b, "│ drops=%d · resnaps=%d · gap-repairs=%d · sweep-walked=%d\n",
+		s.Drops, s.Resnaps, s.GapRepairs, s.SweepWandered)
+	if s.Starved {
+		b.WriteString("│ ⚠ STARVED (I11): P0 demand exceeds tier budget — trading LOCKED\n")
+	} else {
+		fmt.Fprintf(&b, "│ governor choke level: %s\n", chokeColor(s.Choke))
+	}
+	fmt.Fprintf(&b, "│ qpu-feed: %s\n", s.QPUFeed)
+	b.WriteString("└─────────────────────────────────────────────────────")
+	return b.String()
+}
+
+func stateColor(s string) string {
+	switch s {
+	case "connected":
+		return "✅ " + s
+	case "reconnecting":
+		return "⚠ " + s
+	default:
+		return "⏸ " + s
+	}
+}
+
+func chokeColor(l string) string {
+	if l == "STARVED" {
+		return l + " 🔒"
+	}
+	return l
+}

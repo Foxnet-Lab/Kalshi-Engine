@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"kalshi-v2/internal/app"
 	"kalshi-v2/internal/audit"
 	"kalshi-v2/internal/exchange"
 	"kalshi-v2/internal/read"
@@ -29,12 +30,14 @@ func main() {
 		keyFile   = flag.String("key-file", os.Getenv("KALSHI_KEY_FILE"), "private-key PEM path (Ed25519 PKCS#8 or RSA)")
 		dryRun    = flag.Bool("dry-run", true, "I8: paper default; live requires --dry-run=false + --allow-real")
 		allowReal = flag.Bool("allow-real", false, "required (with --dry-run=false) for live")
+		allowDemo = flag.Bool("allow-demo", os.Getenv("KALSHI_ALLOW_DEMO") == "1", "permit the demo base in live mode (§18.5 gating table; KALSHI_ALLOW_DEMO=1 sets the default)")
 		auditDir  = flag.String("audit-dir", defaultHome()+"/.kalshi/logs/audit", "JSONL audit stream dir (§14)")
 		skipNet   = flag.Bool("no-net", false, "skip network boot checks (CI/offline): contract + costs are skipped, credentials not required")
 		qpuFeed   = flag.String("qpu-feed", "", "path to qpu_priors.json artifact (empty = QPU seam disabled; missing/invalid/expired logs a warning and runs 100% classically)")
 		qpuPoll   = flag.Duration("qpu-poll-interval", 30*time.Second, "QPU file poll interval (mtime/SHA-256 dedup)")
 		qpuLane   = flag.String("qpu-lane-mode", "shadow", "QPU lane mode: shadow (score in §8 calibration only) or active (participates in Decide if §8-unfrozen)")
 		tierFlag  = flag.String("tier", "basic", "fallback account tier (§18.6; live discovery wins when available)")
+		m1On      = flag.Bool("m1", false, "enable M1 runtime: book hub + persistent WS + sweeper + governor levers (needs --ws-url or a derivable base)")
 		wsProbe   = flag.Bool("ws-probe", true, "boot WS + user-ws handshake/subscribe probe (§12.1); WARN-only when offline/M1")
 		wsURL     = flag.String("ws-url", "", "override market-data WS URL (default: derived from --base per §12.1)")
 		userWSURL = flag.String("user-ws-url", "", "override user-ws URL (default: wss://user-ws.kalshi.com/...)")
@@ -49,6 +52,12 @@ func main() {
 	}
 	if !*dryRun && !*allowReal {
 		fmt.Fprintf(os.Stderr, "boot fail: live requires --dry-run=false AND --allow-real (§18.5 gating table)\n")
+		os.Exit(1)
+	}
+	// §18.5 gating table: live-on-demo needs the demo escape hatch too.
+	demoBase := strings.Contains(*base, "demo")
+	if !*dryRun && demoBase && !*allowDemo {
+		fmt.Fprintf(os.Stderr, "boot fail: live on a demo base requires --allow-demo (or KALSHI_ALLOW_DEMO=1) (§18.5)\n")
 		os.Exit(1)
 	}
 
@@ -168,6 +177,33 @@ func main() {
 	}
 
 	fmt.Println("M0 OK: types + audit bus + signed client boot-validate against the API.")
+
+	// M1 runtime (M1-BUNDLE-SPEC): book hub + persistent WS + sweeper + levers.
+	if *m1On {
+		mws, _, derr := exchange.DeriveWSURLs(*base)
+		if *wsURL != "" {
+			mws = *wsURL
+		}
+		if derr != nil && *wsURL == "" {
+			fmt.Printf("  m1: WARN cannot derive WS host: %v (set --ws-url)\n", derr)
+		} else {
+			rt, err := app.StartM1(ctx, bus, cl, cl.Governor(), app.M1Options{
+				MarketWS:        mws,
+				HotMax:          500,
+				SweepEvery:      60 * time.Second,
+				SweepMinDepth:   50,
+				StaleAfter:      5 * time.Second,
+				RecordEvery:     time.Second,
+				RecordMoveCents: 2,
+			})
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "  m1: %v\n", err)
+			} else {
+				fmt.Printf("  m1: book hub + ws (%s) + sweeper online (hot=%d) — run_id stays M0-verified\n",
+					mws, rt.Hub.Stats().Hot)
+			}
+		}
+	}
 }
 
 // validateBase enforces §18.3/§18.5: scheme http(s), host present, path EMPTY.

@@ -60,7 +60,7 @@ func TestDiscoverTierFromHeader(t *testing.T) {
 		_, _ = fmt.Fprint(w, `{}`)
 	})
 	// No tier field in costs; the header probe path needs a signed call first:
-	if _, _, err := c.get(context.Background(), "/trade-api/v2/markets", nil); err != nil {
+	if _, _, err := c.get(context.Background(), P0, "/trade-api/v2/markets", nil); err != nil {
 		t.Fatal(err)
 	}
 	tier, err := c.DiscoverTier(context.Background(), "basic")
