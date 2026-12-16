@@ -20,23 +20,25 @@ import (
 )
 
 // Tier describes a token tier's budgets (§12.3 read/write tokens per second,
-// burst in seconds: 3s of budget, except Basic Write = 1s).
+// burst in seconds: 3s of budget, except Basic Write = 1s) plus the dedicated
+// balance bucket's rate (1/s Basic/Advanced, 5/s higher tiers, no burst — §12.4).
 type Tier struct {
 	Name        string
 	Read        float64 // tokens/s
 	Write       float64 // tokens/s
 	ReadBurstS  float64 // seconds of budget in the read bucket
 	WriteBurstS float64 // seconds of budget in the write bucket
+	BalanceRate float64 // dedicated balance bucket, req/s (zero burst)
 }
 
 var tierTable = map[string]Tier{
-	"basic":    {Name: "basic", Read: 200, Write: 100, ReadBurstS: 3, WriteBurstS: 1},
-	"advanced": {Name: "advanced", Read: 300, Write: 300, ReadBurstS: 3, WriteBurstS: 3},
-	"expert":   {Name: "expert", Read: 600, Write: 600, ReadBurstS: 3, WriteBurstS: 3},
-	"premier":  {Name: "premier", Read: 1200, Write: 1200, ReadBurstS: 3, WriteBurstS: 3},
-	"paragon":  {Name: "paragon", Read: 2400, Write: 2400, ReadBurstS: 3, WriteBurstS: 3},
-	"prime":    {Name: "prime", Read: 4800, Write: 4800, ReadBurstS: 3, WriteBurstS: 3},
-	"prestige": {Name: "prestige", Read: 12000, Write: 9600, ReadBurstS: 3, WriteBurstS: 3},
+	"basic":    {Name: "basic", Read: 200, Write: 100, ReadBurstS: 3, WriteBurstS: 1, BalanceRate: 1},
+	"advanced": {Name: "advanced", Read: 300, Write: 300, ReadBurstS: 3, WriteBurstS: 3, BalanceRate: 1},
+	"expert":   {Name: "expert", Read: 600, Write: 600, ReadBurstS: 3, WriteBurstS: 3, BalanceRate: 5},
+	"premier":  {Name: "premier", Read: 1200, Write: 1200, ReadBurstS: 3, WriteBurstS: 3, BalanceRate: 5},
+	"paragon":  {Name: "paragon", Read: 2400, Write: 2400, ReadBurstS: 3, WriteBurstS: 3, BalanceRate: 5},
+	"prime":    {Name: "prime", Read: 4800, Write: 4800, ReadBurstS: 3, WriteBurstS: 3, BalanceRate: 5},
+	"prestige": {Name: "prestige", Read: 12000, Write: 9600, ReadBurstS: 3, WriteBurstS: 3, BalanceRate: 5},
 }
 
 // TierFromName resolves a tier name ("" => basic). Unknown names fall back to
@@ -54,7 +56,7 @@ func (c *Client) SetTier(tier Tier) {
 	if c.gov == nil {
 		return
 	}
-	c.gov.SetBudgets(tier.Read, tier.Write, tier.ReadBurstS, tier.WriteBurstS)
+	c.gov.SetBudgets(tier.Read, tier.Write, tier.ReadBurstS, tier.WriteBurstS, tier.BalanceRate)
 }
 
 // accountLimitsResp mirrors GET /account/limits (canonical tier source).

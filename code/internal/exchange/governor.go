@@ -158,9 +158,14 @@ func NewGovernor(readRefill, writeRefill, readBurstSecs, writeBurstSecs float64)
 func NewBasicGovernor() *Governor { return NewGovernor(200, 100, 3, 1) }
 
 // SetBudgets reconfigures buckets (tier discovery / --gov-* overrides, §18.6).
-func (g *Governor) SetBudgets(readRefill, writeRefill, readBurstSecs, writeBurstSecs float64) {
+// balanceRefill scales the dedicated balance bucket (1/s Basic/Advanced, 5/s
+// expert+ — §12.4); it is recreated with zero burst (capacity = refill).
+func (g *Governor) SetBudgets(readRefill, writeRefill, readBurstSecs, writeBurstSecs, balanceRefill float64) {
 	g.read = newBucket(readRefill, readBurstSecs)
 	g.write = newBucket(writeRefill, writeBurstSecs)
+	if balanceRefill > 0 {
+		g.balance = newBucket(balanceRefill, 1)
+	}
 }
 
 // SetLevers wires the app-side cadence controller (M1 sweep/books wiring).

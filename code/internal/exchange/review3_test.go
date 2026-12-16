@@ -154,6 +154,7 @@ func TestProbeWSRejectsErrorFrameAsNotConnected(t *testing.T) {
 
 // ---------- §1.6 dedicated balance bucket ----------
 
+// Basic/Advanced: 1/s zero-burst (existing behavior preserved).
 func TestGovernorBalanceBucketIsSeparateAndLimited(t *testing.T) {
 	g := NewGovernor(200, 100, 3, 1) // balance bucket: 1 tok/s, capacity 1 (zero burst)
 	ctx := context.Background()
@@ -170,5 +171,31 @@ func TestGovernorBalanceBucketIsSeparateAndLimited(t *testing.T) {
 	tok, capv, _ := g.Stats(false)
 	if tok != capv {
 		t.Fatalf("read bucket was charged by a balance call: tokens=%v cap=%v (must be independent, §1.6)", tok, capv)
+	}
+}
+
+// Expert+ tiers allow 5/s on the dedicated balance bucket; SetBudgets must
+// scale it (M1+ note): 5 immediate calls succeed, the 6th blocks (zero burst).
+func TestGovernorBalanceScalesWithTier(t *testing.T) {
+	_, prv, _ := ed25519.GenerateKey(rand.Reader)
+	c := &Client{priv: prv, hc: &http.Client{}, costs: map[string]int{}, defaultCost: 10, gov: NewBasicGovernor()}
+	expert, err := TierFromName("expert")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if expert.BalanceRate != 5 {
+		t.Fatalf("expert BalanceRate = %v, want 5", expert.BalanceRate)
+	}
+	c.SetTier(expert)
+	ctx := context.Background()
+	for i := 0; i < 5; i++ {
+		if _, err := c.gov.AcquireBalance(ctx, 1); err != nil {
+			t.Fatalf("balance acquire %d/%d: %v", i+1, 5, err)
+		}
+	}
+	cctx, cancel := context.WithTimeout(ctx, 60*time.Millisecond)
+	defer cancel()
+	if _, err := c.gov.AcquireBalance(cctx, 1); err == nil {
+		t.Fatal("6th balance call within the same second must block (zero burst, capacity 5)")
 	}
 }
