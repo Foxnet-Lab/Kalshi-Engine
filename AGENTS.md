@@ -1,0 +1,24 @@
+# AGENTS.md — Foxnet-Lab/Kalshi-Engine
+
+## Team & Loop Roles
+- **Executive (Human):** Sets priorities, approves architectural changes, and signs off on merges.
+- **Project Director (Orchestrator):** Triages audits against `BUILD-SPEC-V2.md`, writes unified Markdown implementation specs, grades diffs, and patches this file.
+- **Antigravity (Kalshi API Specialist):** Audits `Kalshi-Engine` against `xnet-admin-1/kalshi` for API bugs, spec drift, and underutilized endpoints/WS channels. Outputs findings using `docs/AUDIT-TEMPLATE.md`.
+- **OpenCode (Builder):** Implements approved specs on feature branches, runs verification checks, and opens diffs/PRs.
+
+## Normative Sources
+- `BUILD-SPEC-V2.md` (v2.6) is the source of truth for the four-plane architecture (Read, Decision, Write, Memory), invariants I1–I11, pure `Decide()` gate chain, token-budget governor (§12.10), and replay harness (§19.1).
+- `docs/CODE-M0.md` tracks scaffold status and remaining M0/M1 tasks.
+- `contracts/qpu_priors.schema.json` + `docs/QPU-ENHANCEMENT-SPEC.md` govern the offline QPU artifact-drop seam. Never couple runtime trading logic directly to Python/Qiskit; `code/` must fall back 100% classically if `artifacts/` is missing or stale.
+
+## Engineering Rules
+- **Minimalism & Safety:** Keep `code/` a static single-binary Go module (`kalshi-v2`). No root dependencies, no bloat, and zero destructive commands against live accounts or hardware.
+- **Contract Discipline:** Any change to an artifact schema in `contracts/` must keep Draft-07 validation passing in both Go and Python tests.
+- **Atomic Drops:** Runtime outputs written to `artifacts/` (gitignored) must use write-to-`*.tmp` then atomic rename.
+- **Verification Before Handoff:** Every code change must pass:
+  - `make test-go-race` (`go vet ./...` and `go test -race ./...` inside `code/`)
+  - `make test-qpu` (`pytest` inside `qpu-worker/` if QPU/contract files changed)
+  - `go run ./cmd/kalshi --no-net` boot smoke check
+
+## Self-Improvement Rule
+If an audit or PR review uncovers repeated drift, missing invariants, or a recurring test gap, propose a minimal diff to `AGENTS.md` alongside the fix.
