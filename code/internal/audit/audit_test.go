@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -107,6 +108,45 @@ func TestBusDurableBlocksAndLossyDrops(t *testing.T) {
 	case _ = <-lossy:
 	default:
 		t.Log("lossy second event dropped as expected (channel full)")
+	}
+}
+
+// M1-AUD-08: EvBookUpdate fans out to in-memory subscribers but NEVER reaches
+// the JSONL audit file; book.record is still persisted verbatim.
+func TestEvBookUpdateNotPersistedButDelivered(t *testing.T) {
+	dir := t.TempDir()
+	b, err := NewBus(dir, "r")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	sub := b.Subscribe(Lossy, 4)
+	if err := b.Publish(domain.Event{Type: domain.EvBookUpdate, Ticker: "KXT-1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Publish(domain.Event{Type: domain.EvBookRecord, Ticker: "KXT-1"}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case got := <-sub:
+		if got.Type != domain.EvBookUpdate {
+			t.Fatalf("subscriber got %s, want book.update", got.Type)
+		}
+	default:
+		t.Fatal("book.update not delivered in-memory")
+	}
+	// JSONL: exactly ONE line — the record; the update never persisted.
+	day := time.Now().UTC().Format("2006-01-02")
+	data, err := os.ReadFile(filepath.Join(dir, day+".jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(lines) != 1 {
+		t.Fatalf("JSONL lines = %d, want 1 (book.update must not persist): %s", len(lines), data)
+	}
+	if !strings.Contains(lines[0], `"type":"book.record"`) {
+		t.Fatalf("JSONL line = %s, want book.record", lines[0])
 	}
 }
 

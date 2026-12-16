@@ -118,6 +118,11 @@ func (b *Bus) Subscribe(kind SubKind, buf int) chan domain.Event {
 // backpressure (agents publish from their own goroutines; the durable consumer
 // — memory plane / copilot trail — must be reading continuously).
 // Consumer code must tolerate schema v bumps (skip unknown fields, log raw).
+//
+// EvBookUpdate (§12.9.4) is observability-only: it still fans out to in-memory
+// Lossy/Durable subscribers but NEVER hits the JSONL audit file (M1-AUD-08) —
+// the audit stream stays a replayable record of persisted state, not
+// high-frequency feed telemetry.
 func (b *Bus) Publish(ev domain.Event) error {
 	b.mu.Lock()
 	if b.closed {
@@ -132,6 +137,13 @@ func (b *Bus) Publish(ev domain.Event) error {
 	}
 	if ev.RunID == "" {
 		ev.RunID = b.runID
+	}
+	if ev.Type == domain.EvBookUpdate {
+		subs := make([]subscriber, len(b.subs))
+		copy(subs, b.subs)
+		b.mu.Unlock()
+		b.deliver(subs, ev)
+		return nil
 	}
 	if err := b.openDay(ev.TS); err != nil {
 		b.mu.Unlock()
@@ -157,6 +169,12 @@ func (b *Bus) Publish(ev domain.Event) error {
 	subs := make([]subscriber, len(b.subs))
 	copy(subs, b.subs)
 	b.mu.Unlock()
+	b.deliver(subs, ev)
+	return nil
+}
+
+// deliver fans one event out to subscribers (must be called without holding b.mu).
+func (b *Bus) deliver(subs []subscriber, ev domain.Event) {
 	for _, s := range subs {
 		if s.kind == Durable {
 			s.ch <- ev // synchronous; publisher blocks until a durable consumer takes it
@@ -167,7 +185,6 @@ func (b *Bus) Publish(ev domain.Event) error {
 		default: // lossy: drop, never block the bus
 		}
 	}
-	return nil
 }
 
 // Publishf is a convenience for agents: type + payload, zero-fill envelope fields.

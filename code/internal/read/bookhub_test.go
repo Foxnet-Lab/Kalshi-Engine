@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -422,6 +425,106 @@ func TestStreamGapDirtiesAllHotMarkets(t *testing.T) {
 	}
 	if len(hk.snapshots) != 3 {
 		t.Fatalf("snapshot repair requested %v, want the whole hot set once", hk.snapshots)
+	}
+}
+
+// waitRecord drains the record channel until a book.record with the wanted
+// sampler is seen (wantSampler "" = any record).
+func waitRecord(t *testing.T, ch chan domain.Event, wantSampler string) domain.BookRecordPayload {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		select {
+		case ev := <-ch:
+			if ev.Type != domain.EvBookRecord {
+				continue
+			}
+			p, ok := ev.Payload.(domain.BookRecordPayload)
+			if !ok {
+				continue
+			}
+			if wantSampler == "" || p.Sampler == wantSampler {
+				return p
+			}
+		default:
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	t.Fatalf("no book.record with sampler %q observed", wantSampler)
+	return domain.BookRecordPayload{}
+}
+
+// M1-AUD-08: the `move` sampler compares against the last RECORDED bid/ask — a
+// Latest()/CaptureBook compile in between must not mask a real move — and
+// coalesced emits carry Seq > 0 with EvBookUpdate reaching subscribers without
+// any book.update line in the JSONL audit file.
+func TestMoveBaselineSurvivesLatestAndUpdateNotAudited(t *testing.T) {
+	dir := t.TempDir()
+	bus, _ := audit.NewBus(dir, "t")
+	defer func() { _ = bus.Close() }()
+	upd := bus.Subscribe(audit.Lossy, 256)
+	rec := bus.Subscribe(audit.Lossy, 256)
+
+	h := NewBookHub(bus, 16, 20*time.Millisecond, 5*time.Second, 2, 100, nil, nil) // move >= 2c
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	h.Start(ctx) // coalescer/sampler tick = 150ms
+
+	h.AddMarkets([]string{"KXT-1"})
+	h.processFrame(snap("KXT-1", 1, map[float64]float64{0.50: 5}, map[float64]float64{0.60: 5}))
+
+	// First record (periodic) establishes the 0.50 record baseline.
+	first := waitRecord(t, rec, "")
+	if first.Seq <= 0 {
+		t.Fatalf("first record Seq = %d, want > 0", first.Seq)
+	}
+
+	// +3c delta, then Latest() runs in between — the compile must NOT mask the
+	// move (baseline is the last RECORD, not the last compile).
+	h.processFrame(delta("KXT-1", 2, LevelChanges{Set: map[int]float64{px(0.53): 5}}, LevelChanges{}))
+	if _, ok := h.Latest("KXT-1"); !ok {
+		t.Fatal("Latest() failed after delta")
+	}
+
+	// Next sampler tick: move fires vs the 0.50 record baseline, Seq > 0.
+	mv := waitRecord(t, rec, "move")
+	if mv.Seq <= 0 {
+		t.Fatalf("move record Seq = %d, want > 0", mv.Seq)
+	}
+	if mv.YesBid == nil || math.Abs(*mv.YesBid-0.53) > 1e-6 {
+		t.Fatalf("move record bid = %v, want 0.53", mv.YesBid)
+	}
+
+	// EvBookUpdate reached in-memory subscribers...
+	seenUpd := false
+	deadline := time.Now().Add(1 * time.Second)
+	for time.Now().Before(deadline) && !seenUpd {
+		select {
+		case ev := <-upd:
+			if ev.Type == domain.EvBookUpdate {
+				if up, ok := ev.Payload.(domain.BookUpdatePayload); ok && up.Seq > 0 {
+					seenUpd = true
+				}
+			}
+		default:
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	if !seenUpd {
+		t.Fatal("EvBookUpdate not delivered to in-memory subscribers")
+	}
+
+	// ...but the JSONL audit file holds book.record lines and NO book.update.
+	day := time.Now().UTC().Format("2006-01-02")
+	data, err := os.ReadFile(filepath.Join(dir, day+".jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `"type":"book.record"`) {
+		t.Fatalf("audit JSONL missing book.record persistence: %s", data)
+	}
+	if strings.Contains(string(data), `"type":"book.update"`) {
+		t.Fatalf("audit JSONL contains a non-audited book.update line: %s", data)
 	}
 }
 

@@ -189,44 +189,49 @@ func (w *WSClient) UpdateSubscription(add, remove []string) {
 	}
 }
 
-// applyHotDelta routes a hot-set diff based on subscription state (no mu held):
-//   - !subReq: atomic claim + initial orderbook_delta subscribe (once),
-//   - subReq && sid == 0: queue the diff for flush on the subscribed ack,
+// applyHotDelta routes a hot-set diff based on subscription state. The
+// (w.subReq, w.sid) check and any state transition happen under ONE w.mu.Lock()
+// section — no split-lock TOCTOU (M1-AUD-07):
+//   - !subReq: empty-hot guard (never send an empty orderbook_delta subscribe —
+//     Kalshi answers error code 2 and wedges w.subReq=true) + atomic subReq
+//     claim; exactly one caller sends the initial subscribe,
+//   - subReq && sid == 0: append the diff to pendingAdd/pendingRemove under the
+//     SAME lock so no item can miss the `subscribed` ack flush,
 //   - subReq && sid > 0: send add/delete_markets now.
 func (w *WSClient) applyHotDelta(conn *websocket.Conn, add, remove []string) {
 	w.mu.Lock()
-	subReq, sid := w.subReq, w.sid
-	w.mu.Unlock()
 	switch {
-	case subReq && sid > 0:
+	case w.subReq && w.sid > 0:
+		w.mu.Unlock()
 		if len(remove) > 0 {
 			w.write(conn, w.updateCmd("delete_markets", remove))
 		}
 		if len(add) > 0 {
 			w.write(conn, w.updateCmd("add_markets", add))
-		}
-		if len(add) > 0 {
 			go w.requestSnapshotsFor(add)
 		}
-	case subReq:
-		w.queueDiff(add, remove) // pre-ack: flushed on `subscribed` ack
+		return
+	case w.subReq:
+		// Pre-ack: queue under the same lock — flushed on the subscribed ack.
+		w.pendingAdd = appendUniq(w.pendingAdd, add)
+		w.pendingRemove = appendUniq(w.pendingRemove, remove)
+		w.mu.Unlock()
+		return
 	default:
-		// Atomic subReq claim: exactly one caller sends the subscribe.
-		w.mu.Lock()
+		// !subReq. Empty-hot guard: never subscribe with no tickers (error
+		// code 2 wedge); the first non-empty update subscribes cleanly.
+		if len(w.hot) == 0 {
+			w.mu.Unlock()
+			return
+		}
+		// Atomic claim + snapshot of the hot set under this same lock.
 		w.subReq = true
-		w.subscribed = false
+		w.subscribed = false // await the `subscribed` ack + sid
 		hot := append([]string(nil), w.hot...)
 		w.mu.Unlock()
 		w.write(conn, orderbookSubscribeMsg(w.nextSubID(), hot, w.cfg.UpdateIntervalMS))
 		w.requestSnapshotsFor(hot)
 	}
-}
-
-func (w *WSClient) queueDiff(add, remove []string) {
-	w.mu.Lock()
-	w.pendingAdd = appendUniq(w.pendingAdd, add)
-	w.pendingRemove = appendUniq(w.pendingRemove, remove)
-	w.mu.Unlock()
 }
 
 // flushPendingDiffs sends queued pre-ack add/delete_markets once the sid lands
@@ -256,15 +261,19 @@ func (w *WSClient) requestSnapshotsFor(markets []string) {
 	if conn == nil {
 		return
 	}
-	if w.currentSID() <= 0 {
+	// Read sid and queue under ONE lock (M1-AUD-07): a split check-then-append
+	// could let a concurrent `subscribed` ack drain pendingSnap between the two,
+	// stranding this request after the ack flush window.
+	w.mu.Lock()
+	if w.sid <= 0 {
 		// Pre-ack guard (M1-HOTFIX-2 §2): an update_subscription without a
 		// server-assigned sid triggers error code 12. Queue the request and
 		// flush it once the `subscribed` ack lands (snapshot-first preserved).
-		w.mu.Lock()
 		w.pendingSnap = appendUniq(w.pendingSnap, markets)
 		w.mu.Unlock()
 		return
 	}
+	w.mu.Unlock()
 	w.write(conn, w.updateCmd("get_snapshot", markets))
 }
 
@@ -388,20 +397,13 @@ func (w *WSClient) dial(ctx context.Context) (*websocket.Conn, error) {
 	return conn, nil
 }
 
-// resubscribe: on connect/reconnect, subscribe orderbook_delta only once the
-// hot set is non-empty (never "market_tickers": null), then request snapshots.
-// A fresh `subscribed` ack + sid is required before deltas are trusted.
+// resubscribe: on connect/reconnect, (re)subscribe orderbook_delta for the
+// current hot set. Delegates to applyHotDelta, which owns the empty-hot guard
+// (never an empty "market_tickers" subscribe — error code 2) and claims subReq
+// atomically under one lock (M1-AUD-07); a fresh `subscribed` ack + sid is
+// required before deltas are trusted.
 func (w *WSClient) resubscribe(conn *websocket.Conn) {
-	hot := w.snapshotHotSet()
-	if len(hot) == 0 {
-		return // empty boot — SetHotSet will subscribe when tickers arrive
-	}
-	w.write(conn, orderbookSubscribeMsg(w.nextSubID(), hot, w.cfg.UpdateIntervalMS))
-	w.mu.Lock()
-	w.subReq = true
-	w.subscribed = false
-	w.mu.Unlock()
-	w.requestSnapshotsFor(hot)
+	w.applyHotDelta(conn, nil, nil)
 }
 
 // readPump reads frames and feeds the hub's bounded ingest. Returns false to
@@ -439,14 +441,8 @@ func (w *WSClient) readPump(ctx context.Context, conn *websocket.Conn) bool {
 			w.mu.Unlock()
 			w.hub.ResetStreamSeq()
 			w.state("unsubscribed", "", 0)
-			hot := w.snapshotHotSet()
-			if len(hot) > 0 {
-				w.write(conn, orderbookSubscribeMsg(w.nextSubID(), hot, w.cfg.UpdateIntervalMS))
-				w.mu.Lock()
-				w.subReq = true
-				w.mu.Unlock()
-				w.requestSnapshotsFor(hot)
-			}
+			// Re-arm through the shared path: empty-hot safe, atomic claim.
+			w.applyHotDelta(conn, nil, nil)
 			continue
 		}
 		// Capture the server-assigned sid from the `subscribed` ack.

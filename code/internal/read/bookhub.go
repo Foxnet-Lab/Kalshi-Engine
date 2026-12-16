@@ -104,8 +104,12 @@ type marketState struct {
 	bookSeq    int64
 	changed    bool
 	lastRec    time.Time
-	recvAt     time.Time
-	at         time.Time
+	lastRecBid *float64 // last RECORDED bid/ask baselines — updated only when a
+	lastRecAsk *float64 // book.record is emitted (incl. CaptureBook), so `move`
+	//                       compares against records, not the last compile
+	//                       (M1-AUD-08).
+	recvAt time.Time
+	at     time.Time
 }
 
 // NewBookHub builds the hub. onReqSnapshot is invoked when a market is marked
@@ -350,15 +354,15 @@ func (h *BookHub) CaptureBook(ticker, correlationID string) (domain.Book, bool) 
 	book := st.book
 	rec := bookRecordFor(st, "forced", correlationID)
 	tk := st.ticker
+	recordBaseline(st) // capture baseline too — CaptureBook IS a record (M1-AUD-08)
 	h.mu.Unlock()
 	h.emitRecord(rec, tk)
 	return book, true
 }
 
-// bookRecordFor renders a book.record payload for audit + memory (I7).
-// B4 invariant (M1-HOTFIX-3 §5): a nil YesBid/NoBid stays nil — NEVER converted
-// to a real 0¢ level (null in JSON, indistinguishable-round-trip preserved).
-func bookRecordFor(st *marketState, sampler, corr string) domain.BookRecordPayload {
+// bookUpdateFor renders the observability book.update payload (NOT audited —
+// M1-AUD-08: EvBookUpdate never hits the JSONL audit stream).
+func bookUpdateFor(st *marketState) domain.BookUpdatePayload {
 	var yb, nb *float64
 	if st.book.YesBid != nil {
 		v := *st.book.YesBid
@@ -368,24 +372,67 @@ func bookRecordFor(st *marketState, sampler, corr string) domain.BookRecordPaylo
 		v := *st.book.NoBid
 		nb = &v
 	}
+	return domain.BookUpdatePayload{
+		Seq:    st.book.Seq,
+		YesBid: yb,
+		NoBid:  nb,
+		YesAsk: st.book.YesAsk,
+		NoAsk:  st.book.NoAsk,
+		Mid:    (pbOr(yb) + st.book.YesAsk) / 2,
+		Spread: st.book.YesAsk - pbOr(yb),
+		Depth:  st.book.YesSize,
+		Stale:  st.dirty,
+	}
+}
+
+// bookRecordFor renders a book.record payload for audit + memory (I7).
+// B4 invariant (M1-HOTFIX-3 §5): a nil YesBid/NoBid stays nil — NEVER converted
+// to a real 0¢ level (null in JSON, indistinguishable-round-trip preserved).
+func bookRecordFor(st *marketState, sampler, corr string) domain.BookRecordPayload {
 	rec := domain.BookRecordPayload{
-		BookUpdatePayload: domain.BookUpdatePayload{
-			Seq:    st.book.Seq,
-			YesBid: yb,
-			NoBid:  nb,
-			YesAsk: st.book.YesAsk,
-			NoAsk:  st.book.NoAsk,
-			Mid:    (pbOr(yb) + st.book.YesAsk) / 2,
-			Spread: st.book.YesAsk - pbOr(yb),
-			Depth:  st.book.YesSize,
-			Stale:  st.dirty,
-		},
-		Sampler: sampler,
+		BookUpdatePayload: bookUpdateFor(st),
+		Sampler:           sampler,
 	}
 	if corr != "" {
 		rec.CorrelationID = corr
 	}
 	return rec
+}
+
+// recordBaseline stores the last RECORDED (emitted) bid/ask on the market so a
+// `move` sampler compares against records — even when Latest()/CaptureBook
+// recompiled st.book in between (M1-AUD-08).
+func recordBaseline(st *marketState) {
+	st.lastRecBid = copyP(st.book.YesBid)
+	if st.book.YesAsk > 0 {
+		v := st.book.YesAsk
+		st.lastRecAsk = &v
+	} else {
+		st.lastRecAsk = nil
+	}
+}
+
+// moveFromBaseline reports whether the compiled book moved >= moveCents/100
+// from the last RECORDED bid or ask (either side; M1-AUD-08).
+func moveFromBaseline(st *marketState, moveCents float64) bool {
+	thr := moveCents / 100.0
+	if st.book.YesBid != nil && st.lastRecBid != nil &&
+		math.Abs(*st.book.YesBid-*st.lastRecBid) >= thr {
+		return true
+	}
+	if st.book.YesAsk > 0 && st.lastRecAsk != nil &&
+		math.Abs(st.book.YesAsk-*st.lastRecAsk) >= thr {
+		return true
+	}
+	return false
+}
+
+func copyP(p *float64) *float64 {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
 }
 
 func pbOr(p *float64) float64 {
@@ -567,11 +614,14 @@ func (h *BookHub) Stats() HubStats {
 
 // emitCoalesced publishes coalesced book.update (observability, NOT audited)
 // and the hub-owned book.record sampler (`periodic` on the record interval,
-// `move` on >= recordMoveCents) for every changed, known market (M1-AUD-05).
+// `move` on a recorded-bid/ask move >= recordMoveCents — M1-AUD-08) for every
+// changed, known market. Each coalesced emit bumps the monotonic BookSeq so
+// records/updates always carry Seq > 0.
 func (h *BookHub) emitCoalesced(now time.Time) {
 	type out struct {
 		tk  string
-		rec domain.BookRecordPayload
+		upd domain.BookUpdatePayload
+		rec *domain.BookRecordPayload
 	}
 	var pending []out
 	h.mu.Lock()
@@ -581,10 +631,9 @@ func (h *BookHub) emitCoalesced(now time.Time) {
 			continue
 		}
 		st.changed = false
-		prevBid := pbOr(st.book.YesBid)
+		st.bookSeq++ // monotonic seq on every coalesced emit (Seq > 0)
 		st.compile(now)
-		moved := prevBid > 0 && st.book.YesBid != nil &&
-			math.Abs(*st.book.YesBid-prevBid) >= h.recordMoveCents/100.0
+		moved := moveFromBaseline(st, h.recordMoveCents)
 		sampler := ""
 		switch {
 		case moved:
@@ -594,16 +643,25 @@ func (h *BookHub) emitCoalesced(now time.Time) {
 		case st.lastRec.IsZero():
 			sampler = "periodic"
 		}
+		var rec *domain.BookRecordPayload
 		if sampler != "" {
 			st.lastRec = now
-			pending = append(pending, out{m, bookRecordFor(st, sampler, "")})
+			r := bookRecordFor(st, sampler, "")
+			rec = &r
+			recordBaseline(st) // baseline tracks the last RECORD, not compile
 		}
+		pending = append(pending, out{m, bookUpdateFor(st), rec})
 	}
 	h.mu.Unlock()
 	if h.bus == nil {
 		return
 	}
 	for _, p := range pending {
-		_ = h.bus.Publish(domain.Event{V: 1, Type: domain.EvBookRecord, Ticker: p.tk, Payload: p.rec})
+		// book.update reaches in-memory subscribers only — the audit bus never
+		// persists EvBookUpdate (M1-AUD-08).
+		_ = h.bus.Publish(domain.Event{V: 1, Type: domain.EvBookUpdate, Ticker: p.tk, Payload: p.upd})
+		if p.rec != nil {
+			_ = h.bus.Publish(domain.Event{V: 1, Type: domain.EvBookRecord, Ticker: p.tk, Payload: *p.rec})
+		}
 	}
 }
