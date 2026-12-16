@@ -6,6 +6,18 @@ package research
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -13,6 +25,7 @@ import (
 
 	"kalshi-v2/internal/audit"
 	"kalshi-v2/internal/domain"
+	"kalshi-v2/internal/exchange"
 )
 
 type fakeFetcher struct {
@@ -75,6 +88,215 @@ func TestFeedObservationEventAndContextInjection(t *testing.T) {
 	}
 	if !seen {
 		t.Fatal("EvFeedObs not delivered")
+	}
+}
+
+// M2-AUD-01: parseFeedObs decodes the EXACT openapi.yaml live_data envelopes.
+func TestParseFeedObsLiveEnvelopes(t *testing.T) {
+	cases := []struct {
+		kind  string
+		body  string
+		key   string
+		value float64
+		text  string
+	}{
+		{
+			// GetWeatherIndexResponse: latest non-`incomplete` timeseries point.
+			kind: "kalshi.weather",
+			body: `{"city":"miami","units":"fahrenheit","config_version":"miami-temperature-v1.0","timeseries":[
+				{"t":1736000000000,"status":"incomplete","contributors":2},
+				{"t":1736000060000,"v":74.23,"status":"normal","contributors":5},
+				{"t":1736000120000,"v":74.25,"status":"degraded","contributors":4}]}`,
+			key: "temperature_f", value: 74.25,
+		},
+		{
+			// One point with v absent (incomplete) -> no complete point.
+			kind: "kalshi.weather",
+			body: `{"city":"miami","units":"fahrenheit","timeseries":[{"t":1,"status":"incomplete"}]}`,
+			key:  "temperature_f", value: 0,
+		},
+		{
+			// GetWeatherIndexCalibrationsResponse: tail calibration entry.
+			kind: "kalshi.weather.calibrations",
+			body: `{"city":"miami","units":"celsius","calibrations":[
+				{"config_version":"miami-temperature-v1.0","effective_at_ms":1735000000000,"city_reference_c":25.1,"stations":[]},
+				{"config_version":"miami-temperature-v1.0-cal-20260831","effective_at_ms":1736000000000,"city_reference_c":24.8,"stations":[]}]}`,
+			key: "city_reference_c", value: 24.8,
+		},
+		{
+			// GetEventLiveDataResponse: nested live_data.details.
+			kind: "kalshi.events",
+			body: `{"live_data":{"type":"crypto.price","details":{"price":99123.45,"status":"live"},"is_historical":false}}`,
+			key:  "price", value: 99123.45,
+		},
+		{
+			// GetGameStatsResponse with pbp.periods.
+			kind: "kalshi.milestone",
+			body: `{"pbp":{"periods":[{"events":[{"play":"TD"}]},{"events":[]}]}}`,
+			key:  "pbp_periods", value: 2,
+		},
+		{
+			// GetGameStatsResponse EMPTY object ({} with pbp omitted) — clean.
+			kind: "kalshi.milestone",
+			body: `{}`,
+			key:  "pbp", value: 0,
+		},
+		{
+			// GetLiveDatasResponse: live_datas[], {} details entries skipped.
+			kind: "kalshi.live_data.batch",
+			body: `{"live_datas":[
+				{"type":"football.game","details":{"score":17},"milestone_id":"m1"},
+				{"type":"football.game","details":{},"milestone_id":"m2"}]}`,
+			key: "milestone:m1", value: 17,
+		},
+		{
+			// GetEventForecastPercentilesHistoryResponse: tail p50.
+			kind: "kalshi.events.forecast",
+			body: `{"forecast_history":[{"event_ticker":"KX-1","end_period_ts":1736000000,"period_interval":60,
+				"percentile_points":[{"percentile":5000,"raw_numerical_forecast":75.5,"numerical_forecast":75.5,"formatted_forecast":"75.5F"}]}]}`,
+			key: "p50", value: 75.5,
+		},
+	}
+	for i, tc := range cases {
+		spec := FeedSpec{ID: "f" + itoa(i), Kind: tc.kind}
+		obs := parseFeedObs(spec, []byte(tc.body))
+		if len(obs) == 0 {
+			t.Fatalf("case %d (%s): no observations", i, tc.kind)
+		}
+		got := obs[0]
+		if got.Key != tc.key || math.Abs(got.Value-tc.value) > 1e-9 {
+			t.Fatalf("case %d (%s): obs = %+v, want key=%s value=%v", i, tc.kind, got, tc.key, tc.value)
+		}
+	}
+}
+
+func itoa(n int) string { return fmt.Sprintf("%d", n) }
+
+// M2-AUD-01: a feed with NO active live target is SKIPPED — never stale, never
+// an error streak, never a banner; the literal "{...}" path is never requested.
+func TestFeedNoActiveTargetSkipped(t *testing.T) {
+	bus := mustBus(t)
+	sub := bus.Subscribe(audit.Lossy, 64)
+	reg := NewFeedRegistry(bus, &fakeFetcher{err: ErrNoTarget},
+		[]FeedSpec{{ID: "sports.game_stats", Kind: "kalshi.milestone", IntervalS: 60, Path: "/trade-api/v2/live_data/milestone/{milestone_id}/game_stats"}})
+	if err := reg.Refresh(context.Background(), "sports.game_stats"); err != nil {
+		t.Fatalf("skip must not surface an error: %v", err)
+	}
+	if reg.Stale("sports.game_stats") {
+		t.Fatal("skipped feed reported stale (no target is not a stall)")
+	}
+	if obs := reg.Latest("sports.game_stats"); len(obs) != 0 {
+		t.Fatalf("skipped feed served observations: %+v", obs)
+	}
+	select {
+	case ev := <-sub:
+		t.Fatalf("skipped feed emitted a banner: %+v", ev)
+	default:
+	}
+	st := reg.Stats()
+	if len(st) == 0 || !st[0].Skipped || st[0].Stale {
+		t.Fatalf("stats wrong for skipped feed: %+v", st)
+	}
+}
+
+// M2-AUD-01: the KalshiFeedClient appends last_sec=600 on weather, and skips a
+// literal placeholder path when nothing resolves.
+func TestKalshiFeedClientWeatherLastSecAndPathSkip(t *testing.T) {
+	var gotPath string
+	var gotQuery url.Values
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotQuery = r.URL.Query()
+		_, _ = fmt.Fprint(w, `{"city":"miami","units":"fahrenheit","timeseries":[{"t":1,"v":74.2,"status":"normal"}]}`)
+	}))
+	t.Cleanup(srv.Close)
+
+	cl := feedTestClient(t, srv.URL)
+	resolve := func(spec FeedSpec) (string, url.Values, bool) {
+		switch spec.ID {
+		case "weather.venue":
+			return "/trade-api/v2/live_data/weather/miami", nil, true
+		case "unresolvable":
+			return "", nil, false
+		}
+		return spec.Path, nil, true
+	}
+	fc := NewKalshiFeedClient(cl, resolve)
+
+	obs, err := fc.Fetch(context.Background(), FeedSpec{ID: "weather.venue", Kind: "kalshi.weather", Path: "/trade-api/v2/live_data/weather/{city}"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotPath != "/trade-api/v2/live_data/weather/miami" {
+		t.Fatalf("path = %q, want resolved city path", gotPath)
+	}
+	if gotQuery.Get("last_sec") != "600" {
+		t.Fatalf("weather query missing last_sec=600: %v", gotQuery)
+	}
+	if len(obs) != 1 || obs[0].Value != 74.2 {
+		t.Fatalf("weather obs = %+v", obs)
+	}
+
+	// No resolver -> literal placeholder refusenik.
+	noRes := NewKalshiFeedClient(cl, nil)
+	if _, err := noRes.Fetch(context.Background(), FeedSpec{ID: "sports.game_stats", Kind: "kalshi.milestone", Path: "/trade-api/v2/live_data/milestone/{milestone_id}/game_stats"}); !errors.Is(err, ErrNoTarget) {
+		t.Fatalf("literal placeholder path not refused: %v", err)
+	}
+	// Resolver reports no active target -> skip.
+	if _, err := fc.Fetch(context.Background(), FeedSpec{ID: "unresolvable", Path: "/x"}); !errors.Is(err, ErrNoTarget) {
+		t.Fatalf("no-target feed not skipped: %v", err)
+	}
+}
+
+// feedTestClient builds a signing exchange client pointed at a local server.
+func feedTestClient(t *testing.T, base string) *exchange.Client {
+	t.Helper()
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(t.TempDir(), "k.pem")
+	if err := os.WriteFile(p, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cl, err := exchange.New(exchange.Config{BaseURL: base, KeyID: "k", KeyFile: p})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cl
+}
+
+// M2-AUD-04: Refresh publishes EvFeedObs on success (I7 + the FEEDS pane).
+func TestRefreshPublishesFeedObservations(t *testing.T) {
+	bus := mustBus(t)
+	sub := bus.Subscribe(audit.Lossy, 64)
+	faker := &fakeFetcher{obs: []domain.FeedObservationPayload{
+		{FeedID: "weather.venue", Key: "temperature_f", Value: 84, Source: "kalshi"},
+	}}
+	reg := NewFeedRegistry(bus, faker, []FeedSpec{{ID: "weather.venue", Kind: "kalshi.weather", IntervalS: 1, Path: "/x"}})
+	if err := reg.Refresh(context.Background(), "weather.venue"); err != nil {
+		t.Fatal(err)
+	}
+	seen := false
+	deadline := time.Now().Add(200 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		select {
+		case ev := <-sub:
+			if ev.Type == domain.EvFeedObs {
+				if pl, ok := ev.Payload.(domain.FeedObservationPayload); ok && pl.FeedID == "weather.venue" && pl.Value == 84 {
+					seen = true
+				}
+			}
+		default:
+			time.Sleep(2 * time.Millisecond)
+		}
+	}
+	if !seen {
+		t.Fatal("Refresh did not publish EvFeedObs")
 	}
 }
 

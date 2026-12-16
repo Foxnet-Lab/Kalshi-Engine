@@ -90,12 +90,15 @@ func (r *Registry) Merge(domains map[string]config.DomainCfg) *Registry {
 
 // Spec classifies a market to its §16 domain (heuristic over category/ticker —
 // documented in-line; Kalshi category strings are stable-ish, e.g.
-// "KalshiWeather", "Sports-NFL", "Politics").
+// "KalshiWeather", "Sports-NFL", "Politics"). M2-AUD-02: the `kxd` ticker
+// prefix is NOT a deterministic marker — KXDJIA (Dow Jones) / KXDEBT (debt)
+// are index markets, not arithmetic-rule markets — so only explicit
+// math/deterministic markers route to the rule solver.
 func (r *Registry) Spec(market domain.Market) DomainSpec {
-	c := strings.ToLower(market.Category + " " + market.Ticker)
+	c := strings.ToLower(market.Category + " " + market.Ticker + " " + market.Rules)
 	switch {
-	case strings.Contains(c, "deterministic") || strings.Contains(c, "kxd") ||
-		strings.Contains(c, "kmath") || strings.Contains(c, "math"):
+	case strings.Contains(c, "deterministic") || strings.Contains(c, "kmath") ||
+		strings.Contains(c, "math") || strings.Contains(c, "1+1") || strings.Contains(c, "2+2"):
 		return r.specs["deterministic"]
 	case strings.Contains(c, "weather"):
 		return r.specs["weather"]
@@ -194,8 +197,9 @@ func buildContext(market domain.Market, book domain.Book, dom DomainSpec, feeds 
 // the same bundle always renders the same prompt, so PromptHash is deterministic).
 func renderPrompt(c Context) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "Market %s (domain=%s)\nstatus=%s close=%s\n",
-		c.Market.Ticker, c.Domain.Name, c.Market.Status, c.Market.CloseAt.UTC().Format(time.RFC3339))
+	fmt.Fprintf(&b, "Market %s (domain=%s)\ntitle=%s\nstatus=%s close=%s rules=%s\n",
+		c.Market.Ticker, c.Domain.Name, c.Market.Title, c.Market.Status,
+		c.Market.CloseAt.UTC().Format(time.RFC3339), c.Market.Rules)
 	if c.Book.YesBid != nil {
 		fmt.Fprintf(&b, "book yes_bid=%.2f yes_ask=%.2f depth=%.0f\n", *c.Book.YesBid, c.Book.YesAsk, c.Book.YesSize)
 	} else {

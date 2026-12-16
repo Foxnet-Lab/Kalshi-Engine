@@ -19,6 +19,7 @@ type Market struct {
 	Category string
 	Status   string
 	CloseAt  time.Time
+	Title    string // event/market title (research context, §16)
 	Rules    string
 	Strike   float64
 

@@ -68,26 +68,32 @@ func TestUnderwriterVetoesDoNotConsumeBudget(t *testing.T) {
 		t.Fatalf("veto metrics wrong: %v", v)
 	}
 
-	// An approved placement consumes exactly one.
+	// An approved placement does NOT consume budget during advisory scans (I4,
+	// M2-AUD-03) — only CommitPlacement does.
 	plan, err = uw.Underwrite(ctx, uwMarket("KXE"), liquidBook(), goodEst(), "")
 	if err != nil || !plan.Approved {
 		t.Fatalf("approved plan: %+v err=%v", plan, err)
 	}
+	if got := uw.HourlyUsed(); got != 0 {
+		t.Fatalf("hourly used = %d after advisory approval — scans must not consume (I4)", got)
+	}
+	if !uw.CommitPlacement() {
+		t.Fatal("CommitPlacement rejected a placement within budget")
+	}
 	if got := uw.HourlyUsed(); got != 1 {
-		t.Fatalf("hourly used = %d, want 1 after one approval", got)
+		t.Fatalf("hourly used = %d, want 1 after one committed placement", got)
 	}
 }
 
 // I4/§18.3: the approved-placement budget persists across restarts and, once
-// exhausted, blocks approvals without ever touching the veto taxonomy.
+// exhausted, blocks placements without ever touching the veto taxonomy.
 func TestUnderwriterBudgetPersistsAcrossRestart(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "uw.json")
 	bus := mustBus(t)
 	uw1 := NewUnderwriter(UnderwriterOptions{Bus: bus, HourlyBudget: 5, BudgetFile: file, MinDepth: 10})
-	ctx := context.Background()
-	for _, tk := range []string{"KX1", "KX2", "KX3", "KX4", "KX5"} {
-		if plan, err := uw1.Underwrite(ctx, uwMarket(tk), liquidBook(), goodEst(), ""); err != nil || !plan.Approved {
-			t.Fatalf("approval %s failed: %+v err=%v", tk, plan, err)
+	for i := 0; i < 5; i++ {
+		if !uw1.CommitPlacement() {
+			t.Fatalf("CommitPlacement %d rejected within budget", i)
 		}
 	}
 	if got := uw1.HourlyUsed(); got != 5 {
@@ -99,7 +105,11 @@ func TestUnderwriterBudgetPersistsAcrossRestart(t *testing.T) {
 	if got := uw2.HourlyUsed(); got != 5 {
 		t.Fatalf("persisted hourly used = %d, want 5 after restart", got)
 	}
-	plan, err := uw2.Underwrite(ctx, uwMarket("KX6"), liquidBook(), goodEst(), "")
+	if uw2.CommitPlacement() {
+		t.Fatal("CommitPlacement accepted a 6th placement past the cap")
+	}
+	// The advisory still reflects budget exhaustion without consuming anything.
+	plan, err := uw2.Underwrite(context.Background(), uwMarket("KX6"), liquidBook(), goodEst(), "")
 	if err != nil {
 		t.Fatal(err)
 	}

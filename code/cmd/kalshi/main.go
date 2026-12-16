@@ -16,7 +16,9 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"sort"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -231,6 +233,28 @@ func main() {
 		}
 		runCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
+		// M2 board: /events?status=open walk (REAL close_time/status/rules) +
+		// live-data target resolver (M2-AUD-01/02). Built BEFORE StartM1 so the
+		// P3 levers can own the research plane cadence.
+		var (
+			bd         *board
+			researchPl *research.Plane
+		)
+		if *m2On {
+			bd = newBoard(cl)
+			researchPl = research.NewPlane(research.PlaneOptions{
+				Bus:        bus,
+				Conf:       cfg,
+				HTTPClient: cl,
+				BudgetFile: "",
+			})
+			// Live /live_data/* target resolution (feeds skip when no active
+			// target — never literal "{...}" paths). config.feeds overrides were
+			// already merged by NewPlane.
+			fc := research.NewKalshiFeedClient(cl, bd.Resolve)
+			researchPl.Feeds.SetFetcher(fc)
+			bd.walk(runCtx) // immediate first board
+		}
 		if derr != nil && *wsURL == "" {
 			fmt.Printf("  m1: WARN cannot derive WS host: %v (set --ws-url)\n", derr)
 		} else {
@@ -243,6 +267,7 @@ func main() {
 				RecordEvery:      time.Second,
 				RecordMoveCents:  2,
 				UpdateIntervalMS: *bookUpdateMS,
+				Research:         researchPl, // P3 levers (§12.10)
 			})
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "  m1: %v\n", err)
@@ -254,23 +279,17 @@ func main() {
 			// /live_data feeds + LLM pipeline + v2 underwriter + AGENTS tab.
 			// Providers are registered by future vendor wiring; with none the
 			// pipeline degrades to publish-only per §18.7 (never blocks).
-			if *m2On && rt != nil && err == nil {
-				pl := research.NewPlane(research.PlaneOptions{
-					Bus:        bus,
-					Conf:       cfg,
-					HTTPClient: cl,
-					BudgetFile: "",
-				})
+			if *m2On && rt != nil && err == nil && researchPl != nil {
 				rr := app.StartResearch(runCtx, bus, app.ResearchWiring{
-					Plane:   pl,
-					Markets: boardMarkets(cl),
+					Plane:   researchPl,
+					Markets: bd.Markets,
 					Books:   rt.Hub.Latest,
-					Corr:    func(tk string) string { return "c-" + tk },
+					Corr:    func(string) string { return newCorrID() }, // per-pass (M2-AUD-03)
 					Cadence: 30 * time.Second,
 				})
 				_ = rr
 				fmt.Printf("  m2: research plane online (feeds=%d, models=%s, publish-only=%v, uw-budget=%d/hr)\n",
-					len(pl.Feeds.Stats()), pl.Router.NamesCSV(), !pl.Router.Registered(), cfg.UWHourlyBudget)
+					len(researchPl.Feeds.Stats()), researchPl.Router.NamesCSV(), !researchPl.Router.Registered(), cfg.UWHourlyBudget)
 			}
 		}
 		fmt.Println("m1: running — waiting for SIGINT/SIGTERM to shut down")
@@ -280,60 +299,234 @@ func main() {
 	}
 }
 
-// boardMarkets returns the research market source: a cursor-paginated /markets
-// walk (P2 class, like the sweeper) carrying REAL close_time/status/Rules so
-// the v2 underwriter never guesses (I4). Live /markets returns
-// status:"active" and string _fp fields.
-func boardMarkets(cl *exchange.Client) func() []domain.Market {
-	return func() []domain.Market {
-		var (
-			cursor string
-			out    []domain.Market
-			pages  int
-		)
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		for {
-			params := url.Values{"limit": {"200"}}
-			if cursor != "" {
-				params.Set("cursor", cursor)
+// board is the live market board + live-data target registry (M2-AUD-02): one
+// paged /events?status=open&with_nested_markets=true&with_milestones=true walk
+// (P2 class) supplies market metadata (REAL close_time/status/rules — the
+// underwriter never guesses) and the active city / milestone / event targets
+// that /live_data/* feeds resolve against (M2-AUD-01).
+type board struct {
+	mu           sync.Mutex
+	cl           *exchange.Client
+	markets      []domain.Market
+	cities       []string
+	milestones   []string
+	eventTickers []string
+	seriesOf     map[string]string // event_ticker -> series_ticker (forecast feed)
+}
+
+// newBoard wires the events-walk board.
+func newBoard(cl *exchange.Client) *board {
+	return &board{cl: cl, seriesOf: map[string]string{}}
+}
+
+// eventResp mirrors the nested /events payload (openapi.yaml EventData/Market).
+type eventResp struct {
+	Events []struct {
+		EventTicker  string `json:"event_ticker"`
+		SeriesTicker string `json:"series_ticker"`
+		Title        string `json:"title"`
+		Category     string `json:"category"`
+		Markets      []struct {
+			Ticker         string `json:"ticker"`
+			Title          string `json:"title"`
+			Status         string `json:"status"`
+			CloseTime      string `json:"close_time"`
+			RulesPrimary   string `json:"rules_primary"`
+			RulesSecondary string `json:"rules_secondary"`
+		} `json:"markets"`
+	} `json:"events"`
+	Milestones []struct {
+		ID string `json:"id"`
+	} `json:"milestones"`
+	Cursor string `json:"cursor"`
+}
+
+// walk fetches the open board and refreshes markets + targets (called by the
+// research pass; errors degrade to last-known, never halt).
+func (b *board) walk(ctx context.Context) {
+	var (
+		cursor string
+		events []eventResp
+		pages  int
+	)
+	for {
+		params := url.Values{
+			"status":              {"open"},
+			"with_nested_markets": {"true"},
+			"with_milestones":     {"true"},
+			"limit":               {"200"},
+		}
+		if cursor != "" {
+			params.Set("cursor", cursor)
+		}
+		body, err := b.cl.AuthedGetClass(ctx, exchange.P2, "/trade-api/v2/events", params)
+		if err != nil {
+			return // degrade to last-known board
+		}
+		var resp eventResp
+		if err := json.Unmarshal(body, &resp); err != nil {
+			return
+		}
+		events = append(events, resp)
+		pages++
+		if resp.Cursor == "" || len(resp.Events) == 0 || pages >= 10 {
+			break
+		}
+		cursor = resp.Cursor
+	}
+
+	seen := map[string]bool{}
+	cities := map[string]bool{}
+	milestones := map[string]bool{}
+	eventTickers := map[string]bool{}
+	seriesOf := map[string]string{}
+	var markets []domain.Market
+	for _, pg := range events {
+		for _, ev := range pg.Events {
+			if ev.EventTicker == "" {
+				continue
 			}
-			body, err := cl.AuthedGetClass(ctx, exchange.P2, "/trade-api/v2/markets", params)
-			if err != nil {
-				return out
+			eventTickers[ev.EventTicker] = true
+			if ev.SeriesTicker != "" {
+				seriesOf[ev.EventTicker] = ev.SeriesTicker
 			}
-			var resp struct {
-				Markets []struct {
-					Ticker      string `json:"ticker"`
-					Category    string `json:"category"`
-					Status      string `json:"status"`
-					CloseTime   string `json:"close_time"`
-					EventTicker string `json:"event_ticker"`
-					Rules       string `json:"rules"`
-				} `json:"markets"`
-				Cursor string `json:"cursor"`
+			for _, alias := range cityAliases {
+				if strings.Contains(strings.ToLower(ev.Title), alias.Name) {
+					cities[alias.ID] = true
+				}
 			}
-			if err := json.Unmarshal(body, &resp); err != nil {
-				return out
-			}
-			pages++
-			for _, m := range resp.Markets {
+			for _, m := range ev.Markets {
 				if m.Status != "active" && m.Status != "open" {
 					continue
 				}
-				dm := domain.Market{Ticker: m.Ticker, Category: m.Category, Status: m.Status, Rules: m.Rules}
+				if seen[m.Ticker] {
+					continue // paging can repeat markets — dedupe
+				}
+				seen[m.Ticker] = true
+				dm := domain.Market{
+					Ticker: m.Ticker, Series: ev.SeriesTicker, Category: ev.Category,
+					Status: m.Status, Title: m.Title, Rules: m.RulesPrimary,
+				}
+				if dm.Title == "" {
+					dm.Title = ev.Title
+				}
+				if dm.Rules == "" {
+					dm.Rules = m.RulesSecondary
+				}
 				if t, err := time.Parse(time.RFC3339, m.CloseTime); err == nil {
 					dm.CloseAt = t
 				}
-				out = append(out, dm)
+				markets = append(markets, dm)
 			}
-			if resp.Cursor == "" || len(resp.Markets) == 0 || pages >= 10 {
-				break
-			}
-			cursor = resp.Cursor
 		}
-		return out
+		for _, ms := range pg.Milestones {
+			if ms.ID != "" {
+				milestones[ms.ID] = true
+			}
+		}
 	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(markets) > 0 {
+		b.markets = markets
+	}
+	b.cities = sortedKeys(cities)
+	b.milestones = sortedKeys(milestones)
+	b.eventTickers = sortedKeys(eventTickers)
+	b.seriesOf = seriesOf
+}
+
+func sortedKeys(m map[string]bool) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// cityAliases maps title substrings to canonical weather-index city IDs.
+var cityAliases = []struct{ Name, ID string }{
+	{"miami", "miami"}, {"new york", "nyc"}, {"newyork", "nyc"}, {"chicago", "chicago"},
+	{"phoenix", "phoenix"}, {"dallas", "dallas"}, {"houston", "houston"},
+	{"san francisco", "sanfrancisco"}, {"sanfrancisco", "sanfrancisco"}, {"seattle", "seattle"},
+	{"boston", "boston"}, {"washington", "washington"}, {"denver", "denver"},
+	{"los angeles", "losangeles"}, {"losangeles", "losangeles"}, {"atlanta", "atlanta"},
+	{"philadelphia", "philadelphia"}, {"detroit", "detroit"}, {"minneapolis", "minneapolis"},
+	{"las vegas", "lasvegas"}, {"san diego", "sandiego"}, {"portland", "portland"},
+	{"new orleans", "neworleans"},
+}
+
+// Markets returns the current board (live metadata for research).
+func (b *board) Markets() []domain.Market {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]domain.Market(nil), b.markets...)
+}
+
+// Resolve maps a feed spec to a concrete live path — or reports no active
+// target (the feed is skipped, never requested with literal "{...}") (M2-AUD-01).
+func (b *board) Resolve(spec research.FeedSpec) (string, url.Values, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	switch spec.Kind {
+	case "kalshi.weather":
+		if len(b.cities) == 0 {
+			return "", nil, false
+		}
+		p := strings.Replace(spec.Path, "{city}", url.PathEscape(b.cities[0]), 1)
+		return p, url.Values{"last_sec": {"600"}}, true
+	case "kalshi.weather.calibrations":
+		if len(b.cities) == 0 {
+			return "", nil, false
+		}
+		p := strings.Replace(spec.Path, "{city}", url.PathEscape(b.cities[0]), 1)
+		return p, nil, true
+	case "kalshi.milestone":
+		if len(b.milestones) == 0 {
+			return "", nil, false
+		}
+		p := strings.Replace(spec.Path, "{milestone_id}", b.milestones[0], 1)
+		return p, nil, true
+	case "kalshi.events":
+		if len(b.eventTickers) == 0 {
+			return "", nil, false
+		}
+		p := strings.Replace(spec.Path, "{event_ticker}", url.PathEscape(b.eventTickers[0]), 1)
+		return p, nil, true
+	case "kalshi.events.forecast":
+		evTk, serTk := "", ""
+		for ev, ser := range b.seriesOf { // any pair (deterministic single pick)
+			evTk, serTk = ev, ser
+			break
+		}
+		if evTk == "" || serTk == "" {
+			return "", nil, false
+		}
+		p := strings.Replace(spec.Path, "{series_ticker}", url.PathEscape(serTk), 1)
+		p = strings.Replace(p, "{event_ticker}", url.PathEscape(evTk), 1)
+		end := time.Now().UTC().Truncate(time.Minute)
+		start := end.Add(-3 * time.Hour)
+		return p, url.Values{
+			"percentiles":     {"5000"},
+			"start_ts":        {fmt.Sprintf("%d", start.Unix())},
+			"end_ts":          {fmt.Sprintf("%d", end.Unix())},
+			"period_interval": {"60"},
+		}, true
+	case "kalshi.live_data.batch":
+		if len(b.milestones) == 0 {
+			return "", nil, false
+		}
+		return spec.Path, url.Values{"milestone_ids": {strings.Join(b.milestones, ",")}}, true
+	}
+	return "", nil, false
+}
+
+// newCorrID is a fresh per-pass correlation id (M2-AUD-03 — never static).
+func newCorrID() string {
+	b := make([]byte, 3)
+	_, _ = rand.Read(b)
+	return "c-" + hex.EncodeToString(b)
 }
 
 // environMap flattens os.Environ() into a map for config resolution (§18.1).

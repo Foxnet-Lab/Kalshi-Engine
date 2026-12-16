@@ -1,11 +1,14 @@
 package research
 
-// The three-stage research pipeline (§10): Researcher -> Verifier ->
-// Communicator, schema-constrained JSON per stage, every poll tagged with a
+// The three-stage research pipeline (§10): Researcher -> Communicator ->
+// Verifier (per §10 — prior-stage JSON outputs thread into the next prompt,
+// M2-AUD-03), schema-constrained JSON per stage, every poll tagged with a
 // fresh ResearchPassID and a shared correlation_id (I7). Deterministic
 // domains short-circuit with ZERO LLM calls. When the model ladder is
 // exhausted the pipeline degrades to publish-only (research.read still
-// emitted) and NEVER blocks the sweep.
+// emitted) and NEVER blocks the sweep. Research is advisory-only for the
+// budget: the returned UnderwritePlan is consumed by gate 9, which meters
+// approved placements via Underwriter.CommitPlacement (I4, M2-AUD-03).
 
 import (
 	"context"
@@ -13,6 +16,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	"kalshi-v2/internal/audit"
@@ -58,9 +62,10 @@ func newPassID() string {
 	return "p-" + hex.EncodeToString(b)
 }
 
-// Research runs one full pass and returns the downstream Signal. corr threads
-// the sweep tick; a zero corr gets a fresh correlation_id.
-func (p *Pipeline) Research(ctx context.Context, market domain.Market, book domain.Book, corr string) (domain.Signal, error) {
+// Research runs one full pass and returns the downstream Signal plus the
+// advisory UnderwritePlan (gate 9 consumes it to meter placements — I4).
+// corr threads the sweep tick; a zero corr gets a fresh correlation_id.
+func (p *Pipeline) Research(ctx context.Context, market domain.Market, book domain.Book, corr string) (domain.Signal, domain.UnderwritePlan, error) {
 	if corr == "" {
 		corr = "c-" + newPassID()
 	}
@@ -68,7 +73,7 @@ func (p *Pipeline) Research(ctx context.Context, market domain.Market, book doma
 	c := buildContext(market, book, dom, p.feeds)
 
 	if dom.Deterministic {
-		return p.deterministicPass(ctx, market, c, corr)
+		return p.deterministicPass(market, c, corr)
 	}
 	if p.noLLM || p.router == nil || !p.router.Registered() || !p.router.Available() {
 		// Publish-only degradation (§18.7): observability continues, no LLM is
@@ -76,13 +81,13 @@ func (p *Pipeline) Research(ctx context.Context, market domain.Market, book doma
 		p.emit(domain.EvResearchRead, "research", market.Ticker, corr, domain.ResearchReadPayload{
 			PassID: newPassID(), Model: "", PRaw: 0, PromptHash: c.PromptHash, ContextFingerprint: c.Fingerprint,
 		})
-		return domain.Signal{}, nil
+		return domain.Signal{}, domain.UnderwritePlan{}, nil
 	}
 	return p.llmPass(ctx, market, c, corr)
 }
 
 // deterministicPass: zero LLM calls — rule evaluation emits structured signals.
-func (p *Pipeline) deterministicPass(ctx context.Context, market domain.Market, c Context, corr string) (domain.Signal, error) {
+func (p *Pipeline) deterministicPass(market domain.Market, c Context, corr string) (domain.Signal, domain.UnderwritePlan, error) {
 	passID := newPassID()
 	pYes, conf, ok := deterministicPYes(market)
 	if !ok {
@@ -103,94 +108,97 @@ func (p *Pipeline) deterministicPass(ctx context.Context, market domain.Market, 
 		VerifierLevel: pYes, VerifierConf: conf, ExpiresAt: market.CloseAt,
 		ResearchPassID: passID, Context: c.Fingerprint, PassTS: time.Now().UTC(), ContextFingerprint: c.Fingerprint,
 	}
-	sig = p.underwrite(sig, market, c.Book, est, corr)
-	return sig, nil
+	plan := p.underwrite(market, c.Book, est, corr)
+	return sig, plan, nil
 }
 
-// llmPass runs Researcher -> Verifier -> Communicator through the ladder.
-func (p *Pipeline) llmPass(ctx context.Context, market domain.Market, c Context, corr string) (domain.Signal, error) {
+// llmPass runs Researcher -> Communicator -> Verifier through the ladder;
+// each stage's JSON output threads into the NEXT stage's prompt (§10,
+// M2-AUD-03) instead of sending the identical context to all three.
+func (p *Pipeline) llmPass(ctx context.Context, market domain.Market, c Context, corr string) (domain.Signal, domain.UnderwritePlan, error) {
 	passID := newPassID()
 
-	// 1) Researcher: raw read.
-	out, prov, err := p.router.Complete(ctx, promptFor(roleResearcher, c.Prompt))
+	// 1) Researcher: raw read from the context bundle.
+	resOut, prov, err := p.router.Complete(ctx, promptFor(roleResearcher, c.Prompt))
 	if err != nil {
-		return p.publishOnly(market, c, passID, corr, err)
+		return p.publishOnly(market, c, passID, corr)
 	}
 	var rp struct {
 		PRaw float64 `json:"p_raw"`
 	}
-	if err := json.Unmarshal([]byte(out), &rp); err != nil || rp.PRaw < 0 || rp.PRaw > 1 {
-		rp.PRaw = clamp01(rprop(out))
+	if err := json.Unmarshal([]byte(resOut), &rp); err != nil || rp.PRaw < 0 || rp.PRaw > 1 {
+		rp.PRaw = clamp01(rprop(resOut))
 	}
 	model := prov.Name()
 	p.emit(domain.EvResearchRead, "research", market.Ticker, corr, domain.ResearchReadPayload{
 		PassID: passID, Model: model, PRaw: rp.PRaw, PromptHash: c.PromptHash, ContextFingerprint: c.Fingerprint,
 	})
 
-	// 2) Verifier: level + confidence.
-	out, prov, err = p.router.Complete(ctx, promptFor(roleVerifier, c.Prompt))
+	// 2) Communicator: probability + confidence threaded with the researcher raw.
+	commPrompt := promptFor(roleCommunicator, c.Prompt) + "\nResearcher raw read: " + resOut
+	commOut, prov, err := p.router.Complete(ctx, commPrompt)
 	if err != nil {
-		return p.publishOnly(market, c, passID, corr, err)
-	}
-	var vp struct {
-		Level      float64 `json:"level"`
-		Confidence float64 `json:"confidence"`
-	}
-	if err := json.Unmarshal([]byte(out), &vp); err != nil {
-		vp.Level, vp.Confidence = rp.PRaw, 0.5
-	}
-	vp.Level, vp.Confidence = clamp01(vp.Level), clamp01(vp.Confidence)
-	p.emit(domain.EvVerifierVerdict, "verifier", market.Ticker, corr, domain.VerifierVerdictPayload{
-		Level: vp.Level, Confidence: vp.Confidence, Model: prov.Name(),
-	})
-
-	// 3) Communicator: final estimate.
-	out, prov, err = p.router.Complete(ctx, promptFor(roleCommunicator, c.Prompt))
-	if err != nil {
-		return p.publishOnly(market, c, passID, corr, err)
+		return p.publishOnly(market, c, passID, corr)
 	}
 	var cp struct {
 		Probability float64 `json:"probability"`
 		Confidence  float64 `json:"confidence"`
 		Note        string  `json:"note"`
 	}
-	if err := json.Unmarshal([]byte(out), &cp); err != nil {
-		cp.Probability, cp.Confidence = vp.Level, vp.Confidence
+	if err := json.Unmarshal([]byte(commOut), &cp); err != nil {
+		cp.Probability, cp.Confidence = rp.PRaw, 0.5
 	}
 	cp.Probability, cp.Confidence = clamp01(cp.Probability), clamp01(cp.Confidence)
 	est := domain.CommunicatorEstimatePayload{PassID: passID, Probability: cp.Probability, Confidence: cp.Confidence, Note: cp.Note}
 	p.emit(domain.EvCommunicatorEst, "communicator", market.Ticker, corr, est)
+
+	// 3) Verifier: level + confidence threaded with the communicator estimate.
+	verPrompt := promptFor(roleVerifier, c.Prompt) + "\nCommunicator estimate: " + commOut
+	verOut, prov, err := p.router.Complete(ctx, verPrompt)
+	if err != nil {
+		return p.publishOnly(market, c, passID, corr)
+	}
+	var vp struct {
+		Level      float64 `json:"level"`
+		Confidence float64 `json:"confidence"`
+	}
+	if err := json.Unmarshal([]byte(verOut), &vp); err != nil {
+		vp.Level, vp.Confidence = cp.Probability, cp.Confidence
+	}
+	vp.Level, vp.Confidence = clamp01(vp.Level), clamp01(vp.Confidence)
+	p.emit(domain.EvVerifierVerdict, "verifier", market.Ticker, corr, domain.VerifierVerdictPayload{
+		Level: vp.Level, Confidence: vp.Confidence, Model: prov.Name(),
+	})
 
 	sig := domain.Signal{
 		Source: model, PYesRaw: rp.PRaw, PYesCal: cp.Probability, Confidence: cp.Confidence,
 		VerifierLevel: vp.Level, VerifierConf: vp.Confidence, ExpiresAt: market.CloseAt,
 		ResearchPassID: passID, Context: c.Fingerprint, PassTS: time.Now().UTC(), ContextFingerprint: c.Fingerprint,
 	}
-	return p.underwrite(sig, market, c.Book, est, corr), nil
+	return sig, p.underwrite(market, c.Book, est, corr), nil
 }
 
 // publishOnly keeps observability flowing when the ladder is exhausted (§18.7):
 // research.read still emitted (p_raw 0 = no trades sized), no verifier/
 // communicator, no blocking.
-func (p *Pipeline) publishOnly(market domain.Market, c Context, passID, corr string, cause error) (domain.Signal, error) {
+func (p *Pipeline) publishOnly(market domain.Market, c Context, passID, corr string) (domain.Signal, domain.UnderwritePlan, error) {
 	p.emit(domain.EvResearchRead, "research", market.Ticker, corr, domain.ResearchReadPayload{
 		PassID: passID, Model: "", PRaw: 0, PromptHash: c.PromptHash, ContextFingerprint: c.Fingerprint,
 	})
-	return domain.Signal{}, nil
+	return domain.Signal{}, domain.UnderwritePlan{}, nil
 }
 
-// underwrite runs the I4 advisor and tags the signal with the plan's veto.
-func (p *Pipeline) underwrite(sig domain.Signal, market domain.Market, book domain.Book, est domain.CommunicatorEstimatePayload, corr string) domain.Signal {
+// underwrite runs the I4 advisory (never meters the budget — gate 9 calls
+// CommitPlacement on an actual placement). Advisory failure never halts.
+func (p *Pipeline) underwrite(market domain.Market, book domain.Book, est domain.CommunicatorEstimatePayload, corr string) domain.UnderwritePlan {
 	if p.uw == nil {
-		return sig
+		return domain.UnderwritePlan{}
 	}
 	plan, err := p.uw.Underwrite(context.Background(), market, book, est, corr)
 	if err != nil {
-		// Advisory failure must never halt the pipeline.
-		return sig
+		return domain.UnderwritePlan{}
 	}
-	_ = plan
-	return sig
+	return plan
 }
 
 func (p *Pipeline) emit(et domain.EventType, agent, ticker, corr string, payload any) {
@@ -212,6 +220,9 @@ func clamp01(f float64) float64 {
 
 // rprop is a last-resort numeric extractor for malformed raw reads.
 func rprop(s string) float64 {
+	if i := strings.LastIndex(s, ":"); i >= 0 {
+		s = s[i+1:]
+	}
 	var f float64
 	if _, err := fmt.Sscanf(s, "%f", &f); err == nil {
 		return f

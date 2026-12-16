@@ -165,7 +165,7 @@ func (r *ModelRouter) Complete(ctx context.Context, prompt string) (string, Prov
 		if !ok {
 			continue
 		}
-		if !r.canTry(name) {
+		if !r.claimTry(name) { // atomic claim incl. the single half-open probe slot
 			continue
 		}
 		out, err := p.Complete(ctx, prompt)
@@ -189,6 +189,31 @@ func (r *ModelRouter) provider(name string) (Provider, bool) {
 	defer r.mu.Unlock()
 	p, ok := r.providers[name]
 	return p, ok
+}
+
+// claimTry decides whether THIS caller may attempt a model, atomically
+// claiming the single half-open probe slot (M2-AUD-04): when a breaker is open
+// and a probe is due, exactly one concurrent caller is admitted per window —
+// the claimant advances openAt so the rest skip.
+func (r *ModelRouter) claimTry(name string) bool {
+	now := time.Now()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	st := r.states[name]
+	if st == nil {
+		return false
+	}
+	if now.Before(st.coolingUntil) {
+		return false
+	}
+	if !st.open {
+		return true
+	}
+	if st.openAt.IsZero() || now.Sub(st.openAt) < r.cfg.HalfOpenEvery {
+		return false
+	}
+	st.openAt = now // claim the single probe slot
+	return true
 }
 
 func (r *ModelRouter) canTry(name string) bool {
@@ -228,6 +253,10 @@ func (r *ModelRouter) markFailure(name string) (next string) {
 		st.open = true
 		st.openAt = now
 		st.failures = nil
+	} else if st.open {
+		// A failing half-open probe re-opens for a FULL window: reset the
+		// probe timer so the next probe waits another HalfOpenEvery (M2-AUD-04).
+		st.openAt = now
 	}
 	for _, n := range r.order() {
 		if n != name {

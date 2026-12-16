@@ -34,8 +34,8 @@ type ResearchRuntime struct {
 // the plane's feed loop and research passes. Returns immediately; goroutines
 // run until ctx is done.
 func StartResearch(ctx context.Context, bus *audit.Bus, w ResearchWiring) *ResearchRuntime {
-	if w.Cadence <= 0 {
-		w.Cadence = 30 * time.Second
+	if w.Cadence > 0 {
+		w.Plane.SetCadence(w.Cadence)
 	}
 	ag := tui.NewAgentsView()
 	sub := bus.Subscribe(audit.Lossy, 256)
@@ -49,6 +49,6 @@ func StartResearch(ctx context.Context, bus *audit.Bus, w ResearchWiring) *Resea
 			}
 		}
 	}()
-	go w.Plane.Run(ctx, w.Markets, w.Books, w.Corr, w.Cadence)
+	go w.Plane.Run(ctx, w.Markets, w.Books, w.Corr)
 	return &ResearchRuntime{Agents: ag, Plane: w.Plane}
 }

@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -59,7 +60,7 @@ func TestDeterministicParserZeroLLM(t *testing.T) {
 	// 1+1=2 is TRUE -> PYes 1.0.
 	mkt := domain.Market{Ticker: "KXMATH-1", Category: "Math", Status: "active",
 		CloseAt: time.Now().UTC().Add(time.Hour), Rules: "1+1=2"}
-	sig, err := p.Research(ctx, mkt, domain.Book{}, "c-1")
+	sig, _, err := p.Research(ctx, mkt, domain.Book{}, "c-1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,27 +93,32 @@ func TestDeterministicParserZeroLLM(t *testing.T) {
 	// 2*3=7 is FALSE -> PYes 0.
 	falseMkt := domain.Market{Ticker: "KXMATH-2", Category: "Math", Status: "active",
 		CloseAt: time.Now().UTC().Add(time.Hour), Rules: "2*3=7"}
-	sig, _ = p.Research(ctx, falseMkt, domain.Book{}, "c-1")
+	sig, _, _ = p.Research(ctx, falseMkt, domain.Book{}, "c-1")
 	if sig.PYesRaw != 0 {
 		t.Fatalf("PYesRaw = %v, want 0 (2*3=7 is false)", sig.PYesRaw)
 	}
 }
 
-// §10/§14: a full Researcher -> Verifier -> Communicator -> Underwriter pass
-// emits unique ResearchPassID, PromptHash, ContextFingerprint, all sharing the
-// correlation_id.
+// §10/§14: a full Researcher -> Communicator -> Verifier -> Underwriter pass
+// (stage outputs THREAD into the next prompt — M2-AUD-03) emits unique
+// ResearchPassID, PromptHash, ContextFingerprint, all sharing the correlation_id.
 func TestPipelineFullPassEvents(t *testing.T) {
 	bus := mustBus(t)
 	sub := bus.Subscribe(audit.Lossy, 256)
+	var prompts []string
+	var pmu sync.Mutex
 	router := NewModelRouter(RouterConfig{Primary: "m1", Cooldown: time.Hour}, bus)
 	router.Register(&mockLLM{name: "m1", f: func(prompt string) (string, error) {
+		pmu.Lock()
+		prompts = append(prompts, prompt)
+		pmu.Unlock()
 		switch {
 		case strings.Contains(prompt, "role=researcher"):
 			return `{"p_raw":0.71}`, nil
-		case strings.Contains(prompt, "role=verifier"):
-			return `{"level":0.65,"confidence":0.80}`, nil
 		case strings.Contains(prompt, "role=communicator"):
 			return `{"probability":0.68,"confidence":0.95,"note":"ok"}`, nil
+		case strings.Contains(prompt, "role=verifier"):
+			return `{"level":0.65,"confidence":0.80}`, nil
 		}
 		return "", errors.New("unknown role")
 	}})
@@ -122,9 +128,35 @@ func TestPipelineFullPassEvents(t *testing.T) {
 
 	bid := 0.60
 	book := domain.Book{YesBid: &bid, YesAsk: 0.65, YesSize: 100, NoSize: 100}
-	sig, err := p.Research(context.Background(), activeMarket("KXNFL-NOAMARA-1", "Sports-NFL"), book, "c-77")
+	sig, plan, err := p.Research(context.Background(), activeMarket("KXNFL-NOAMARA-1", "Sports-NFL"), book, "c-77")
 	if err != nil {
 		t.Fatal(err)
+	}
+	if plan.Approved {
+		// Advisory approval must NOT have consumed the budget (I4 —
+		// placement metering happens in CommitPlacement).
+		if got := uw.HourlyUsed(); got != 0 {
+			t.Fatalf("advisory scan consumed hourly budget: used=%d (I4/M2-AUD-03)", got)
+		}
+	}
+	// Stage threading (§10/M2-AUD-03): the communicator prompt carries the
+	// researcher raw output; the verifier prompt carries the communicator JSON.
+	pmu.Lock()
+	var commPrompt, verPrompt string
+	for _, pr := range prompts {
+		if strings.Contains(pr, "role=communicator") {
+			commPrompt = pr
+		}
+		if strings.Contains(pr, "role=verifier") {
+			verPrompt = pr
+		}
+	}
+	pmu.Unlock()
+	if !strings.Contains(commPrompt, "Researcher raw read:") || !strings.Contains(commPrompt, "0.71") {
+		t.Fatalf("communicator prompt missing threaded researcher raw: %q", commPrompt)
+	}
+	if !strings.Contains(verPrompt, "Communicator estimate:") || !strings.Contains(verPrompt, "0.68") {
+		t.Fatalf("verifier prompt missing threaded communicator estimate: %q", verPrompt)
 	}
 
 	var (
@@ -187,6 +219,28 @@ func TestPipelineFullPassEvents(t *testing.T) {
 	// Underwriter: est 0.68 vs ask 0.65 = 3c edge >= 2c, conf 0.95 >= 0.5 -> approved.
 	if !uwPlan.Approved || uwPlan.Veto != "none" {
 		t.Fatalf("underwriter plan = %+v, want approved/none", uwPlan)
+	}
+}
+
+// M2-AUD-02: the `kxd` ticker prefix is NOT a deterministic marker — KXDJIA
+// (Dow Jones) / KXDEBT (debt) classify as general markets, never evalRule.
+func TestRegistrySpecDeterministicMatcherTightened(t *testing.T) {
+	reg := DefaultRegistry()
+	cases := []struct {
+		name          string
+		market        domain.Market
+		deterministic bool
+	}{
+		{"math category", domain.Market{Ticker: "KXMATH-1", Category: "Math", Rules: "1+1=2"}, true},
+		{"kmath ticker", domain.Market{Ticker: "KMATH-7", Category: "General"}, true},
+		{"dow jones", domain.Market{Ticker: "KXDJIA-1-UP", Category: "Finance"}, false},
+		{"debt", domain.Market{Ticker: "KXDEBT-1", Category: "Finance"}, false},
+		{"weather", domain.Market{Ticker: "KXW-1", Category: "Weather"}, false},
+	}
+	for _, tc := range cases {
+		if got := reg.Spec(tc.market).Deterministic; got != tc.deterministic {
+			t.Fatalf("%s: Deterministic = %v, want %v", tc.name, got, tc.deterministic)
+		}
 	}
 }
 
@@ -271,7 +325,7 @@ func TestAllModelsDownPublishOnly(t *testing.T) {
 
 	p := NewPipeline(PipeOptions{Bus: bus, Router: router})
 	start := time.Now()
-	sig, err := p.Research(context.Background(), activeMarket("KXW-1", "Weather"), domain.Book{}, "c-9")
+	sig, _, err := p.Research(context.Background(), activeMarket("KXW-1", "Weather"), domain.Book{}, "c-9")
 	elapsed := time.Since(start)
 	if err != nil {
 		t.Fatal(err)

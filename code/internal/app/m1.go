@@ -10,6 +10,7 @@ import (
 	"kalshi-v2/internal/audit"
 	"kalshi-v2/internal/exchange"
 	"kalshi-v2/internal/read"
+	"kalshi-v2/internal/research"
 	"kalshi-v2/internal/sweep"
 	"kalshi-v2/internal/tui"
 )
@@ -23,7 +24,8 @@ type M1Options struct {
 	StaleAfter       time.Duration
 	RecordEvery      time.Duration
 	RecordMoveCents  float64
-	UpdateIntervalMS int // orderbook_delta update_interval_ms: 0|100|1000 (M1-AUD-06)
+	UpdateIntervalMS int             // orderbook_delta update_interval_ms: 0|100|1000 (M1-AUD-06)
+	Research         *research.Plane // M2 research plane (P3 levers; nil = disabled)
 }
 
 // M1Runtime owns the live M1 handles (telemetry + tests).
@@ -84,7 +86,8 @@ func StartM1(ctx context.Context, bus *audit.Bus, cl *exchange.Client, gov *exch
 
 	// §12.10 levers: sweep + REST-fallback cadence scale down under choke; the
 	// hot set shrinks (WS resubscription is free in tokens, so it's lever #4).
-	gov.SetLevers(&m1Levers{rt: rt, baseHotMax: o.HotMax, baseSweepEvery: o.SweepEvery, baseFallbackEvery: 5 * time.Second})
+	// P3 cadences (research plane + feeds) live on the research plane (#5-6).
+	gov.SetLevers(&m1Levers{rt: rt, baseHotMax: o.HotMax, baseSweepEvery: o.SweepEvery, baseFallbackEvery: 5 * time.Second, research: o.Research})
 
 	// Governor evaluation loop (window = 30s; per-G3 the configurable window lands via flags).
 	go func() {
@@ -129,12 +132,40 @@ func rtID(bus *audit.Bus) string {
 // m1Levers applies the §12.10 degradation ladder to the M1 cadences, always
 // recomputing ABSOLUTE values from the configured baselines (idempotent,
 // monotonic both directions — Choke -> Constrained restores baseHotMax/2, not
-// another /2 on top — M1-AUD-04).
+// another /2 on top — M1-AUD-04). P3 cadences (research plane + feeds) scale
+// or pause with the ladder (M2-AUD-04).
 type m1Levers struct {
 	rt                *M1Runtime
 	baseHotMax        int
 	baseSweepEvery    time.Duration
 	baseFallbackEvery time.Duration
+	research          *research.Plane // nil = research disabled (no P3 levers)
+}
+
+// p3 defaults: research pass cadence 30s, feed loop cadence 1s.
+const (
+	p3ResearchBase = 30 * time.Second
+	p3FeedBase     = time.Second
+)
+
+func (l *m1Levers) applyP3(level exchange.ChokeLevel) {
+	if l.research == nil {
+		return
+	}
+	researchCad, feedCad := p3ResearchBase, p3FeedBase
+	publishOnly := false
+	switch level {
+	case exchange.Economy: // P3 cadences x0.5 (slower = *2 period)
+		researchCad, feedCad = 2*p3ResearchBase, 2*p3FeedBase
+	case exchange.Constrained: // P3 paused
+		researchCad, feedCad = 0, 0
+	case exchange.Choke, exchange.Starved: // research publish-only + P3 paused
+		researchCad, feedCad = 0, 0
+		publishOnly = true
+	}
+	l.research.SetCadence(researchCad)
+	l.research.SetPublishOnly(publishOnly)
+	l.research.Feeds.SetCadence(feedCad)
 }
 
 func (l *m1Levers) Apply(level exchange.ChokeLevel) {
@@ -169,6 +200,7 @@ func (l *m1Levers) Apply(level exchange.ChokeLevel) {
 	default: // NOMINAL
 		// baselines as-is; restores any previous shrink
 	}
+	l.applyP3(level)
 	if l.rt == nil {
 		return
 	}

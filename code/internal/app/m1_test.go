@@ -23,8 +23,10 @@ import (
 	"github.com/gorilla/websocket"
 
 	"kalshi-v2/internal/audit"
+	"kalshi-v2/internal/config"
 	"kalshi-v2/internal/exchange"
 	"kalshi-v2/internal/read"
+	"kalshi-v2/internal/research"
 	"kalshi-v2/internal/sweep"
 )
 
@@ -193,5 +195,39 @@ func TestM1LeversScaleCadences(t *testing.T) {
 	}
 	if hub.HotMaxCap() != 500 {
 		t.Fatalf("nominal hot cap = %d, want 500 (restored)", hub.HotMaxCap())
+	}
+}
+
+// M2-AUD-04: the §12.10 P3 levers scale/pause the research plane + feeds —
+// Economy x0.5, Constrained P3 paused, Choke/Starved publish-only + paused,
+// Nominal restores baselines.
+func TestM1LeversP3Research(t *testing.T) {
+	bus, err := audit.NewBus(t.TempDir(), "p3-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = bus.Close() }()
+	pl := research.NewPlane(research.PlaneOptions{Bus: bus, Conf: config.Resolved{}})
+	lv := &m1Levers{research: pl}
+
+	lv.Apply(exchange.Economy)
+	if pl.Cadence() != 2*p3ResearchBase || pl.Feeds.Cadence() != 2*p3FeedBase || pl.PublishOnly() {
+		t.Fatalf("economy P3: cadence=%v feeds=%v publishOnly=%v", pl.Cadence(), pl.Feeds.Cadence(), pl.PublishOnly())
+	}
+	lv.Apply(exchange.Constrained)
+	if pl.Cadence() != 0 || pl.Feeds.Cadence() != 0 || pl.PublishOnly() {
+		t.Fatalf("constrained P3: cadence=%v feeds=%v publishOnly=%v (want paused)", pl.Cadence(), pl.Feeds.Cadence(), pl.PublishOnly())
+	}
+	lv.Apply(exchange.Choke)
+	if !pl.PublishOnly() || pl.Cadence() != 0 || pl.Feeds.Cadence() != 0 {
+		t.Fatalf("choke P3: cadence=%v feeds=%v publishOnly=%v (want publish-only)", pl.Cadence(), pl.Feeds.Cadence(), pl.PublishOnly())
+	}
+	lv.Apply(exchange.Starved)
+	if !pl.PublishOnly() || pl.Cadence() != 0 {
+		t.Fatalf("starved P3: publishOnly=%v cadence=%v", pl.PublishOnly(), pl.Cadence())
+	}
+	lv.Apply(exchange.Nominal)
+	if pl.PublishOnly() || pl.Cadence() != p3ResearchBase || pl.Feeds.Cadence() != p3FeedBase {
+		t.Fatalf("nominal P3: cadence=%v feeds=%v publishOnly=%v (want baselines)", pl.Cadence(), pl.Feeds.Cadence(), pl.PublishOnly())
 	}
 }

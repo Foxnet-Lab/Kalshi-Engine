@@ -258,6 +258,7 @@ func TestLoadSoakAndOverflowDrops(t *testing.T) {
 	done := make(chan int)
 	go func() {
 		i := 0
+		seq := int64(markets + 1) // M1-AUD-09: monotonic per-subscription stream seq
 		for {
 			select {
 			case <-stop:
@@ -265,17 +266,22 @@ func TestLoadSoakAndOverflowDrops(t *testing.T) {
 				return
 			default:
 			}
-			f := delta(fmt.Sprintf("KXSOAK-%03d", i%markets), int64(markets+1+i),
+			f := delta(fmt.Sprintf("KXSOAK-%03d", i%markets), seq,
 				LevelChanges{Set: map[int]float64{px(0.5 + float64(i%5)*0.01): 1}}, LevelChanges{})
 			select {
 			case h.Raw() <- f:
 				i++
+				seq++
 			case <-stop:
 				done <- i
 				return
 			default:
 				// Ingest saturated: DROP + COUNT (M1-AUD-09) — the reader never
-				// blocks and the drop is real Stats().Drops telemetry.
+				// blocks and the drop is real Stats().Drops telemetry. The
+				// stream seq does NOT advance across a synthetic drop (in the
+				// live reader an overflow drop IS a stream gap -> dirty+repair;
+				// here the drop is pressure-only, so the monotonic seq stays
+				// contiguous and gap churn stays 0).
 				h.CountDrop()
 				i++
 			}
@@ -293,7 +299,7 @@ func TestLoadSoakAndOverflowDrops(t *testing.T) {
 	if attempts < 1200 {
 		t.Fatalf("only %d delta attempts in the window (wants a sustained burst; relaxed floor for -race CI — M1-AUD-09)", attempts)
 	}
-	if st.GapRepairs != 0 && st.StaleDeltas != 0 {
+	if st.GapRepairs != 0 || st.StaleDeltas != 0 {
 		t.Fatalf("monotonic stream produced gap/stale churn: %+v", st)
 	}
 	for i := 0; i < markets; i++ {

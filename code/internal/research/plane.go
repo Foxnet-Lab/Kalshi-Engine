@@ -1,13 +1,15 @@
 package research
 
 // Plane assembles the complete Research runtime: config-merged §16 registry,
-// the I9 feed registry (canonical /live_data specs), the §18.7 model router,
-// the I4 underwriter, and the pipeline. Run() drives passes over a market
-// source at a cadence; passes execute CONCURRENTLY (bounded) so the sweep
-// never blocks (research is P3, publish-only under choke — §12.10).
+// the I9 feed registry (canonical /live_data specs via config.feeds merges),
+// the §18.7 model router, the I4 underwriter, and the pipeline. Run() drives
+// passes over a market source at a cadence; passes execute CONCURRENTLY
+// (bounded) so the sweep never blocks. §12.10 P3 levers (SetCadence /
+// SetPublishOnly) scale or pause the plane atomically from the governor.
 
 import (
 	"context"
+	"sync/atomic"
 	"time"
 
 	"kalshi-v2/internal/audit"
@@ -25,7 +27,9 @@ type Plane struct {
 	UW       *Underwriter
 	P        *Pipeline
 
-	workers chan struct{}
+	workers     chan struct{}
+	cadence     atomic.Int64 // research cadence nanos (0 = parked/P3 paused)
+	publishOnly atomic.Bool  // P3 publish-only: research passes skipped (§18.7)
 }
 
 // PlaneOptions wires the plane. Fetcher nil + no HTTPClient => feeds are
@@ -60,6 +64,7 @@ func NewPlane(o PlaneOptions) *Plane {
 		fetcher = NewKalshiFeedClient(o.HTTPClient, nil)
 	}
 	feeds := NewFeedRegistry(bus, fetcher, specs)
+	feeds.ApplyConfig(o.Conf.Feeds) // config.json feeds.* overrides apply (M2-AUD-04)
 
 	router := NewModelRouter(RouterConfig{
 		Primary:  o.Conf.Models.Primary,
@@ -82,37 +87,59 @@ func NewPlane(o PlaneOptions) *Plane {
 	}
 	pipe := NewPipeline(PipeOptions{Bus: bus, Router: router, Feeds: feeds, UW: uw})
 	pipe.WithRegistry(reg)
-	return &Plane{
+	pl := &Plane{
 		Bus: bus, Registry: reg, Feeds: feeds, Router: router, UW: uw, P: pipe,
 		workers: make(chan struct{}, workers),
 	}
+	pl.cadence.Store(int64(30 * time.Second))
+	return pl
 }
+
+// SetCadence adjusts the research pass cadence (§12.10 P3 levers; 0 = parked).
+func (pl *Plane) SetCadence(d time.Duration) { pl.cadence.Store(int64(d)) }
+
+// Cadence returns the current research cadence (telemetry/tests).
+func (pl *Plane) Cadence() time.Duration { return time.Duration(pl.cadence.Load()) }
+
+// SetPublishOnly switches the plane to publish-only (research passes skipped —
+// §18.7/§12.10 CHOKE). Feeds keep serving per their own cadence.
+func (pl *Plane) SetPublishOnly(b bool) { pl.publishOnly.Store(b) }
+
+// PublishOnly reports the publish-only state (telemetry).
+func (pl *Plane) PublishOnly() bool { return pl.publishOnly.Load() }
 
 // Run drives research passes at cadence (immediate first pass), never blocking
 // the caller: each market pass runs in a bounded worker goroutine. markets()
 // supplies metadata (close_time/status — the underwriter uses REAL values),
-// books() the current book, corr() a correlation id per pass.
-func (pl *Plane) Run(ctx context.Context, markets func() []domain.Market, books func(string) (domain.Book, bool), corr func(string) string, cadence time.Duration) {
+// books() the current book, corr() a fresh correlation id PER PASS (M2-AUD-03).
+func (pl *Plane) Run(ctx context.Context, markets func() []domain.Market, books func(string) (domain.Book, bool), corr func(string) string) {
 	go pl.Feeds.Start(ctx)
-	if cadence <= 0 {
-		cadence = 30 * time.Second
-	}
-	pl.pass(markets, books, corr) // immediate first pass
-	tk := time.NewTicker(cadence)
-	defer tk.Stop()
+	pl.pass(ctx, markets, books, corr) // immediate first pass
 	for {
+		d := time.Duration(pl.cadence.Load())
+		if d <= 0 {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(500 * time.Millisecond):
+				continue // parked (P3 paused); recheck cadence
+			}
+		}
+		tk := time.NewTicker(d)
 		select {
 		case <-ctx.Done():
+			tk.Stop()
 			return
 		case <-tk.C:
-			pl.pass(markets, books, corr)
+			tk.Stop()
+			pl.pass(ctx, markets, books, corr)
 		}
 	}
 }
 
-func (pl *Plane) pass(markets func() []domain.Market, books func(string) (domain.Book, bool), corr func(string) string) {
-	if markets == nil || books == nil {
-		return
+func (pl *Plane) pass(ctx context.Context, markets func() []domain.Market, books func(string) (domain.Book, bool), corr func(string) string) {
+	if markets == nil || books == nil || pl.publishOnly.Load() {
+		return // §18.7 publish-only: no research passes (feeds unaffected)
 	}
 	for _, m := range markets() {
 		book, ok := books(m.Ticker)
@@ -123,7 +150,7 @@ func (pl *Plane) pass(markets func() []domain.Market, books func(string) (domain
 		case pl.workers <- struct{}{}:
 			go func(mkt domain.Market, b domain.Book) {
 				defer func() { <-pl.workers }()
-				_, _ = pl.P.Research(context.Background(), mkt, b, corr(mkt.Ticker))
+				_, _, _ = pl.P.Research(ctx, mkt, b, corr(mkt.Ticker))
 			}(m, book)
 		default: // workers saturated — drop this pass (never block the sweep)
 		}

@@ -247,19 +247,33 @@ func (u *Underwriter) Underwrite(ctx context.Context, m domain.Market, b domain.
 		u.vetoes[plan.Veto]++
 		u.mu.Unlock()
 	}
-	if plan.Approved && (plan.Veto == uwVetoNone || plan.Veto == "") {
-		u.mu.Lock()
-		now := time.Now().UTC()
-		if now.Sub(u.window) >= time.Hour { // rolling-hour rollover
-			u.window = now
-			u.hourly = 0
-		}
-		u.hourly++
-		u.persistLocked()
-		u.mu.Unlock()
-	}
+	// I4 (M2-AUD-03): the advisory pass NEVER meters the budget — the budget
+	// counts APPROVED ORDER PLACEMENTS, which only gate 9 knows about. Metering
+	// happens in CommitPlacement when an order is actually placed.
 	u.emit(plan, m.Ticker, corr)
 	return plan, nil
+}
+
+// CommitPlacement meters ONE approved order placement against the rolling
+// hourly budget (I4, M2-AUD-03). Read-only research sweeps call Underwrite
+// without consuming; gate 9 calls CommitPlacement only when an order is
+// actually placed. Returns false when the budget is exhausted (placement
+// blocked, advisory state unchanged). Persisted across restarts.
+func (u *Underwriter) CommitPlacement() bool {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.load()
+	now := time.Now().UTC()
+	if now.Sub(u.window) >= time.Hour { // rolling-hour rollover
+		u.window = now
+		u.hourly = 0
+	}
+	if u.hourly >= u.budget {
+		return false
+	}
+	u.hourly++
+	u.persistLocked()
+	return true
 }
 
 func pxyOrAsk(b domain.Book) float64 {
