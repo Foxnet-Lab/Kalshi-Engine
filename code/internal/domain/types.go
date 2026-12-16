@@ -45,15 +45,30 @@ type Book struct {
 // Signal carries both the raw and calibrated probability so every downstream
 // consumer sees the same honest number (§5).
 type Signal struct {
-	Source         string
-	PYesRaw        float64
-	PYesCal        float64
-	Confidence     float64
-	VerifierLevel  float64
-	VerifierConf   float64
-	ExpiresAt      time.Time
-	ResearchPassID string
-	Context        string
+	Source             string
+	PYesRaw            float64
+	PYesCal            float64
+	Confidence         float64
+	VerifierLevel      float64
+	VerifierConf       float64
+	ExpiresAt          time.Time
+	ResearchPassID     string
+	Context            string
+	PassTS             time.Time // when the read was produced (I7: research outputs are timestamped)
+	ContextFingerprint string    // §14 research.read fingerprint (gate 7 change-detection, §6)
+}
+
+// UnderwritePlan is the §10 advisory result consumed by gate 9 (I4): approved
+// placements count against the hourly budget; vetoes are diagnostics only and
+// never consume it. Veto follows the strict taxonomy; an EMPTY veto means
+// "not a diagnostic veto" (e.g. hourly-budget exhaustion has Reason set).
+type UnderwritePlan struct {
+	Approved     bool
+	MaxContracts float64
+	MaxPrice     float64
+	MinEdge      float64
+	Veto         string // illiquid|thin_edge|status_misread|calibration_reject|none|""
+	Reason       string
 }
 
 // Position is an open lifecycle position (§11).
@@ -136,6 +151,9 @@ const (
 	EvBookUpdate       EventType = "book.update" // observability only, NOT audited (§12.9.4)
 	EvBookRecord       EventType = "book.record" // audit + memory record (§12.9.4)
 	EvFeedObs          EventType = "feed.observation"
+	EvLLMError         EventType = "llm.error"       // per-model failure -> ladder + breaker (§18.7)
+	EvBanner           EventType = "banner"          // operator banners: UNDERWRITER_UNAVAILABLE, feed.stale, ...
+	EvConfigResolved   EventType = "config.resolved" // effective config dump at boot (redacted, I7)
 	EvMemorySnapshot   EventType = "memory.snapshot"
 	EvMemoryLabel      EventType = "memory.label"
 	EvRiskLock         EventType = "risk.lock"
@@ -291,6 +309,29 @@ type FeedObservationPayload struct {
 	Value  float64 `json:"value"`
 	Text   string  `json:"text,omitempty"`
 	Source string  `json:"source"`
+}
+
+// BannerPayload is an operator-facing banner (UNDERWRITER_UNAVAILABLE,
+// feed.stale:<id>, ex.server lock, ... — §18.7). Text is the literal banner.
+type BannerPayload struct {
+	Text string `json:"text"`
+}
+
+// LLMErrorPayload is the §18.7 llm.error event: per-model failure routed through
+// the ladder + circuit breaker. Open reports the breaker state AFTER the failure.
+type LLMErrorPayload struct {
+	Model     string `json:"model"`
+	Error     string `json:"error"`
+	BackoffMS int64  `json:"backoff_ms"`
+	Open      bool   `json:"open"`
+	NextModel string `json:"next_model,omitempty"`
+}
+
+// ConfigResolvedPayload is the boot-time effective-config dump (§18.1): fully
+// resolved, secrets/keys REDACTED. One entry per tunable key (I7 — a run is
+// reproducible from the audit logs alone).
+type ConfigResolvedPayload struct {
+	Keys map[string]string `json:"keys"`
 }
 
 type MemoryLabelPayload struct {

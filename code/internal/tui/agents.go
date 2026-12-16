@@ -1,0 +1,184 @@
+package tui
+
+// AGENTS tab (§13 tab #3 / M2-SPEC §5): per-agent panes (RESEARCH, VERIFIER,
+// COMMUNICATOR, UNDERWRITER, FEEDS), newest-first ordering, per-agent color
+// styling, and correlation_id filtering. Pure reducer + renderer: the consumer
+// goroutine calls OnEvent non-blockingly (the bus is lossy for observers).
+
+import (
+	"fmt"
+	"strings"
+	"sync"
+
+	"kalshi-v2/internal/domain"
+)
+
+// AgentID is a pane id.
+type AgentID string
+
+const (
+	AgentResearch     AgentID = "RESEARCH"
+	AgentVerifier     AgentID = "VERIFIER"
+	AgentCommunicator AgentID = "COMMUNICATOR"
+	AgentUnderwriter  AgentID = "UNDERWRITER"
+	AgentFeeds        AgentID = "FEEDS"
+)
+
+// AgentLine is one newest-first entry of a pane.
+type AgentLine struct {
+	At     string // hh:mm:ss
+	Ticker string
+	Corr   string
+	Text   string
+}
+
+// AgentsView is the AGENTS tab view model (bounded per-pane ring).
+type AgentsView struct {
+	mu         sync.Mutex
+	ring       map[AgentID][]AgentLine // newest first, capped
+	filterCorr string
+}
+
+const agentPaneCap = 12
+
+// NewAgentsView builds an empty AGENTS view.
+func NewAgentsView() *AgentsView {
+	return &AgentsView{ring: map[AgentID][]AgentLine{}}
+}
+
+// Filter sets the correlation_id filter ("" = show all).
+func (v *AgentsView) Filter(corr string) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.filterCorr = corr
+}
+
+// OnEvent routes one bus event into its pane (newest-first). Unknown events
+// are ignored. Non-blocking reducer.
+func (v *AgentsView) OnEvent(ev domain.Event) {
+	aid, text, ok := classify(ev)
+	if !ok {
+		return
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	line := AgentLine{At: ev.TS.Format("15:04:05"), Ticker: ev.Ticker, Corr: shortCorr(ev.CorrelationID), Text: text}
+	ring := v.ring[aid]
+	ring = append([]AgentLine{line}, ring...)
+	if len(ring) > agentPaneCap {
+		ring = ring[:agentPaneCap]
+	}
+	v.ring[aid] = ring
+}
+
+func shortCorr(c string) string {
+	if len(c) <= 10 {
+		return c
+	}
+	return c
+}
+
+// classify maps an event to (pane, text, consumed).
+func classify(ev domain.Event) (AgentID, string, bool) {
+	switch ev.Type {
+	case domain.EvResearchRead:
+		if p, ok := ev.Payload.(domain.ResearchReadPayload); ok {
+			return AgentResearch, fmt.Sprintf("pass=%s model=%s p_raw=%.3f fp=%s hash=%s",
+				orDash(p.PassID), orDash(p.Model), p.PRaw, shortFP(p.ContextFingerprint), shortHash(p.PromptHash)), true
+		}
+	case domain.EvVerifierVerdict:
+		if p, ok := ev.Payload.(domain.VerifierVerdictPayload); ok {
+			return AgentVerifier, fmt.Sprintf("level=%.3f conf=%.3f model=%s", p.Level, p.Confidence, orDash(p.Model)), true
+		}
+	case domain.EvCommunicatorEst:
+		if p, ok := ev.Payload.(domain.CommunicatorEstimatePayload); ok {
+			return AgentCommunicator, fmt.Sprintf("prob=%.3f conf=%.3f note=%s", p.Probability, p.Confidence, orDash(p.Note)), true
+		}
+	case domain.EvUnderwritePlan:
+		if p, ok := ev.Payload.(domain.UnderwritePlanPayload); ok {
+			return AgentUnderwriter, fmt.Sprintf("approved=%v veto=%s max=%.0f@%.3f %s",
+				p.Approved, orDash(p.Veto), p.MaxContracts, p.MaxPrice, orDash(p.Reason)), true
+		}
+	case domain.EvFeedObs:
+		if p, ok := ev.Payload.(domain.FeedObservationPayload); ok {
+			return AgentFeeds, fmt.Sprintf("%s %s=%.4f %s", p.FeedID, p.Key, p.Value, orDash(p.Text)), true
+		}
+	case domain.EvLLMError:
+		if p, ok := ev.Payload.(domain.LLMErrorPayload); ok {
+			return AgentResearch, fmt.Sprintf("llm.error model=%s open=%v next=%s backoff=%dms %s",
+				p.Model, p.Open, orDash(p.NextModel), p.BackoffMS, orDash(p.Error)), true
+		}
+	case domain.EvBanner:
+		if p, ok := ev.Payload.(domain.BannerPayload); ok {
+			if strings.HasPrefix(p.Text, "feed.stale:") {
+				return AgentFeeds, p.Text, true
+			}
+			return AgentUnderwriter, p.Text, true
+		}
+	}
+	return "", "", false
+}
+
+func shortFP(s string) string { return truncate(s, 40) }
+func shortHash(s string) string {
+	if len(s) > 12 {
+		return s[:12]
+	}
+	return s
+}
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n] + "…"
+}
+func orDash(s string) string {
+	if s == "" {
+		return "-"
+	}
+	return s
+}
+
+// paneColor is the per-agent ANSI styling (§13 tab #3).
+func paneColor(aid AgentID) string {
+	switch aid {
+	case AgentResearch:
+		return "\x1b[36m" // cyan
+	case AgentVerifier:
+		return "\x1b[33m" // yellow
+	case AgentCommunicator:
+		return "\x1b[32m" // green
+	case AgentUnderwriter:
+		return "\x1b[35m" // magenta
+	case AgentFeeds:
+		return "\x1b[34m" // blue
+	}
+	return ""
+}
+
+// Render returns the multi-pane AGENTS block (fixed-width; pure).
+func (v *AgentsView) Render() string {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	var b strings.Builder
+	b.WriteString("┌─ AGENTS ────────────────────────────────────────────\n")
+	if v.filterCorr != "" {
+		fmt.Fprintf(&b, "│ filter: corr=%s\n", v.filterCorr)
+	}
+	for _, aid := range []AgentID{AgentResearch, AgentVerifier, AgentCommunicator, AgentUnderwriter, AgentFeeds} {
+		lines := v.ring[aid]
+		if len(lines) == 0 {
+			continue
+		}
+		color := paneColor(aid)
+		fmt.Fprintf(&b, "│ %s%s%s (%d)\n", color, aid, "\x1b[0m", len(lines))
+		for _, l := range lines {
+			if v.filterCorr != "" && l.Corr != v.filterCorr {
+				continue
+			}
+			fmt.Fprintf(&b, "│   %s %s %s| %s\n", l.At, l.Ticker, l.Corr, l.Text)
+		}
+	}
+	b.WriteString("└─────────────────────────────────────────────────────")
+	return b.String()
+}
