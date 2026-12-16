@@ -53,10 +53,11 @@ type WSClient struct {
 	subID  int
 	paused bool
 
-	writeMu    sync.Mutex // serializes ALL ws writes (gorilla not write-safe)
-	subscribed bool       // a `subscribed` ack has been received for this conn
-	subReq     bool       // a subscribe command was sent on this conn (awaiting ack)
-	sid        int64      // server-assigned subscription id (echoed on updates)
+	writeMu     sync.Mutex // serializes ALL ws writes (gorilla not write-safe)
+	subscribed  bool       // a `subscribed` ack has been received for this conn
+	subReq      bool       // a subscribe command was sent on this conn (awaiting ack)
+	sid         int64      // server-assigned subscription id (echoed on updates)
+	pendingSnap []string   // get_snapshot requests queued pre-ack, flushed on ack
 }
 
 // NewWSClient wires the client to a hub; hotSet drives update_subscription.
@@ -176,10 +177,12 @@ func (w *WSClient) RequestSnapshots(markets []string) {
 	w.requestSnapshotsFor(markets)
 }
 
-// UpdateSubscription applies AsyncAPI add/delete_markets ops (hub hot-set changes).
+// UpdateSubscription applies AsyncAPI add/delete_markets ops (hub hot-set
+// changes). Pre-ack (sid == 0) it is skipped: the fresh subscribe already
+// established the whole set, and an update without a sid errors (code 12).
 func (w *WSClient) UpdateSubscription(add, remove []string) {
 	conn := w.connOrNil()
-	if conn == nil {
+	if conn == nil || w.currentSID() <= 0 {
 		return
 	}
 	if len(remove) > 0 {
@@ -198,9 +201,50 @@ func (w *WSClient) requestSnapshotsFor(markets []string) {
 		return
 	}
 	conn := w.connOrNil()
-	if conn != nil {
-		w.write(conn, w.updateCmd("get_snapshot", markets))
+	if conn == nil {
+		return
 	}
+	if w.currentSID() <= 0 {
+		// Pre-ack guard (M1-HOTFIX-2 §2): an update_subscription without a
+		// server-assigned sid triggers error code 12. Queue the request and
+		// flush it once the `subscribed` ack lands (snapshot-first preserved).
+		w.mu.Lock()
+		w.pendingSnap = appendUniq(w.pendingSnap, markets)
+		w.mu.Unlock()
+		return
+	}
+	w.write(conn, w.updateCmd("get_snapshot", markets))
+}
+
+// flushPendingSnapshots sends any pre-ack-queued get_snapshot requests now that
+// the sid is known (called from the `subscribed` ack path).
+func (w *WSClient) flushPendingSnapshots() {
+	w.mu.Lock()
+	pend, sid := w.pendingSnap, w.sid
+	w.pendingSnap = nil
+	w.mu.Unlock()
+	if len(pend) == 0 || sid <= 0 {
+		return
+	}
+	conn := w.connOrNil()
+	if conn != nil {
+		w.write(conn, w.updateCmd("get_snapshot", pend))
+	}
+}
+
+// appendUniq appends markets not already present in the slice.
+func appendUniq(dst, src []string) []string {
+	seen := map[string]bool{}
+	for _, d := range dst {
+		seen[d] = true
+	}
+	for _, s := range src {
+		if !seen[s] {
+			dst = append(dst, s)
+			seen[s] = true
+		}
+	}
+	return dst
 }
 
 // Run blocks until ctx is done: connect loop with backoff + jitter, read pump.
@@ -309,6 +353,7 @@ func (w *WSClient) readPump(ctx context.Context, conn *websocket.Conn) bool {
 			w.sid = sid
 			w.subscribed = true
 			w.mu.Unlock()
+			w.flushPendingSnapshots() // send queued pre-ack get_snapshot requests
 			continue
 		}
 		frame, ok := parseFrame(raw)
@@ -325,17 +370,31 @@ func (w *WSClient) readPump(ctx context.Context, conn *websocket.Conn) bool {
 	}
 }
 
-// parseSubscribed extracts the server-assigned subscription id from the
-// AsyncAPI `subscribed` ack: {"type":"subscribed", "sid": N, ...}.
+// parseSubscribed extracts the server-assigned subscription id from the AsyncAPI
+// `subscribed` ack. Live Kalshi wraps the sid inside `msg`:
+//
+//	{"type":"subscribed","id":1,"msg":{"channel":"orderbook_delta","sid":1},"sending_ts_ms":...}
+//
+// Top-level `sid` is only a fallback when `msg.sid <= 0` (M1-HOTFIX-2 §1).
 func parseSubscribed(raw []byte) (int64, bool) {
 	var a struct {
 		Type string `json:"type"`
 		SID  int64  `json:"sid"`
+		Msg  struct {
+			SID int64 `json:"sid"`
+		} `json:"msg"`
 	}
-	if json.Unmarshal(raw, &a) != nil || a.Type != "subscribed" || a.SID <= 0 {
+	if json.Unmarshal(raw, &a) != nil || a.Type != "subscribed" {
 		return 0, false
 	}
-	return a.SID, true
+	sid := a.Msg.SID
+	if sid <= 0 {
+		sid = a.SID
+	}
+	if sid <= 0 {
+		return 0, false
+	}
+	return sid, true
 }
 
 // stringDiff computes add/remove between an old and new hot set (order ≅ set).

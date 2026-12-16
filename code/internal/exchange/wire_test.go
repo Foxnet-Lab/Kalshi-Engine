@@ -156,7 +156,7 @@ func TestRestFallbackAndWSKillParity(t *testing.T) {
 
 // M1-HOTFIX §2: AsyncAPI update_subscription envelope — action + sids +
 // market_tickers; never "market_tickers": null on subscribe; empty-hot boot
-// sends nothing. The ack sis captured from the `subscribed` response and echoed.
+// sends nothing. The ack sid is captured from the live `msg.sid` envelope.
 func TestUpdateSubscriptionEnvelopeAndEmptyBoot(t *testing.T) {
 	bus, _ := audit.NewBus(t.TempDir(), "t")
 	defer func() { _ = bus.Close() }()
@@ -182,9 +182,9 @@ func TestUpdateSubscriptionEnvelopeAndEmptyBoot(t *testing.T) {
 				Params json.RawMessage `json:"params"`
 			}
 			_ = json.Unmarshal(msg, &cmd)
-			// Acknowledge the subscribe with a sid; then snapshot frames echo back.
+			// Acknowledge the subscribe with a live msg.sid envelope.
 			if cmd.Cmd == "subscribe" {
-				_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"subscribed","id":1,"sid":9001}`))
+				_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"subscribed","id":1,"msg":{"channel":"orderbook_delta","sid":9001}}`))
 			}
 		}
 	}))
@@ -213,15 +213,18 @@ func TestUpdateSubscriptionEnvelopeAndEmptyBoot(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	if ws.currentSID() != 9001 {
-		t.Fatalf("subscribed ack sid not captured: got %d want 9001", ws.currentSID())
+		t.Fatalf("subscribed ack msg.sid not captured: got %d want 9001", ws.currentSID())
 	}
+	// M1-HOTFIX-2 §3: a hot-set DIFF after the ack must send update_subscription
+	// with the echoed sid.
+	ws.SetHotSet([]string{"KXT-1", "KXT-2", "KXT-3"})
 	ws.RequestSnapshots([]string{"KXT-1"})
 	time.Sleep(120 * time.Millisecond)
 	mu.Lock()
 	msgs := append([][]byte(nil), got...)
 	mu.Unlock()
 
-	var sawSubscribe, sawGetSnap, sawNull, sawSID bool
+	var sawSubscribe, sawGetSnap, sawAdd, sawNull, sawSID bool
 	for _, m := range msgs {
 		s := string(m)
 		if strings.Contains(s, `"market_tickers":null`) {
@@ -229,15 +232,22 @@ func TestUpdateSubscriptionEnvelopeAndEmptyBoot(t *testing.T) {
 		}
 		if strings.Contains(s, `"cmd":"subscribe"`) {
 			sawSubscribe = true
+			continue
 		}
-		if strings.Contains(s, `"action":"get_snapshot"`) {
-			sawGetSnap = true
-			if strings.Contains(s, `"sids":[9001]`) {
+		if strings.Contains(s, `"cmd":"update_subscription"`) {
+			// Post-ack only: the client emits updates only once the sid is known
+			// (pre-ack guard proven separately by TestNoUpdateSubscriptionBeforeAck),
+			// so EVERY captured update must echo the server-assigned sid.
+			if !strings.Contains(s, `"sids":[9001]`) {
+				t.Fatalf("update_subscription missing echoed sid (would error code 12): %.120s", s)
+			}
+			if strings.Contains(s, `"action":"get_snapshot"`) {
+				sawGetSnap = true
 				sawSID = true
 			}
-		}
-		if strings.Contains(s, `"type":"subscribed"`) {
-			continue
+			if strings.Contains(s, `"action":"add_markets"`) && strings.Contains(s, `"KXT-3"`) {
+				sawAdd = true
+			}
 		}
 	}
 	if !sawSubscribe {
@@ -246,14 +256,68 @@ func TestUpdateSubscriptionEnvelopeAndEmptyBoot(t *testing.T) {
 	if sawNull {
 		t.Fatal("subscribe carried \"market_tickers\":null — live-wire bug (§2)")
 	}
-	if !sawGetSnap {
-		t.Fatal("no get_snapshot update sent")
+	if !sawGetSnap || !sawSID {
+		t.Fatal("no get_snapshot with echoed sid sent after ack")
 	}
-	if !sawSID {
-		t.Fatal("get_snapshot did not echo the server-assigned sid [9001]")
+	if !sawAdd {
+		t.Fatal("hot-set diff add_markets not sent after the ack (M1-HOTFIX-2 §3)")
 	}
 	cancel()
 	<-done
+}
+
+// M1-HOTFIX-2 §2/§3: while the server never acks (sid == 0), NO
+// update_subscription may be sent — only the subscribe itself.
+func TestNoUpdateSubscriptionBeforeAck(t *testing.T) {
+	bus, _ := audit.NewBus(t.TempDir(), "t")
+	defer func() { _ = bus.Close() }()
+	var mu sync.Mutex
+	var got [][]byte
+	up := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := up.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		for {
+			_, msg, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			got = append(got, append([]byte(nil), msg...))
+			mu.Unlock()
+			// NO subscribed ack — the client must never send update_subscription.
+		}
+	}))
+	t.Cleanup(srv.Close)
+	_, priv, _ := ed25519.GenerateKey(rand.Reader)
+	cl := &Client{cfg: Config{BaseURL: "https://external-api.kalshi.com", KeyID: "k"}, priv: priv,
+		hc: &http.Client{}, costs: map[string]int{}, defaultCost: 10}
+	hub := read.NewBookHub(bus, 64, time.Minute, 5*time.Second, 2, 100, nil, nil)
+	ws := NewWSClient(cl, bus, hub, WSClientConfig{URL: "ws" + strings.TrimPrefix(srv.URL, "http"),
+		BaseBackoff: 30 * time.Millisecond, MaxBackoff: 120 * time.Millisecond})
+	ctx, cancel := context.WithCancel(context.Background())
+	go ws.Run(ctx)
+
+	ws.SetHotSet([]string{"KXT-1", "KXT-2"})
+	ws.RequestSnapshots([]string{"KXT-1", "KXT-2"})
+	ws.UpdateSubscription([]string{"KXT-3"}, nil)
+	time.Sleep(150 * time.Millisecond) // several poll windows; sid never resolves
+	cancel()
+
+	mu.Lock()
+	msgs := append([][]byte(nil), got...)
+	mu.Unlock()
+	for _, m := range msgs {
+		if strings.Contains(string(m), `"cmd":"update_subscription"`) {
+			t.Fatalf("update_subscription sent while sid==0 (would error code 12): %.120s", string(m))
+		}
+	}
+	if len(msgs) == 0 {
+		t.Fatal("expected at least the subscribe to have been sent")
+	}
 }
 
 // M1-HOTFIX §2: concurrent SetHotSet + requestSnapshotsFor must be race-free
@@ -279,7 +343,7 @@ func TestConcurrentHotSetAndSnapshotsNoRace(t *testing.T) {
 				bad.Add(1)
 			}
 			if c, _ := cmd["cmd"].(string); c == "subscribe" {
-				_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"subscribed","sid":7}`))
+				_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"subscribed","msg":{"channel":"orderbook_delta","sid":7}}`))
 			}
 		}
 	}))

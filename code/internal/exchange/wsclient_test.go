@@ -38,8 +38,9 @@ func TestWSClientReconnectStatesAndSnapshotFirst(t *testing.T) {
 			return
 		}
 		defer conn.Close()
-		// Close after the client's 2nd message on a connection (subscribe +
-		// get_snapshot) — forces the reconnect path.
+		// Ack the subscribe with the live msg.sid envelope so the pre-ack-guarded
+		// get_snapshot flows; close after the client's 2nd local message
+		// (subscribe + get_snapshot) to force the reconnect path.
 		local := int64(0)
 		for {
 			_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
@@ -51,6 +52,9 @@ func TestWSClientReconnectStatesAndSnapshotFirst(t *testing.T) {
 			msgs.Add(1)
 			if strings.Contains(string(msg), "get_snapshot") {
 				snaps.Add(1)
+			}
+			if strings.Contains(string(msg), `"cmd":"subscribe"`) {
+				_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"subscribed","msg":{"channel":"orderbook_delta","sid":42}}`))
 			}
 			if local >= 2 {
 				_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"hello"}`))
