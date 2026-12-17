@@ -25,7 +25,10 @@
       "initial_count_fp": "2.00",
       "fill_count_fp": "2.00",
       "remaining_count_fp": "0.00",
-      "yes_price_dollars": "0.5500"
+      "yes_price_dollars": "0.5500",
+      "taker_fill_cost_dollars": "0.55",
+      "maker_fill_cost_dollars": "0.55",
+      "exchange_index": 2
     }
   ]
 }

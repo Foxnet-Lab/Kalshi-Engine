@@ -7,7 +7,9 @@ package app
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -228,5 +230,144 @@ func TestM4LaneFreezeSentinel(t *testing.T) {
 	}
 	if dd.GateFail != 3 || res.Blocked != true {
 		t.Fatalf("lane-wide freeze must GateFail 3: %+v / %+v", dd, res)
+	}
+}
+
+// fakeLadderModel serves the research pipeline through the role prompt markers
+// (researcher -> communicator -> verifier) so BatchRead emits the FULL event
+// chain (read + communicator + verifier + underwrite) without any injection.
+type fakeLadderModel struct{}
+
+func (fakeLadderModel) Name() string { return "ladder" }
+func (fakeLadderModel) Complete(_ context.Context, prompt string) (string, error) {
+	switch {
+	case strings.Contains(prompt, "role=researcher"):
+		return `{"p_raw":0.7}`, nil
+	case strings.Contains(prompt, "role=communicator"):
+		return `{"probability":0.68,"confidence":0.9,"note":"ok"}`, nil
+	case strings.Contains(prompt, "role=verifier"):
+		return `{"level":0.67,"confidence":0.85}`, nil
+	}
+	return "", errors.New("bad role")
+}
+
+// m4HarnessModels is m4Harness with a working ladder model registered on the
+// research plane (needed for the end-to-end BatchRead->signalLoop test).
+func m4HarnessModels(t *testing.T, batchWait time.Duration) (*M4Runtime, *risk.Ledger, *memory.Store, *audit.Bus) {
+	t.Helper()
+	bus, _ := audit.NewBus(t.TempDir(), "t")
+	t.Cleanup(func() { _ = bus.Close() })
+	mem, err := memory.Open(filepath.Join(t.TempDir(), "m.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = mem.Close() })
+	dir := t.TempDir()
+	led, err := risk.Open(filepath.Join(dir, "risk.json"), nil, risk.Options{
+		MaxDailyExposure: 50, MaxDailyLoss: 30, UWHourlyBudget: 100,
+	}, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { led.Flush() })
+	led.SetLaneCalibration(map[string]int{"sports.nfl": 20}, map[string]domain.EdgeSlicePolicy{})
+	led.SetEquity(100)
+
+	pl := research.NewPlane(research.PlaneOptions{
+		Bus: bus,
+		Conf: config.Resolved{
+			// Router order() = [Primary, Ladder...] — must name the model.
+			Models: config.Models{Primary: "ladder"},
+		},
+		Models: []research.Provider{fakeLadderModel{}},
+	})
+	rt := WireM4(context.Background(), M4Options{
+		Bus: bus, Ledger: led, Memory: mem, ResearchPl: pl,
+		Pipeline: pipeline.DefaultOptions(),
+		Edge:     calib.NewEdgePolicy(5, 10),
+		Armed:    false, Simulate: true, KillDirs: []string{dir},
+		OrderIDPrefix: "t",
+		DomainOf:      func(m domain.Market) string { return "sports.nfl" },
+		MarketOf: func(ticker string) (domain.Market, bool) {
+			return domain.Market{Ticker: ticker, Series: "KXS", Category: "Sports-NFL",
+				Status: "active", Verified: true, CloseAt: time.Now().Add(3 * time.Hour)}, true
+		},
+		BookOf: func(ticker string) (domain.Book, bool) {
+			bid, nobid := 0.52, 0.44
+			return domain.Book{YesBid: &bid, NoBid: &nobid, YesAsk: 0.55, YesSize: 100, NoSize: 100, At: time.Now()}, true
+		},
+		BatchWait: batchWait, BatchMax: 2, MinMoveCents: 2,
+	})
+	t.Cleanup(rt.Close)
+	return rt, led, mem, bus
+}
+
+// M4H1-AUD-03: 10 LOSING settles at modelProb 0.75 (entry 0.55, outcome 0)
+// must NOT graduate the lane out of paper — the vacuous empty-0.5-bucket
+// graduation is gone.
+func TestM4NoVacuousGraduation(t *testing.T) {
+	rt, led, _, _ := m4Harness(t, time.Second)
+	now := time.Now().UTC()
+	for i := 0; i < 10; i++ {
+		tk := "KXC-" + itoa(i)
+		m := domain.Market{Ticker: tk, Series: "KXS", Category: "Sports-NFL",
+			Status: "active", Verified: true, CloseAt: now.Add(3 * time.Hour)}
+		rt.OnFill(m, 0.55, 1, "c", "rp", now, 0.75, "yes")
+		if !rt.OnSettle(m, 0, now.Add(time.Duration(i+1)*time.Hour)) {
+			t.Fatalf("settle %d must apply", i)
+		}
+	}
+	if tier := led.LaneTier("sports.nfl"); tier != "paper" {
+		t.Fatalf("10 losing settles at modelProb 0.75 graduated: tier = %s (want paper)", tier)
+	}
+}
+
+// M4H1-AUD-03 end-to-end: QueueMarkets -> BatchRead -> signalLoop -> DispatchEntry
+// with a REAL ladder model and NO manually injected UnderwritePlan.
+func TestM4E2EBatchToDispatch(t *testing.T) {
+	rt, led, _, _ := m4HarnessModels(t, 30*time.Millisecond)
+	now := time.Now().UTC()
+	m := domain.Market{Ticker: "KXA", Series: "KXS", Category: "Sports-NFL",
+		Status: "active", Verified: true, CloseAt: now.Add(3 * time.Hour)}
+	bid, nobid := 0.52, 0.44
+	bk := domain.Book{YesBid: &bid, NoBid: &nobid, YesAsk: 0.55, YesSize: 100, NoSize: 100, At: now}
+
+	// The change gate must see a changed market: fingerprint includes Seq.
+	items := []research.BatchItem{{Market: m, Book: bk, Corr: "q-e2e"}}
+	rt.QueueMarkets(items)
+
+	held := 0.0
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && held <= 0 {
+		held = led.Snapshot().PerTicker["KXA"].Held
+		time.Sleep(10 * time.Millisecond)
+	}
+	if held <= 0 {
+		t.Fatal("end-to-end batch -> signalLoop -> dispatch produced no paper fill")
+	}
+}
+
+// M4H1-AUD-03: SettlePayload.Outcome parsing — "void"/""/invalid never scores
+// as a settlement win.
+func TestParseOutcome(t *testing.T) {
+	cases := []struct {
+		in   string
+		want float64
+		ok   bool
+	}{
+		{"yes", 1, true},
+		{"no", 0, true},
+		{"0.6", 0.6, true},
+		{"1", 1, true},
+		{"", 0, false},
+		{"void", 0, false},
+		{"unresolved", 0, false},
+		{"banana", 0, false},
+	}
+	for _, c := range cases {
+		got, ok := parseOutcome(c.in)
+		if ok != c.ok || (ok && got != c.want) {
+			t.Fatalf("parseOutcome(%q) = %v/%v, want %v/%v", c.in, got, ok, c.want, c.ok)
+		}
 	}
 }

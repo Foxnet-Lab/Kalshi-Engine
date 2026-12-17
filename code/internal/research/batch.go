@@ -136,6 +136,9 @@ func (p *Pipeline) BatchRead(ctx context.Context, items []BatchItem) {
 			}
 			p.emit(domain.EvVerifierVerdict, "verifier", it.Market.Ticker, it.Corr, domain.VerifierVerdictPayload{
 				Level: clamp01(vp.Level), Confidence: clamp01(vp.Confidence), Model: prov3.Name()})
+			// M4-HOTFIX-2 §3.2: per-strike underwrite with a UNIQUE correlation
+			// id so the signal loop can join the plan to this strike.
+			_ = p.underwrite(it.Market, it.Book, est, it.Corr+"-uw")
 			_ = prov2
 		}
 	}

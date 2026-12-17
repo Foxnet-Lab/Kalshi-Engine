@@ -100,11 +100,9 @@ func (r CreateOrderV2Request) Validate() error {
 	return nil
 }
 
-// OrderGroupV2Request mirrors POST /trade-api/v2/portfolio/order_groups/create.
-// Exactly one of ContractsLimit (int64 >= 1) or ContractsLimitFP
-// (FixedPointCount) is set.
+// OrderGroupV2Request mirrors POST /trade-api/v2/portfolio/order_groups/create
+// (M4H1-AUD-01: no `name` field on the wire).
 type OrderGroupV2Request struct {
-	Name             string `json:"name"`
 	ContractsLimit   int64  `json:"contracts_limit,omitempty"`
 	ContractsLimitFP string `json:"contracts_limit_fp,omitempty"`
 	Subaccount       int64  `json:"subaccount,omitempty"`
@@ -126,6 +124,8 @@ type ExitTriggerV2 struct {
 }
 
 // AmendOrderV2Request mirrors POST .../events/orders/{order_id}/amend.
+// ExpirationTime is a *int64 Unix epoch SECONDS (omitempty): an explicit 0
+// REMOVES expiry, nil omits the field (M4H1-AUD-01).
 type AmendOrderV2Request struct {
 	Ticker               string `json:"ticker"`
 	Side                 string `json:"side"` // "bid"|"ask"
@@ -133,7 +133,7 @@ type AmendOrderV2Request struct {
 	Price                string `json:"price,omitempty"`
 	ClientOrderID        string `json:"client_order_id,omitempty"`
 	UpdatedClientOrderID string `json:"updated_client_order_id,omitempty"`
-	ExpirationTime       string `json:"expiration_time,omitempty"`
+	ExpirationTime       *int64 `json:"expiration_time,omitempty"`
 	ExchangeIndex        int64  `json:"exchange_index,omitempty"`
 }
 
@@ -145,11 +145,11 @@ type DecreaseOrderV2Request struct {
 	MarketTicker  string `json:"market_ticker,omitempty"`
 }
 
-// CancelOrderV2Params are the DELETE query parameters.
+// CancelOrderV2Params are the DELETE query parameters (M4H1-AUD-01: the V2
+// delete only accepts exchange_index + market_ticker — NOT subaccount).
 type CancelOrderV2Params struct {
 	ExchangeIndex int64
 	MarketTicker  string
-	Subaccount    int64
 }
 
 // CreateOrderV2Response is the 201 write reply: TOP-LEVEL fields only. No
@@ -172,10 +172,26 @@ type CancelOrderV2Response struct {
 	TSMS          int64  `json:"ts_ms"`
 }
 
-// AmendOrderV2Response / DecreaseOrderV2Response reuse the cancel shape
-// (order_id + client_order_id + reduced_by + ts_ms).
-type AmendOrderV2Response = CancelOrderV2Response
-type DecreaseOrderV2Response = CancelOrderV2Response
+// AmendOrderV2Response is the POST .../amend reply (M4H1-AUD-01): nullable
+// remaining_count/fill_count + averages — NO reduced_by.
+type AmendOrderV2Response struct {
+	OrderID          string `json:"order_id"`
+	ClientOrderID    string `json:"client_order_id"`
+	RemainingCount   string `json:"remaining_count"`    // nullable FixedPointCount
+	FillCount        string `json:"fill_count"`         // nullable FixedPointCount
+	AverageFillPrice string `json:"average_fill_price"` // FixedPointDollars
+	AverageFeePaid   string `json:"average_fee_paid"`   // FixedPointDollars
+	TSMS             int64  `json:"ts_ms"`
+}
+
+// DecreaseOrderV2Response is the POST .../decrease reply (M4H1-AUD-01):
+// required remaining_count — NO reduced_by.
+type DecreaseOrderV2Response struct {
+	OrderID        string `json:"order_id"`
+	ClientOrderID  string `json:"client_order_id"`
+	RemainingCount string `json:"remaining_count"` // required FixedPointCount
+	TSMS           int64  `json:"ts_ms"`
+}
 
 // OrderResult is the typed outcome the gateway consumes. FillCount/
 // RemainingCount come from the V2 write response (or the read shapes on the
@@ -194,10 +210,24 @@ type OrderResult struct {
 	BookSide         string  // reads only: bid|ask
 	OutcomeSide      string  // reads only: yes|no
 	YesPrice         float64 // reads only: yes_price_dollars
+	TakerFillCost    float64 // reads only: taker_fill_cost_dollars
+	MakerFillCost    float64 // reads only: maker_fill_cost_dollars
 	ExchangeIndex    int64
 	ReducedBy        float64
 	TSMS             int64
 	Raw              json.RawMessage
+}
+
+// FillVWAP is the reconciled fill price (M4H1-AUD-01): (taker + maker fill
+// cost) / fill_count when filled, else the yes_price_dollars fallback — so
+// EvOrderPlaced.Price is never 0 on a reconciled order.
+func (r OrderResult) FillVWAP() float64 {
+	if r.FillCount > 0 {
+		if vwap := (r.TakerFillCost + r.MakerFillCost) / r.FillCount; vwap > 0 {
+			return vwap
+		}
+	}
+	return r.YesPrice
 }
 
 // Filled reports any filled quantity (V2 201 derived state).
@@ -227,7 +257,7 @@ func (c *Client) PlaceOrder(ctx context.Context, req CreateOrderV2Request) (Orde
 }
 
 // CancelOrder DELETEs .../events/orders/{order_id} with the shard + market
-// query params.
+// query params (V2 accepts exchange_index + market_ticker ONLY).
 func (c *Client) CancelOrder(ctx context.Context, orderID string, p CancelOrderV2Params) (CancelOrderV2Response, error) {
 	params := url.Values{}
 	if p.ExchangeIndex > 0 {
@@ -235,9 +265,6 @@ func (c *Client) CancelOrder(ctx context.Context, orderID string, p CancelOrderV
 	}
 	if p.MarketTicker != "" {
 		params.Set("market_ticker", p.MarketTicker)
-	}
-	if p.Subaccount != 0 {
-		params.Set("subaccount", fmt.Sprintf("%d", p.Subaccount))
 	}
 	body, err := c.do(ctx, http.MethodDelete, V2EventsOrdersPath, orderID, nil, params)
 	if err != nil {
@@ -328,20 +355,25 @@ func orderResultFromV2(v2 CreateOrderV2Response, raw []byte) OrderResult {
 	}
 }
 
-// orderRow is the /portfolio/orders list/get row (read shape).
+// orderRow is the /portfolio/orders list/get row (read shape). M4H1-AUD-01:
+// exchange_index + taker/maker_fill_cost_dollars feed the reconciled fill
+// VWAP so EvOrderPlaced never emits Price = 0.
 type orderRow struct {
-	OrderID          string `json:"order_id"`
-	ClientOrderID    string `json:"client_order_id"`
-	Ticker           string `json:"ticker"`
-	Side             string `json:"side"`
-	Status           string `json:"status"`
-	BookSide         string `json:"book_side"`
-	OutcomeSide      string `json:"outcome_side"`
-	InitialCountFP   string `json:"initial_count_fp"`
-	FillCountFP      string `json:"fill_count_fp"`
-	RemainingCountFP string `json:"remaining_count_fp"`
-	YesPriceDollars  string `json:"yes_price_dollars"`
-	NoPriceDollars   string `json:"no_price_dollars,omitempty"`
+	OrderID              string `json:"order_id"`
+	ClientOrderID        string `json:"client_order_id"`
+	Ticker               string `json:"ticker"`
+	Side                 string `json:"side"`
+	Status               string `json:"status"`
+	BookSide             string `json:"book_side"`
+	OutcomeSide          string `json:"outcome_side"`
+	InitialCountFP       string `json:"initial_count_fp"`
+	FillCountFP          string `json:"fill_count_fp"`
+	RemainingCountFP     string `json:"remaining_count_fp"`
+	YesPriceDollars      string `json:"yes_price_dollars"`
+	NoPriceDollars       string `json:"no_price_dollars,omitempty"`
+	TakerFillCostDollars string `json:"taker_fill_cost_dollars"`
+	MakerFillCostDollars string `json:"maker_fill_cost_dollars"`
+	ExchangeIndex        int64  `json:"exchange_index"`
 }
 
 func orderRowToResult(r orderRow) OrderResult {
@@ -352,6 +384,9 @@ func orderRowToResult(r orderRow) OrderResult {
 		FillCount:      parseFPSafe(r.FillCountFP),
 		RemainingCount: parseFPSafe(r.RemainingCountFP),
 		YesPrice:       parseFPSafe(r.YesPriceDollars),
+		ExchangeIndex:  r.ExchangeIndex,
+		TakerFillCost:  parseFPSafe(r.TakerFillCostDollars),
+		MakerFillCost:  parseFPSafe(r.MakerFillCostDollars),
 	}
 }
 

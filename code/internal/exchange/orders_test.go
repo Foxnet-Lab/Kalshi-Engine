@@ -216,8 +216,13 @@ func TestCancelAmendDecreaseV2(t *testing.T) {
 	if amendPath == "" || amendBody["side"] != "bid" || amendBody["count"] != "2.00" {
 		t.Fatalf("amend = %s %v", amendPath, amendBody)
 	}
-	if am.ReducedBy != "1.00" {
-		t.Fatalf("amend reduced_by = %v", am.ReducedBy)
+	// M4H1-AUD-01: the amend reply carries remaining/fill counts, NEVER
+	// reduced_by.
+	if am.RemainingCount != "2.00" || am.FillCount != "1.00" {
+		t.Fatalf("amend remaining/fill = %v/%v", am.RemainingCount, am.FillCount)
+	}
+	if _, ok := amendBody["reduced_by"]; ok {
+		t.Fatal("reduced_by leaked into the amend request")
 	}
 
 	dec, err := cl.DecreaseOrder(context.Background(), oid, DecreaseOrderV2Request{ReduceBy: "2.00", ExchangeIndex: 2})
@@ -227,8 +232,41 @@ func TestCancelAmendDecreaseV2(t *testing.T) {
 	if decreasePath == "" || decreaseBody["reduce_by"] != "2.00" {
 		t.Fatalf("decrease = %s %v", decreasePath, decreaseBody)
 	}
-	if dec.ReducedBy != "2.00" {
-		t.Fatalf("decrease reduced_by = %v", dec.ReducedBy)
+	if dec.RemainingCount != "1.00" {
+		t.Fatalf("decrease remaining = %v", dec.RemainingCount)
+	}
+}
+
+func TestAmendExpirationTimeEncoding(t *testing.T) {
+	var says0, saysNil *int64
+	var bodies []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		b, _ := io.ReadAll(r.Body)
+		var m map[string]any
+		_ = json.Unmarshal(b, &m)
+		bodies = append(bodies, m)
+		_, _ = w.Write(fixtureBody(t, "order_amended.json"))
+	}))
+	t.Cleanup(srv.Close)
+	cl := orderClient(t, srv)
+	oid := "01a270af-ef60-7ba0-8e3d-79ac47f3f9b1"
+
+	zero := int64(0)
+	future := int64(1766000000)
+	says0, saysNil = &zero, nil
+	_, _ = cl.AmendOrder(context.Background(), oid, AmendOrderV2Request{Ticker: "KXA", Side: SideBid, Count: "1.00", ExpirationTime: says0})
+	_, _ = cl.AmendOrder(context.Background(), oid, AmendOrderV2Request{Ticker: "KXA", Side: SideBid, Count: "1.00", ExpirationTime: saysNil})
+	_, _ = cl.AmendOrder(context.Background(), oid, AmendOrderV2Request{Ticker: "KXA", Side: SideBid, Count: "1.00", ExpirationTime: &future})
+
+	if _, ok := bodies[0]["expiration_time"]; !ok || bodies[0]["expiration_time"] != float64(0) {
+		t.Fatalf("explicit 0 must be SENT (removes expiry): %v", bodies[0])
+	}
+	if _, ok := bodies[1]["expiration_time"]; ok {
+		t.Fatalf("nil must OMIT the field: %v", bodies[1])
+	}
+	if bodies[2]["expiration_time"] != float64(future) {
+		t.Fatalf("future epoch not encoded: %v", bodies[2])
 	}
 }
 
@@ -250,7 +288,7 @@ func TestOrderGroupV2(t *testing.T) {
 	cl := orderClient(t, srv)
 
 	grp, err := cl.CreateOrderGroup(context.Background(), OrderGroupV2Request{
-		Name: "kxa-cap", ContractsLimitFP: "15.00", ExchangeIndex: 3,
+		ContractsLimitFP: "15.00", ExchangeIndex: 3,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -260,6 +298,9 @@ func TestOrderGroupV2(t *testing.T) {
 	}
 	if groupBody["contracts_limit_fp"] != "15.00" || groupBody["contracts_limit"] != nil {
 		t.Fatalf("group body = %v", groupBody)
+	}
+	if _, ok := groupBody["name"]; ok {
+		t.Fatal("non-existent name field leaked into order_groups/create (M4H1-AUD-01)")
 	}
 }
 
@@ -316,5 +357,30 @@ func TestReconcileOrderByUUID(t *testing.T) {
 	}
 	if got.Status != "resting" || got.FillCount != 0 || got.RemainingCount != 3 || got.YesPrice != 0.55 {
 		t.Fatalf("reconciled uuid = %+v", got)
+	}
+}
+
+// M4H1-AUD-01: reconciled orders carry taker/maker fill cost + exchange index,
+// and FillVWAP = (taker+maker)/fill_count (never 0).
+func TestReconcileFillVWAP(t *testing.T) {
+	row := orderRow{
+		OrderID: "01c481cf-cc71-adc0-bf5e-a2ce69f6c4d4", ClientOrderID: "kalshi_ambiguous",
+		Status: "executed", BookSide: "bid", OutcomeSide: "yes",
+		FillCountFP: "2.00", RemainingCountFP: "0.00", YesPriceDollars: "0.5500",
+		TakerFillCostDollars: "0.55", MakerFillCostDollars: "0.55", ExchangeIndex: 2,
+	}
+	res := orderRowToResult(row)
+	if vwap := res.FillVWAP(); vwap != 0.55 {
+		t.Fatalf("FillVWAP = %v, want 0.55 ((0.55+0.55)/2)", vwap)
+	}
+	if res.ExchangeIndex != 2 {
+		t.Fatalf("exchange_index = %d, want 2", res.ExchangeIndex)
+	}
+	// Fallback: no fills -> yes_price_dollars.
+	row2 := row
+	row2.FillCountFP = "0.00"
+	row2.TakerFillCostDollars, row2.MakerFillCostDollars = "", ""
+	if vwap := orderRowToResult(row2).FillVWAP(); vwap != 0.55 {
+		t.Fatalf("FillVWAP fallback = %v, want yes_price 0.55", vwap)
 	}
 }

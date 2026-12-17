@@ -16,6 +16,7 @@ import (
 	"context"
 	"math"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -189,8 +190,15 @@ func (rt *M4Runtime) EvaluateExit(ctx context.Context, m domain.Market, pos doma
 // single writer; the app memo feeds the §8.1 sample at settle time.
 func (rt *M4Runtime) OnFill(m domain.Market, price, size float64, corr, passFP string,
 	passTS time.Time, modelProb float64, side string) {
-	rt.gw.OnFill(m, price, size, corr, passFP, "", "")
-	if size <= 0 {
+	rt.OnFillPayload(m, domain.FillPayload{Price: price, Count: size}, corr, passFP, passTS, modelProb, side)
+}
+
+// OnFillPayload is the payload-aware fill intake: it threads trade_id/order_id
+// into the gateway's partial-fill dedup (M4H1-AUD-02).
+func (rt *M4Runtime) OnFillPayload(m domain.Market, p domain.FillPayload, corr, passFP string,
+	passTS time.Time, modelProb float64, side string) {
+	rt.gw.OnFill(m, p.Price, p.Count, corr, passFP, p.TradeID, p.OrderID)
+	if p.Count <= 0 {
 		return // exits shrink the position; only ENTRY fills seed edge/hypotheses
 	}
 	// WS replay of an immediate fill (same pass) must not double-record.
@@ -203,12 +211,12 @@ func (rt *M4Runtime) OnFill(m domain.Market, price, size float64, corr, passFP s
 	if modelProb > 0 && rt.edge != nil && rt.opts.DomainOf != nil {
 		rt.fills[m.Ticker] = &fillMemo{
 			domainName: rt.opts.DomainOf(m), side: side, modelProb: modelProb,
-			entry: price, placedAt: passTS, capital: price * size,
+			entry: p.Price, placedAt: passTS, capital: p.Price * p.Count,
 		}
 	}
 	rt.mu.Unlock()
 	rt.recordHypothesis(m, domain.Signal{ResearchPassID: passFP,
-		PassTS: passTS, PYesCal: modelProb}, price, corr)
+		PassTS: passTS, PYesCal: modelProb}, p.Price, corr)
 }
 
 // OnSettle intakes a settle (boundaries 2, 3, 4): the ledger dedups via
@@ -231,23 +239,40 @@ func (rt *M4Runtime) state() domain.RiskState {
 	return rt.led.Snapshot()
 }
 
-// signalLoop (M4-AUD-04) consumes the research bus and drives the write plane
-// end-to-end: research.read + verifier.verdict + underwrite.plan for one
-// correlation id assemble a Signal, then EvaluateAndDispatch; user WS fills
-// (agent != "write") feed OnFill; settles feed OnSettle.
+// signalLoop (M4-AUD-04 / M4H1-AUD-03) consumes the research bus and drives
+// the write plane end-to-end: research.read + communicator.estimate +
+// verifier.verdict + underwrite.plan for one (corr, ticker) assemble a Signal
+// then EvaluateAndDispatch; user WS fills (agent != "write") feed
+// OnFillPayload; settles feed OnSettle. Accumulators are keyed by
+// corr|ticker (ticker stored on the acc), derive pCal from the communicator,
+// VerifierLevel/Conf from the verifier, match plans by ticker fallback (the
+// per-strike BatchRead underwrite uses a "-uw" corr), and evict stale entries
+// (bounded).
 func (rt *M4Runtime) signalLoop(ctx context.Context) {
 	if rt.bus == nil {
 		return
 	}
 	sub := rt.bus.Subscribe(audit.Lossy, 512)
 	type acc struct {
-		passID, fp          string
-		pRaw, pCal, conf    float64
-		hasVerdict, hasPlan bool
-		plan                domain.UnderwritePlan
-		ts                  time.Time
+		key, ticker           string
+		passID, fp            string
+		pRaw, pCal, conf      float64
+		verifLevel, verifConf float64
+		hasVerdict, hasPlan   bool
+		plan                  domain.UnderwritePlan
+		ts                    time.Time
 	}
 	accs := map[string]*acc{}
+	var order []string // FIFO eviction of incomplete accs
+	const maxAccs = 512
+	findByTicker := func(ticker string) *acc {
+		for _, a := range accs {
+			if a.ticker == ticker {
+				return a
+			}
+		}
+		return nil
+	}
 	go func() {
 		for {
 			select {
@@ -256,32 +281,52 @@ func (rt *M4Runtime) signalLoop(ctx context.Context) {
 			case <-rt.done:
 				return
 			case ev := <-sub:
+				key := ev.CorrelationID + "|" + ev.Ticker
+				getAcc := func() *acc {
+					a := accs[key]
+					if a == nil {
+						a = &acc{key: key, ticker: ev.Ticker}
+						accs[key] = a
+						order = append(order, key)
+					}
+					return a
+				}
 				switch ev.Type {
 				case domain.EvResearchRead:
 					if p, ok := ev.Payload.(domain.ResearchReadPayload); ok {
-						a := accs[ev.CorrelationID]
-						if a == nil {
-							a = &acc{}
-							accs[ev.CorrelationID] = a
-						}
+						a := getAcc()
 						a.passID, a.fp, a.pRaw = p.PassID, p.ContextFingerprint, p.PRaw
 						a.ts = ev.TS
 					}
+				case domain.EvCommunicatorEst:
+					// M4H1-AUD-03: pCal comes from the COMMUNICATOR (matches
+					// Pipeline.llmPass: PYesCal = cp.Probability).
+					if p, ok := ev.Payload.(domain.CommunicatorEstimatePayload); ok {
+						a := getAcc()
+						a.pCal, a.conf = p.Probability, p.Confidence
+						if a.passID == "" {
+							a.passID = p.PassID
+						}
+					}
 				case domain.EvVerifierVerdict:
 					if p, ok := ev.Payload.(domain.VerifierVerdictPayload); ok {
-						a := accs[ev.CorrelationID]
-						if a == nil {
-							a = &acc{}
-							accs[ev.CorrelationID] = a
+						a := getAcc()
+						a.verifLevel, a.verifConf, a.hasVerdict = p.Level, p.Confidence, true
+						if a.pCal <= 0 {
+							a.pCal = p.Level
 						}
-						a.pCal, a.conf, a.hasVerdict = p.Level, p.Confidence, true
+						a.conf = p.Confidence
 					}
 				case domain.EvUnderwritePlan:
 					if p, ok := ev.Payload.(domain.UnderwritePlanPayload); ok {
-						a := accs[ev.CorrelationID]
+						// BatchRead gives each strike its own "-uw" corr — join
+						// by ticker when the exact key has no acc.
+						a := accs[key]
 						if a == nil {
-							a = &acc{}
-							accs[ev.CorrelationID] = a
+							a = findByTicker(ev.Ticker)
+						}
+						if a == nil {
+							a = getAcc()
 						}
 						a.plan = domain.UnderwritePlan{
 							Approved: p.Approved, MaxContracts: p.MaxContracts,
@@ -297,49 +342,78 @@ func (rt *M4Runtime) signalLoop(ctx context.Context) {
 					}
 					if p, ok := ev.Payload.(domain.FillPayload); ok {
 						if m, ok := rt.opts.MarketOf(ev.Ticker); ok {
-							rt.OnFill(m, p.Price, p.Count, ev.CorrelationID, "", ev.TS, 0, yesSide(p))
+							rt.OnFillPayload(m, p, ev.CorrelationID, "", ev.TS, 0, yesSide(p))
 						}
 					}
 				case domain.EvSettle:
 					if m, ok := rt.opts.MarketOf(ev.Ticker); ok {
 						if p, ok := ev.Payload.(domain.SettlePayload); ok {
-							outcome := 1.0
-							if p.Outcome == "no" {
-								outcome = 0
+							outcome, ok := parseOutcome(p.Outcome)
+							if !ok {
+								continue // void / empty / invalid: skip scoring
 							}
 							rt.OnSettle(m, outcome, ev.TS)
 						}
 					}
 				}
+				// Bounded eviction of stale incomplete accs (FIFO).
+				for len(accs) > maxAccs && len(order) > 0 {
+					old := order[0]
+					order = order[1:]
+					if a, ok := accs[old]; ok && !(a.hasVerdict && a.hasPlan) {
+						delete(accs, old)
+						if len(accs) <= maxAccs {
+							break
+						}
+					}
+				}
 				// Assemble + dispatch once read+verdict+plan are complete.
-				for cid, a := range accs {
+				for key, a := range accs {
 					if !a.hasVerdict || !a.hasPlan || a.passID == "" {
 						continue
 					}
-					m, ok := rt.opts.MarketOf(ev.Ticker)
+					m, ok := rt.opts.MarketOf(a.ticker)
 					if !ok {
-						delete(accs, cid)
+						delete(accs, key)
 						continue
 					}
 					b, bok := rt.opts.BookOf(m.Ticker)
 					sig := domain.Signal{
 						Source: "m4.signal", PYesRaw: a.pRaw, PYesCal: a.pCal,
-						Confidence: a.conf, ExpiresAt: time.Now().UTC().Add(10 * time.Minute),
+						Confidence: a.conf, VerifierLevel: a.verifLevel, VerifierConf: a.verifConf,
+						ExpiresAt:      time.Now().UTC().Add(10 * time.Minute),
 						ResearchPassID: a.passID, PassTS: a.ts, ContextFingerprint: a.fp,
 					}
-					corr := cid
 					if bok {
-						_, _, _ = rt.EvaluateAndDispatch(ctx, m, b, sig, a.plan, corr)
+						_, _, _ = rt.EvaluateAndDispatch(ctx, m, b, sig, a.plan, a.key)
 					}
-					delete(accs, cid)
+					delete(accs, key)
 				}
 			}
 		}
 	}()
 }
 
+// parseOutcome maps SettlePayload.Outcome to a score: "yes" -> 1, "no" -> 0,
+// a valid float in [0,1] -> the scalar; "void" / "" / invalid -> not ok
+// (M4H1-AUD-03: never score void/empty as 1.0).
+func parseOutcome(o string) (float64, bool) {
+	switch o {
+	case "yes":
+		return 1, true
+	case "no":
+		return 0, true
+	case "", "void", "null", "unresolved":
+		return 0, false
+	}
+	if v, err := strconv.ParseFloat(strings.TrimSpace(o), 64); err == nil && v >= 0 && v <= 1 {
+		return v, true
+	}
+	return 0, false
+}
+
 func yesSide(p domain.FillPayload) string {
-	return "yes"
+	return "yes" // WS fill stream carries YES-leg fills (V2 side mapping elsewhere)
 }
 
 // recordHypothesis is boundary 5 (entry): every research-driven entry fill
@@ -393,7 +467,9 @@ func (rt *M4Runtime) onSettledRegistration(m domain.Market, outcome float64, set
 		Capital: memo.capital,
 	})
 	rt.pushCalibration(m)
-	rt.graduationCheck(m, side)
+	// M4H1-AUD-03: the memo is captured BEFORE delete — graduate on the REAL
+	// model prob, never an empty 0.5 fallback bucket.
+	rt.graduationCheck(m, side, memo.modelProb)
 }
 
 // pushCalibration pushes the current lane counts + edge policies into the
@@ -421,9 +497,12 @@ func (rt *M4Runtime) pushCalibration(m domain.Market) {
 	rt.led.SetLaneCalibration(calibN, policies)
 }
 
-// graduationCheck is boundary 3: n >= 10 + Brier skill -> the paper->probation
-// -> live ladder advances for the lane (Ledger.Graduate audits the transition).
-func (rt *M4Runtime) graduationCheck(m domain.Market, side string) {
+// graduationCheck is boundary 3: lane n >= 10 + REAL Brier skill (BrierDelta
+// <= 0 on ACTUAL lane metrics with a computed slice — State "ok") advances the
+// paper->probation->live ladder. M4H1-AUD-03: `modelProb` is the settle's own
+// memo prob (never an empty 0.5 fallback), and "insufficient_sample" never
+// counts as skill.
+func (rt *M4Runtime) graduationCheck(m domain.Market, side string, modelProb float64) {
 	if rt.led == nil || rt.opts.DomainOf == nil {
 		return
 	}
@@ -432,20 +511,10 @@ func (rt *M4Runtime) graduationCheck(m domain.Market, side string) {
 	if n < 10 {
 		return
 	}
-	v := rt.edge.Verdict(domainName, m.Series, side, floorBucket(rt.modelProbOf(m)))
+	v := rt.edge.Verdict(domainName, m.Series, side, floorBucket(modelProb))
+	skilled := v.State == "ok" && v.BrierDelta <= 0
 	tier := rt.led.LaneTier(domainName)
-	_ = rt.led.Graduate(domainName, tier, n, v.BrierDelta <= 0)
-}
-
-// modelProbOf returns the memoized model prob for the market (the edge-bucket
-// key — M4-AUD-04), falling back to a plain 0.5 when no memo exists.
-func (rt *M4Runtime) modelProbOf(m domain.Market) float64 {
-	rt.mu.Lock()
-	defer rt.mu.Unlock()
-	if memo := rt.fills[m.Ticker]; memo != nil && memo.modelProb > 0 {
-		return memo.modelProb
-	}
-	return 0.5
+	_ = rt.led.Graduate(domainName, tier, n, skilled)
 }
 
 // QueueMarkets feeds the change-gated §10.5 batcher (boundary 6): markets the

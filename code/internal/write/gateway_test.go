@@ -371,3 +371,104 @@ func TestGatewayV2RequestShape(t *testing.T) {
 		t.Fatal("legacy path used")
 	}
 }
+
+// M4H1-AUD-02 partial-fill WS dedup: a 3-contract order fills 1 immediately
+// (Held 1) -> WS replays fill #1 (Held 1) -> rest fills #2/#3 (Held 2, 3) ->
+// any extra replay stays Held 3.
+func TestGatewayPartialFillWSDedup(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(readFixture(t, "order_partial.json"))
+	}))
+	t.Cleanup(srv.Close)
+	g, led := newGateway(t, srv, true, false, 100)
+	seedCalibration(t, led)
+	m, b := bookAt()
+	d, sig, plan := approvedDecision(3)
+	oid := "01a270af-ef60-7ba0-8e3d-79ac47f3f9b1"
+
+	res, err := g.DispatchEntry(context.Background(), m, b, d, sig, plan, "c-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Status != "partial" || led.Snapshot().PerTicker["KXA"].Held != 1 {
+		t.Fatalf("immediate partial: res=%+v held=%v", res, led.Snapshot().PerTicker["KXA"].Held)
+	}
+	fill := func(tradeID string, size float64) {
+		g.OnFill(m, 0.55, size, "c", "", tradeID, oid)
+	}
+	fill("t1", 1) // WS replay of the immediate fill -> no change
+	if h := led.Snapshot().PerTicker["KXA"].Held; h != 1 {
+		t.Fatalf("after t1 replay held=%v, want 1", h)
+	}
+	fill("t2", 1) // rest fill #2
+	if h := led.Snapshot().PerTicker["KXA"].Held; h != 2 {
+		t.Fatalf("after t2 held=%v, want 2", h)
+	}
+	fill("t3", 1) // rest fill #3
+	if h := led.Snapshot().PerTicker["KXA"].Held; h != 3 {
+		t.Fatalf("after t3 held=%v, want 3", h)
+	}
+	fill("t4", 1) // replay of #2 with a new trade id -> covered clamp keeps 3
+	if h := led.Snapshot().PerTicker["KXA"].Held; h != 3 {
+		t.Fatalf("after replay held=%v, want 3 (covered clamp)", h)
+	}
+}
+
+// M4H1-AUD-02: E2/E3 protective LIMIT exits PLACE (only HOLD/size<=0 block),
+// with TIF good_till_canceled and NO reduce_only.
+func TestGatewayExitLIMITPlaces(t *testing.T) {
+	var req map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(readFixture(t, "order_resting.json"))
+	}))
+	t.Cleanup(srv.Close)
+	g, led := newGateway(t, srv, true, false, 100)
+	seedCalibration(t, led)
+	m, _ := bookAt()
+	// Loss-floor breach: E3 returns LIMIT @ floor with GateFail 3 — must place.
+	big := domain.Position{Ticker: "KXA", Side: "yes", Count: 100, EntryAvg: 0.9}
+	// Persist the held position so E1 passes inside DecideExit.
+	led.RecordFill(m, 0.9, 100, "c", "fp", time.Now(), false)
+	bid, nobid := 0.02, 0.96
+	wideBook := domain.Book{YesBid: &bid, NoBid: &nobid, YesAsk: 0.60, YesSize: 100, NoSize: 100, At: time.Now()}
+
+	res, err := g.DispatchExit(context.Background(), m, big, wideBook,
+		domain.ExitRequest{Reason: "dead_money", ReferencePrice: 0}, "c-exit")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Blocked {
+		t.Fatalf("protective LIMIT exit must place: %+v", res)
+	}
+	if req["time_in_force"] != "good_till_canceled" {
+		t.Fatalf("LIMIT exit TIF = %v, want good_till_canceled", req["time_in_force"])
+	}
+	if v, ok := req["reduce_only"]; ok && v != false {
+		t.Fatalf("LIMIT exit must NOT set reduce_only: %v", req)
+	}
+	if res.OrderID == "" {
+		t.Fatal("LIMIT exit did not reach the exchange")
+	}
+}
+
+// M4H1-AUD-02 §12 F2: entries are YES-leg ONLY — a SELL intent is refused.
+func TestGatewayEntryYesLegOnly(t *testing.T) {
+	g, led := newGateway(t, nil, true, false, 100)
+	seedCalibration(t, led)
+	m, b := bookAt()
+	d, sig, plan := approvedDecision(1)
+	d.Action = "SELL"
+	res, err := g.DispatchEntry(context.Background(), m, b, d, sig, plan, "c-sell")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Blocked || res.BlockReason != "not_approved" {
+		t.Fatalf("SELL entry must be refused (YES-leg-only): %+v", res)
+	}
+	if led.Snapshot().PerTicker["KXA"].Held != 0 {
+		t.Fatal("refused entry must not touch the ledger")
+	}
+}

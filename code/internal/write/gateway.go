@@ -78,9 +78,12 @@ type Gateway struct {
 	serial atomic.Int64 // per-boot client_order_id serial (unique per run)
 
 	fillMu        sync.Mutex
-	filledByOrder map[string]float64 // order_id -> cumulative contracts recorded (dedup)
+	filledByOrder map[string]float64 // order_id -> immediate fills recorded at apply
 	orderInitial  map[string]float64 // order_id -> intended total (fill+remaining)
+	wsSeenByOrder map[string]float64 // order_id -> cumulative WS contracts observed (§2 dedup)
 	tradeSeen     map[string]bool    // WS trade ids already applied (bounded)
+	orderRecency  []string           // FIFO eviction for the per-order maps
+	tradeRecency  []string           // FIFO eviction for tradeSeen
 }
 
 // NewGateway wires the single write boundary. dirs are the KILL_SWITCH search
@@ -90,7 +93,7 @@ func NewGateway(o Options) *Gateway {
 		bus: o.Bus, ledger: o.Ledger, cl: o.Client, opts: o.Pipeline,
 		dirs: o.KillDirs, prefix: o.OrderIDPrefix,
 		filledByOrder: map[string]float64{}, orderInitial: map[string]float64{},
-		tradeSeen: map[string]bool{},
+		wsSeenByOrder: map[string]float64{}, tradeSeen: map[string]bool{},
 	}
 	g.armed.Store(o.Armed)
 	g.sim.Store(o.Simulate)
@@ -156,7 +159,9 @@ func (g *Gateway) paperFill(m domain.Market, price, size float64, corr, passFP s
 // cannot (kill switch file, live arming, hourly budget) — never re-derives risk.
 func (g *Gateway) DispatchEntry(ctx context.Context, m domain.Market, b domain.Book,
 	d domain.Decision, sig domain.Signal, plan domain.UnderwritePlan, corr string) (Result, error) {
-	if d.GateFail != 0 || (d.Action != "BUY" && d.Action != "SELL") {
+	// §12 F2 (M4H1-AUD-02): YES-leg-only entries — a non-BUY action (SELL)
+	// would open a NO/ask leg with sign=+1; refuse before any wire call.
+	if d.GateFail != 0 || d.Action != "BUY" {
 		return Result{Blocked: true, BlockReason: "not_approved"}, nil
 	}
 	if res, err := g.preflight(ctx, m, corr); err != nil {
@@ -202,7 +207,10 @@ func (g *Gateway) DispatchExit(ctx context.Context, m domain.Market, pos domain.
 		Action: ed.Action, Reason: ed.Reason, BookSeq: ed.BookSeq,
 		GateFail: fmt.Sprintf("%d", ed.GateFail),
 	})
-	if ed.GateFail != 0 || ed.Action == "HOLD" {
+	// M4H1-AUD-02: block ONLY HOLD (no-action) or non-positive size. Protective
+	// E2/E3 LIMIT fallbacks (GateFail 2/3) still PLACE — the floor is a bound,
+	// not a refusal.
+	if ed.Action == "HOLD" || ed.Size <= 0 {
 		return Result{Blocked: true, BlockReason: "exit_gate_" + fmt.Sprintf("%d", ed.GateFail)}, nil
 	}
 	if g.sim.Load() || g.cl == nil {
@@ -216,15 +224,25 @@ func (g *Gateway) DispatchExit(ctx context.Context, m domain.Market, pos domain.
 		})
 		return Result{Simulated: true, FillPrice: ed.Price, FillCount: -ed.Size, Status: "simulated_exit"}, nil
 	}
-	// Live exit: sell the exit size at the decided price (LIMIT) via the V2
-	// family — side "ask" sells YES; cancel_order_on_pause protects the
-	// resting sell across maintenance.
+	// Live exit: sell the exit size via the V2 family (side "ask" sells YES).
+	// M4H1-AUD-02: a LIMIT exit rests at the decided price (GTC, no
+	// reduce_only); a MARKET exit is IOC + reduce_only + taker (reduce_only is
+	// only valid with immediate_or_cancel).
 	oid := g.newOrderID()
+	exitTIF := exchange.TIFImmediateOrCancel
+	exitSTP := exchange.STPTakerAtCross
+	exitReduce := true
+	if ed.Action == "LIMIT" {
+		exitTIF = exchange.TIFGoodTillCanceled
+		exitSTP = exchange.STPMaker
+		exitReduce = false
+	}
 	reqV2 := exchange.CreateOrderV2Request{
 		Ticker: m.Ticker, Side: exchange.SideAsk, Count: fmt.Sprintf("%.2f", ed.Size),
 		Price:                   fmt.Sprintf("%.4f", ed.Price),
-		TimeInForce:             exchange.TIFImmediateOrCancel,
-		SelfTradePreventionType: exchange.STPMaker,
+		TimeInForce:             exitTIF,
+		SelfTradePreventionType: exitSTP,
+		ReduceOnly:              exitReduce,
 		ClientOrderID:           oid,
 		CancelOrderOnPause:      true,
 	}
@@ -283,21 +301,27 @@ func (g *Gateway) applyOrderResult(m domain.Market, res exchange.OrderResult, co
 	case res.Filled():
 		status = "partial"
 	}
+	// M4H1-AUD-01: reconciled orders report VWAP from taker/maker fill cost —
+	// never 0 (fall back to the decision price).
+	evPrice := res.FillVWAP()
+	if evPrice <= 0 {
+		evPrice = price
+	}
 	g.emit("write", domain.EvOrderPlaced, m.Ticker, corr, domain.OrderEventPayload{
 		OrderID: res.OrderID, Side: exchangeOutcomeSide(res), Status: status,
-		Price: res.AverageFillPrice, Count: res.FillCount,
+		Price: evPrice, Count: res.FillCount,
 		ExchangeIndex: res.ExchangeIndex,
 	})
-	fillPrice := res.AverageFillPrice
-	if fillPrice <= 0 {
-		fillPrice = price
-	}
 	if res.Filled() {
-		g.recordFillOnce(m, res, sign, corr, passFP, fillPrice)
+		g.recordFillOnce(m, res, sign, corr, passFP, evPrice)
 	}
 	return Result{OrderID: res.OrderID, ExchangeIndex: res.ExchangeIndex,
-		Status: status, FillPrice: fillPrice, FillCount: sign * res.FillCount}
+		Status: status, FillPrice: evPrice, FillCount: sign * res.FillCount}
 }
+
+// maxTrackedOrders bounds the dedup tables so multi-day runs cannot leak
+// memory (M4H1-AUD-02: bounded FIFO eviction below).
+const maxTrackedOrders = 4096
 
 // trackOrder remembers the order's intended total so WS fill dedup has a cap.
 func (g *Gateway) trackOrder(res exchange.OrderResult) {
@@ -312,12 +336,30 @@ func (g *Gateway) trackOrder(res exchange.OrderResult) {
 		} else {
 			g.orderInitial[res.OrderID] = res.FillCount + res.RemainingCount
 		}
+		g.orderRecency = append(g.orderRecency, res.OrderID)
+		g.evictOrdersLocked()
+	}
+}
+
+// evictOrdersLocked drops the oldest tracked orders+trades past the cap (FIFO).
+func (g *Gateway) evictOrdersLocked() {
+	for len(g.orderInitial) > maxTrackedOrders && len(g.orderRecency) > 0 {
+		old := g.orderRecency[0]
+		g.orderRecency = g.orderRecency[1:]
+		delete(g.filledByOrder, old)
+		delete(g.orderInitial, old)
+		delete(g.wsSeenByOrder, old)
+	}
+	for len(g.tradeSeen) > maxTrackedOrders && len(g.tradeRecency) > 0 {
+		old := g.tradeRecency[0]
+		g.tradeRecency = g.tradeRecency[1:]
+		delete(g.tradeSeen, old)
 	}
 }
 
 // recordFillOnce applies the fill to the ledger exactly once per order —
 // including the partial-fill case where a later WS fill event re-reports part
-// of the same size (cumulative offset dedup, M4-AUD-03).
+// of the same size (cumulative offset dedup).
 func (g *Gateway) recordFillOnce(m domain.Market, res exchange.OrderResult, sign float64, corr, passFP string, fillPrice float64) {
 	if res.OrderID == "" {
 		return
@@ -355,8 +397,15 @@ func orderIDOf(tradeID string) string {
 }
 
 // OnFill is the single-writer fill intake from the WS/fill stream (boundary 4).
-// Fills are deduplicated against immediate partial orders (trade_id + per-order
-// cumulative offset, M4-AUD-03).
+// M4H1-AUD-02 partial-fill dedup: trade ids dedup exactly; per order, the
+// covered amount is capped at the intended total —
+//
+//	coveredBefore = min(max(wsPrev, immediate), initial)
+//	coveredAfter  = min(max(wsPrev+size, immediate), initial)
+//
+// and only the delta (when > 0) is forwarded to the ledger, so the immediate
+// partial fill + later WS rest-fills + replays sum to EXACTLY the intended
+// size.
 func (g *Gateway) OnFill(m domain.Market, price, size float64, corr, passFP string, tradeID, orderID string) {
 	if size == 0 {
 		return
@@ -368,19 +417,40 @@ func (g *Gateway) OnFill(m domain.Market, price, size float64, corr, passFP stri
 			return // exact replay of a known trade
 		}
 		g.tradeSeen[tradeID] = true
+		g.tradeRecency = append(g.tradeRecency, tradeID)
+		g.evictOrdersLocked()
 		g.fillMu.Unlock()
 	}
 	if orderID != "" {
 		g.fillMu.Lock()
 		initial := g.orderInitial[orderID]
-		cum := g.filledByOrder[orderID]
-		over := initial > 0 && cum+size > initial+1e-9
+		immediate := g.filledByOrder[orderID]
+		wsPrev := g.wsSeenByOrder[orderID]
+		coveredBefore := minOf(maxOf(wsPrev, immediate), initial)
+		coveredAfter := minOf(maxOf(wsPrev+size, immediate), initial)
+		g.wsSeenByOrder[orderID] = wsPrev + size
+		delta := coveredAfter - coveredBefore
 		g.fillMu.Unlock()
-		if over && size > 0 {
-			return // already covered by the immediate partial fill
+		if delta > 0 {
+			g.ledgerFill(m, delta, price, corr, passFP, tradeID, 0)
 		}
+		return
 	}
 	g.ledgerFill(m, size, price, corr, passFP, tradeID, 0)
+}
+
+func maxOf(a, b float64) float64 {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+func minOf(a, b float64) float64 {
+	if a < b {
+		return a
+	}
+	return b
 }
 
 // OnSettle is the single-writer settle intake: the ledger dedups via

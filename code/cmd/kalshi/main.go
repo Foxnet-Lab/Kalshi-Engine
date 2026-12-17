@@ -19,6 +19,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -445,7 +446,7 @@ func main() {
 		var (
 			bd         *board
 			researchPl *research.Plane
-			hub        *read.BookHub // late-bound by StartM1 (M4 signal loop books)
+			hubPtr     atomic.Pointer[read.BookHub] // late-bound by StartM1 (M4 signal loop books; race-free)
 		)
 		if *m2On {
 			bd = newBoard(cl)
@@ -521,10 +522,10 @@ func main() {
 				},
 				MarketOf: lookupMarket,
 				BookOf: func(ticker string) (domain.Book, bool) {
-					if hub == nil {
-						return domain.Book{}, false
+					if h := hubPtr.Load(); h != nil {
+						return h.Latest(ticker)
 					}
-					return hub.Latest(ticker)
+					return domain.Book{}, false
 				},
 				BatchMax: *llmBatchMax, BatchWait: time.Duration(*llmBatchWaitMS) * time.Millisecond,
 				MinMoveCents: *researchMinMove,
@@ -554,24 +555,55 @@ func main() {
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "  m1: %v\n", err)
 			} else {
-				// Bind the hub so the M4 signal loop can read live books.
-				hub = rt.Hub
+				// Bind the hub so the M4 signal loop can read live books
+				// (atomic — read by the signalLoop goroutine).
+				hubPtr.Store(rt.Hub)
 				fmt.Printf("  m1: book hub + ws (%s) + sweeper online (hot=%d)\n",
 					mws, rt.Hub.Stats().Hot)
 			}
 			// M2 research plane (M2-SPEC §5): context assembler + canonical
 			// /live_data feeds + LLM pipeline + v2 underwriter + AGENTS tab.
-			// Providers are registered by future vendor wiring; with none the
-			// pipeline degrades to publish-only per §18.7 (never blocks).
+			// M4H1-AUD-03: with the write plane live, StartResearch market
+			// ticks are ROUTED through the change-gated §10.5 batcher
+			// (m4.QueueMarkets -> research.Pipeline.BatchRead) so siblings
+			// share one researcher pass; without a ledger the per-market
+			// StartResearch loop remains the fallback.
 			if *m2On && rt != nil && err == nil && researchPl != nil {
-				rr := app.StartResearch(runCtx, bus, app.ResearchWiring{
-					Plane:   researchPl,
-					Markets: bd.Markets,
-					Books:   rt.Hub.Latest,
-					Corr:    func(string) string { return newCorrID() }, // per-pass (M2-AUD-03)
-					Cadence: 30 * time.Second,
-				})
-				_ = rr
+				if m4 != nil {
+					researchPl.Feeds.Start(runCtx)
+					var first sync.Once
+					tk := time.NewTicker(30 * time.Second)
+					defer tk.Stop()
+					go func() {
+						queue := func() {
+							items := make([]research.BatchItem, 0, 64)
+							for _, mk := range bd.Markets() {
+								if b, ok := rt.Hub.Latest(mk.Ticker); ok {
+									items = append(items, research.BatchItem{Market: mk, Book: b, Corr: newCorrID()})
+								}
+							}
+							m4.QueueMarkets(items)
+						}
+						first.Do(queue) // immediate first pass
+						for {
+							select {
+							case <-runCtx.Done():
+								return
+							case <-tk.C:
+								queue()
+							}
+						}
+					}()
+				} else {
+					rr := app.StartResearch(runCtx, bus, app.ResearchWiring{
+						Plane:   researchPl,
+						Markets: bd.Markets,
+						Books:   rt.Hub.Latest,
+						Corr:    func(string) string { return newCorrID() }, // per-pass (M2-AUD-03)
+						Cadence: 30 * time.Second,
+					})
+					_ = rr
+				}
 				fmt.Printf("  m2: research plane online (feeds=%d, models=%s, publish-only=%v, uw-budget=%d/hr)\n",
 					len(researchPl.Feeds.Stats()), researchPl.Router.NamesCSV(), !researchPl.Router.Registered(), cfg.UWHourlyBudget)
 			}
