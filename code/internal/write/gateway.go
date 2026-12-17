@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -426,13 +427,16 @@ func (g *Gateway) OnFill(m domain.Market, price, size float64, corr, passFP stri
 		initial := g.orderInitial[orderID]
 		immediate := g.filledByOrder[orderID]
 		wsPrev := g.wsSeenByOrder[orderID]
+		absSize := math.Abs(size)
 		coveredBefore := minOf(maxOf(wsPrev, immediate), initial)
-		coveredAfter := minOf(maxOf(wsPrev+size, immediate), initial)
-		g.wsSeenByOrder[orderID] = wsPrev + size
+		coveredAfter := minOf(maxOf(wsPrev+absSize, immediate), initial)
+		g.wsSeenByOrder[orderID] = wsPrev + absSize
 		delta := coveredAfter - coveredBefore
 		g.fillMu.Unlock()
 		if delta > 0 {
-			g.ledgerFill(m, delta, price, corr, passFP, tradeID, 0)
+			// M4H2-AUD-02: forward the delta with the ORIGINAL sign so resting
+			// LIMIT EXIT fills (size < 0) reduce the position correctly.
+			g.ledgerFill(m, math.Copysign(delta, size), price, corr, passFP, tradeID, 0)
 		}
 		return
 	}

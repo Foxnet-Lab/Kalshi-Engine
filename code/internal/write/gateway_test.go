@@ -472,3 +472,52 @@ func TestGatewayEntryYesLegOnly(t *testing.T) {
 		t.Fatal("refused entry must not touch the ledger")
 	}
 }
+
+// M4H2-AUD-02: a resting LIMIT EXIT order (size < 0) filled across 2 WS chunks
+// must reduce Held exactly (never dropped by the abs()-coverage math).
+func TestGatewayRestingLimitExitWSDedup(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(readFixture(t, "order_resting2.json")) // fill 0, remaining 2 (matches exit size)
+	}))
+	t.Cleanup(srv.Close)
+	g, led := newGateway(t, srv, true, false, 100)
+	seedCalibration(t, led)
+	m, _ := bookAt()
+	// Hold 2 before the exit dispatch (side ask, LIMIT at the E3 floor).
+	led.RecordFill(m, 0.5, 2, "c", "fp", time.Now(), false)
+
+	pos := domain.Position{Ticker: "KXA", Side: "yes", Count: 2, EntryAvg: 0.5}
+	bid, nobid := 0.02, 0.96
+	wideBook := domain.Book{YesBid: &bid, NoBid: &nobid, YesAsk: 0.60, YesSize: 100, NoSize: 100, At: time.Now()}
+	res, err := g.DispatchExit(context.Background(), m, pos, wideBook,
+		domain.ExitRequest{Reason: "dead_money", ReferencePrice: 0}, "c-exit")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The exit order went RESTING (fill_count 0) — the ledger keeps 2 until
+	// WS fills arrive for the order.
+	if res.Status != "resting" || led.Snapshot().PerTicker["KXA"].Held != 2 {
+		t.Fatalf("exit rest: res=%+v held=%v", res, led.Snapshot().PerTicker["KXA"].Held)
+	}
+	oid := res.OrderID
+
+	// WS chunk 1: -1 contract -> Held 1.
+	g.OnFill(m, 0.60, -1, "c", "", "xt1", oid)
+	if h := led.Snapshot().PerTicker["KXA"].Held; h != 1 {
+		t.Fatalf("exit chunk1 held=%v, want 1", h)
+	}
+	// WS chunk 2: -1 contract -> Held 0.
+	g.OnFill(m, 0.60, -1, "c", "", "xt2", oid)
+	if h := led.Snapshot().PerTicker["KXA"].Held; h != 0 {
+		t.Fatalf("exit chunk2 held=%v, want 0", h)
+	}
+	// Replay of chunk 1 (new trade id) stays 0.
+	g.OnFill(m, 0.60, -1, "c", "", "xt3", oid)
+	if h := led.Snapshot().PerTicker["KXA"].Held; h != 0 {
+		t.Fatalf("exit replay held=%v, want 0 (signed dedup)", h)
+	}
+	if tr := led.Snapshot().PerTicker["KXA"]; tr.EntryAvg != 0 {
+		t.Fatalf("exit fully closed should zero EntryAvg: %+v", tr)
+	}
+}

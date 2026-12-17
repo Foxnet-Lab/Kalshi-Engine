@@ -36,6 +36,7 @@ import (
 	"kalshi-v2/internal/read"
 	"kalshi-v2/internal/research"
 	"kalshi-v2/internal/risk"
+	"kalshi-v2/internal/tui"
 )
 
 func main() {
@@ -570,10 +571,24 @@ func main() {
 			// StartResearch loop remains the fallback.
 			if *m2On && rt != nil && err == nil && researchPl != nil {
 				if m4 != nil {
-					researchPl.Feeds.Start(runCtx)
-					var first sync.Once
-					tk := time.NewTicker(30 * time.Second)
-					defer tk.Stop()
+					// M4H2-AUD-01: the feed loop runs in its OWN goroutine — a
+					// synchronous Feeds.Start here would block main's boot until
+					// the hub's first request completes (deadlock with the WS
+					// handshake that never arrives while boot is still running).
+					go researchPl.Feeds.Start(runCtx)
+					// AGENTS tab (tui) bus subscriber — matches app.StartResearch.
+					ag := tui.NewAgentsView()
+					agSub := bus.Subscribe(audit.Lossy, 256)
+					go func() {
+						for {
+							select {
+							case <-runCtx.Done():
+								return
+							case ev := <-agSub:
+								ag.OnEvent(ev)
+							}
+						}
+					}()
 					go func() {
 						queue := func() {
 							items := make([]research.BatchItem, 0, 64)
@@ -584,12 +599,26 @@ func main() {
 							}
 							m4.QueueMarkets(items)
 						}
-						first.Do(queue) // immediate first pass
 						for {
+							// M4H2-AUD-01: honor the P3 governor cadence +
+							// publish-only choke on EVERY tick (match Plane.Run:
+							// park when cadence==0, no passes under publish-only).
+							d := researchPl.Cadence()
+							if d <= 0 || researchPl.PublishOnly() {
+								select {
+								case <-runCtx.Done():
+									return
+								case <-time.After(500 * time.Millisecond):
+									continue
+								}
+							}
+							tk := time.NewTicker(d)
 							select {
 							case <-runCtx.Done():
+								tk.Stop()
 								return
 							case <-tk.C:
+								tk.Stop()
 								queue()
 							}
 						}
