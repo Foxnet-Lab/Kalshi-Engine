@@ -4,7 +4,10 @@
 // the replay determinism hash (I3) commits their serialized forms.
 package domain
 
-import "time"
+import (
+	"fmt"
+	"time"
+)
 
 // ---------- §5 core domain model ----------
 
@@ -27,6 +30,8 @@ type Market struct {
 	PriceLevelStructure      string   // grid name, e.g. "centi_cent" / "deci_cent"
 	ExchangeIndex            int      // §2.6 exchange sharding — orders must echo exchange_index
 	FractionalTradingEnabled bool     // fractional shares allowed on this market
+	Verified                 bool     // §12.6 boot-contract verified (Gate 1 — M3-SPEC)
+	MakerFeeMultiplier       float64  // per-series fee multiplier (default 0, §9 F1)
 }
 
 // Book is one internally-consistent order book state. Seq is the per-subscription
@@ -34,13 +39,15 @@ type Market struct {
 // exchange timestamp. YesBid/NoBid are pointers: nil = absent. Asks are implied:
 // yes_ask = 1 − no_bid.
 type Book struct {
-	YesBid, NoBid *float64
-	YesSize       float64
-	NoSize        float64
-	YesAsk        float64
-	NoAsk         float64
-	Seq           int64
-	At            time.Time
+	YesBid, NoBid      *float64
+	YesSize            float64
+	NoSize             float64
+	YesAsk             float64
+	NoAsk              float64
+	Seq                int64
+	At                 time.Time
+	CrossedConflations int // M3 gate 4: crossings tolerated only at >= 2 conflations
+	Stale              bool
 }
 
 // Signal carries both the raw and calibrated probability so every downstream
@@ -92,6 +99,9 @@ type Decision struct {
 	EdgeNet       float64
 	Reason        string
 	CorrelationID string
+	GateFail      uint8  // first failed gate (0 = approved)
+	BookSeq       int64  // the exact book the gates read (I3/I7)
+	ProbSource    string // "classical"|"qpu"
 }
 
 // Directive is an operator/copilot steering request (§17). RequestID/Status
@@ -108,25 +118,130 @@ type Directive struct {
 
 // RiskState is the durable risk ledger view consumed by Decide/DecideExit (§6/§7).
 // The authoritative durable truth lives in risk_state.json (risk package); this
-// is the immutable snapshot the pure gates read.
+// is the immutable snapshot the pure gates read. `Now` is stamped by the caller
+// so the pure gates never call time.Now() (I3).
 type RiskState struct {
+	SchemaVersion     int
 	UTCDay            string
+	Now               time.Time
 	DailyExposureUsed float64
 	MaxDailyExposure  float64
 	RealizedLossToday float64
 	MaxDailyLoss      float64
 	RiskLocked        bool
+	KillSwitchActive  bool // §18.5.1 KILL_SWITCH file present (halt new entries)
+	HardLocks         []string
 	ConsecutivePulls  int
 	HourlyOrdersUsed  int
+	HourWindowStart   time.Time
 	UWHourlyBudget    int
+	RestingOrders     int
+	Equity            float64
+	SeenSettlements   []string // dedup (I7: settle events applied once)
 	PerTicker         map[string]TickerRisk
+	PerSeries         map[string]SeriesRisk
+	LaneTiers         map[string]string          // strategy/domain lane -> paper|probation|live (§18.5.1)
+	CalibN            map[string]int             // lane -> forward-settled n (Gate 3 / §8.1)
+	EdgePolicies      map[string]EdgeSlicePolicy // slice key -> §8.1 verdict (Gate 3)
+	QPUSlate          *QPUSlate
+	QPULaneMode       string // shadow|active
+	QPULaneFrozen     bool
+}
+
+// EdgeSliceKey builds the §8.1 slice key: (domain, series, side, edge_bucket).
+func EdgeSliceKey(domain, series, side string, bucket float64) string {
+	return domain + "|" + series + "|" + side + "|" + fmt.Sprintf("%.2f", bucket)
+}
+
+// SeriesRisk is the per-series risk ledger section (§7/I6 gate 7).
+type SeriesRisk struct {
+	ExposureDollars         float64
+	LastFillPrice           float64
+	LastFillAt              time.Time
+	LastFillPassFingerprint string
 }
 
 // TickerRisk is the per-market section of the risk ledger (§7).
 type TickerRisk struct {
-	Held          float64
-	LastFillPrice float64
-	LastFillAt    time.Time
+	Held                    float64
+	EntryAvg                float64
+	ExposureDollars         float64
+	LastFillPrice           float64
+	LastFillAt              time.Time
+	LastFillPassFingerprint string // gate 7 anti-martingale change-detection
+}
+
+// ExitRequest is the pure DecideExit input (§6.1/E1-E5).
+type ExitRequest struct {
+	Reason    string  // take_profit|adverse_stop|dead_money|settle|directive
+	Threshold float64 // take-profit / stop level (dead_money: 0)
+	Directive Directive
+}
+
+// ExitDecision is the pure DecideExit output.
+type ExitDecision struct {
+	Action        string // HOLD | LIMIT | MARKET
+	Price         float64
+	Size          float64
+	Reason        string
+	GateFail      uint8
+	BookSeq       int64
+	Banner        string // e.g. exit-max-loss breached
+	CorrelationID string
+}
+
+// EdgeSlicePolicy is the §8.1 forward-only edge verdict for one
+// (domain, series, side, edge_bucket) slice.
+type EdgeSlicePolicy struct {
+	Domain             string
+	Series             string
+	EdgeBucket         float64
+	N                  int
+	CapitalWeightedROI float64
+	BrierDelta         float64 // vs entry price
+	State              string  // insufficient_sample|frozen|ok
+	AllowTrade         bool
+}
+
+// Hypothesis is the §15.8 immutable hypothesis row (linking to the pass that
+// sized the trade + the operator's thematic claims).
+type Hypothesis struct {
+	HypID              string
+	Ticker             string
+	Series             string
+	Domain             string
+	ClaimText          string
+	PredictedProb      float64
+	EntryPrice         float64
+	CreatedAt          time.Time
+	ResolveBy          time.Time
+	ResearchPassID     string
+	ContextFingerprint string
+	SourceTier         string // engine|operator
+	SourceFactIDs      []string
+}
+
+// HypothesisResolution is the append-only resolution (proposal_status pattern).
+type HypothesisResolution struct {
+	ResolutionID  string
+	HypID         string
+	ResolvedAt    time.Time
+	Outcome       float64 // 0|1 (scalar clamped)
+	OutcomeSource string  // exchange settle|tie-out
+	BrierDelta    float64
+}
+
+// Reflection is the §15.8 lesson row (injected point-in-time, tied_out only).
+type Reflection struct {
+	ReflID     string
+	HypID      string
+	Series     string
+	Domain     string
+	CreatedAt  time.Time
+	ResolvedAt time.Time
+	LessonText string
+	BrierDelta float64
+	TiedOut    bool
 }
 
 // ---------- §14 event schema ----------
@@ -155,6 +270,11 @@ const (
 	EvLLMError         EventType = "llm.error"       // per-model failure -> ladder + breaker (§18.7)
 	EvBanner           EventType = "banner"          // operator banners: UNDERWRITER_UNAVAILABLE, feed.stale, ...
 	EvConfigResolved   EventType = "config.resolved" // effective config dump at boot (redacted, I7)
+	EvKillSwitch       EventType = "system.kill_switch"
+	EvBreakerState     EventType = "resilience.breaker" // §18.7 per-dependency breaker transition
+	EvGraduation       EventType = "strategy.graduation"
+	EvHypothesis       EventType = "memory.hypothesis"
+	EvReflection       EventType = "memory.reflection"
 	EvMemorySnapshot   EventType = "memory.snapshot"
 	EvMemoryLabel      EventType = "memory.label"
 	EvRiskLock         EventType = "risk.lock"
@@ -333,6 +453,32 @@ type LLMErrorPayload struct {
 // reproducible from the audit logs alone).
 type ConfigResolvedPayload struct {
 	Keys map[string]string `json:"keys"`
+}
+
+// BreakerStatePayload is the §18.7 per-dependency circuit breaker transition.
+type BreakerStatePayload struct {
+	Dependency string `json:"dependency"` // exchange.rest|ws|model.<name>|feed.<id>
+	Open       bool   `json:"open"`
+	Failures   int    `json:"failures"`
+	HalfOpenAt string `json:"half_open_at,omitempty"`
+}
+
+// GraduationPayload is the §18.5.1 lane graduation event (append-only).
+type GraduationPayload struct {
+	Lane   string `json:"lane"`
+	From   string `json:"from"` // paper|probation
+	To     string `json:"to"`   // probation|live
+	Reason string `json:"reason"`
+}
+
+// HypothesisPayload wraps the §15.8 hypothesis row for the bus.
+type HypothesisPayload struct {
+	Hypothesis Hypothesis `json:"hypothesis"`
+}
+
+// ReflectionPayload wraps the §15.8 reflection row for the bus.
+type ReflectionPayload struct {
+	Reflection Reflection `json:"reflection"`
 }
 
 type MemoryLabelPayload struct {

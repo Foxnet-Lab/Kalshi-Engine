@@ -1,7 +1,7 @@
 # M0 Skeleton — status & review map
 
 **M0 of `BUILD-SPEC-V2.md` §19:** *"Skeleton: types + exchange contract + audit + event schema."*
-Code lives under `code/` (module `kalshi-v2`) per §4. **v2.7 spec** (v2.6 decisions locked + proposed §8.1/§15.8/§18.5.1) + artifact-review follow-up fixes.
+Code lives under `code/` (module `kalshi-v2`) per §4. **v2.7+v2.8 spec** (v2.6 decisions locked + proposed §8.1/§15.8/§18.5.1/§10.4/§10.5) + artifact-review follow-up fixes.
 
 ## What's here (vs spec)
 

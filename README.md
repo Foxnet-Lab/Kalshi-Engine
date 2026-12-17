@@ -106,7 +106,7 @@ go run ./cmd/kalshi --qpu-feed ../artifacts/qpu_priors.json --qpu-lane-mode shad
 
 ## 📚 The Bible
 
-- **`BUILD-SPEC-V2.md`** — the v2 ground-up rebuild spec: invariants I1–I11, the pure `Decide()` gate chain, risk ledger, calibration (§8), memory plane (§15), token-budget governor (§12.10), dormant copilot (§17), replay harness (§19.1). v2.6 decisions locked; **v2.7 proposed revision** adopts §8.1 / §15.8 / §18.5.1.
+- **`BUILD-SPEC-V2.md`** — the v2 ground-up rebuild spec: invariants I1–I11, the pure `Decide()` gate chain, risk ledger, calibration (§8), memory plane (§15), token-budget governor (§12.10), dormant copilot (§17), replay harness (§19.1). v2.6 decisions locked; **v2.7+v2.8 proposed revision** adopts §8.1 / §15.8 / §18.5.1 / §10.4 (web-search seam) / §10.5 (change-gated batching).
 - **`docs/QPU-ENHANCEMENT-SPEC.md`** — the full quantum-prior seam: mandates, invariant matrix, worker isolation.
 - **`SPEC.md`** — the v1 post-mortem that started it all: 55 orders, 42 fills, **−$13.73** in 24h, and the three failure classes every design decision here exists to kill (un-enforced caps, overconfident sizing on the biggest bets, an underwriter that froze the pit on vetoes).
 

@@ -33,16 +33,45 @@ type DomainCfg struct {
 	FactKinds     []string `json:"fact_kinds"`
 }
 
-// FeedCfg is a feeds.<name>.{kind,interval_s} entry (§18.4).
+// FeedCfg is a feeds.<name>.{kind,interval_s} entry (§18.4). Web-search feeds
+// (M3-SPEC §6) add query_template + max_results; the provider (key.gated)
+// adapter is chosen by the `web.*` kind prefix.
 type FeedCfg struct {
-	Kind      string `json:"kind"`
-	IntervalS int    `json:"interval_s"`
+	Kind          string `json:"kind"`
+	IntervalS     int    `json:"interval_s"`
+	QueryTemplate string `json:"query_template,omitempty"`
+	MaxResults    int    `json:"max_results,omitempty"`
 }
 
 // UW is the §10 underwriter block (CLI flags win over it).
 type UW struct {
 	HourlyBudget int `json:"hourly_budget"`
 	TimeoutS     int `json:"timeout_s"`
+}
+
+// Risk is the §18.4 risk/execution block (M3-SPEC §1.2).
+type Risk struct {
+	MaxDailyExposure   float64 `json:"max_daily_exposure"`
+	MaxDailyLoss       float64 `json:"max_daily_loss"`
+	MarketCapContracts float64 `json:"market_cap_contracts"`
+	MarketCapDollars   float64 `json:"market_cap_dollars"`
+	SeriesCapDollars   float64 `json:"series_cap_dollars"`
+	EquityFractionCap  float64 `json:"equity_fraction_cap"`
+	MaxRestingOrders   int     `json:"max_resting_orders"`
+	ExitMaxLoss        float64 `json:"exit_max_loss"`
+	ExitCrossMaxSpread int     `json:"exit_cross_max_spread"`
+}
+
+// Books is the §18.4 books block (conflate/stale/update ms).
+type Books struct {
+	ConflateMS int `json:"conflate_ms"`
+	StaleMS    int `json:"stale_ms"`
+	UpdateMS   int `json:"update_ms"`
+}
+
+// Execution is the §18.5.1 three-key arming Key 2.
+type Execution struct {
+	Live bool `json:"live"`
 }
 
 // File is the on-disk schema (§18.4, "config_version": 1). Unknown top-level
@@ -54,6 +83,9 @@ type File struct {
 	Domains       map[string]DomainCfg `json:"domains"`
 	Feeds         map[string]FeedCfg   `json:"feeds"`
 	UW            UW                   `json:"underwriter"`
+	Risk          Risk                 `json:"risk"`
+	Books         Books                `json:"books"`
+	Execution     Execution            `json:"execution"`
 
 	Warnings []string `json:"-"`
 }
@@ -61,7 +93,7 @@ type File struct {
 var knownTop = map[string]bool{
 	"config_version": true, "tier": true, "models": true, "domains": true,
 	"feeds": true, "underwriter": true, "risk": true, "books": true,
-	"governor": true, "memory": true, "credentials": true,
+	"governor": true, "memory": true, "credentials": true, "execution": true,
 }
 
 // DefaultPath is the §18.1 config file location.
@@ -123,6 +155,9 @@ type Resolved struct {
 	Feeds          map[string]FeedCfg
 	UWHourlyBudget int
 	UWTimeout      time.Duration
+	ExecutionLive  bool
+	Risk           Risk
+	Books          Books
 
 	Warnings []string
 }
@@ -134,9 +169,15 @@ func (f *File) Resolve(env map[string]string, cli CLIOverrides) Resolved {
 		Tier:           "basic",
 		Domains:        map[string]DomainCfg{},
 		Feeds:          map[string]FeedCfg{},
-		UWHourlyBudget: 5,                      // §18.3 --uw-hourly-budget default
-		UWTimeout:      10 * time.Second,       // §18.3 --uw-timeout default
-		Models:         Models{CooldownS: 300}, // §18.4 models.cooldown_s example default
+		UWHourlyBudget: 5,                // §18.3 --uw-hourly-budget default
+		UWTimeout:      10 * time.Second, // §18.3 --uw-timeout default
+		Models:         Models{CooldownS: 300},
+		Risk: Risk{
+			MaxDailyExposure: 5, MaxDailyLoss: 3, MarketCapContracts: 3,
+			MarketCapDollars: 3, SeriesCapDollars: 3, EquityFractionCap: 0.15,
+			MaxRestingOrders: 10, ExitMaxLoss: 1.0, ExitCrossMaxSpread: 3,
+		},
+		Books: Books{ConflateMS: 150, StaleMS: 5000, UpdateMS: 100},
 	}
 	if f != nil {
 		r.Warnings = append(r.Warnings, f.Warnings...)
@@ -162,6 +203,11 @@ func (f *File) Resolve(env map[string]string, cli CLIOverrides) Resolved {
 		if f.UW.TimeoutS > 0 {
 			r.UWTimeout = time.Duration(f.UW.TimeoutS) * time.Second
 		}
+		if f.Execution.Live {
+			r.ExecutionLive = true
+		}
+		applyRisk(&r.Risk, f.Risk)
+		applyBooks(&r.Books, f.Books)
 	}
 	// env layer
 	if v := env["KALSHI_MODEL_PRIMARY"]; v != "" {
@@ -205,6 +251,48 @@ type CLIOverrides struct {
 	Tier         string
 }
 
+func applyRisk(dst *Risk, src Risk) {
+	if src.MaxDailyExposure > 0 {
+		dst.MaxDailyExposure = src.MaxDailyExposure
+	}
+	if src.MaxDailyLoss > 0 {
+		dst.MaxDailyLoss = src.MaxDailyLoss
+	}
+	if src.MarketCapContracts > 0 {
+		dst.MarketCapContracts = src.MarketCapContracts
+	}
+	if src.MarketCapDollars > 0 {
+		dst.MarketCapDollars = src.MarketCapDollars
+	}
+	if src.SeriesCapDollars > 0 {
+		dst.SeriesCapDollars = src.SeriesCapDollars
+	}
+	if src.EquityFractionCap > 0 {
+		dst.EquityFractionCap = src.EquityFractionCap
+	}
+	if src.MaxRestingOrders > 0 {
+		dst.MaxRestingOrders = src.MaxRestingOrders
+	}
+	if src.ExitMaxLoss > 0 {
+		dst.ExitMaxLoss = src.ExitMaxLoss
+	}
+	if src.ExitCrossMaxSpread > 0 {
+		dst.ExitCrossMaxSpread = src.ExitCrossMaxSpread
+	}
+}
+
+func applyBooks(dst *Books, src Books) {
+	if src.ConflateMS > 0 {
+		dst.ConflateMS = src.ConflateMS
+	}
+	if src.StaleMS > 0 {
+		dst.StaleMS = src.StaleMS
+	}
+	if src.UpdateMS > 0 {
+		dst.UpdateMS = src.UpdateMS
+	}
+}
+
 func splitCSV(s string) []string {
 	parts := strings.Split(s, ",")
 	out := parts[:0:0]
@@ -241,6 +329,12 @@ func (r Resolved) KeyValues() map[string]string {
 		kv[k] = v
 	}
 	safe("config.tier", r.Tier)
+	safe("execution.live", fmt.Sprintf("%t", r.ExecutionLive))
+	safe("risk.max_daily_exposure", fmt.Sprintf("%.2f", r.Risk.MaxDailyExposure))
+	safe("risk.max_daily_loss", fmt.Sprintf("%.2f", r.Risk.MaxDailyLoss))
+	safe("risk.exit_max_loss", fmt.Sprintf("%.2f", r.Risk.ExitMaxLoss))
+	safe("books.conflate_ms", fmt.Sprintf("%d", r.Books.ConflateMS))
+	safe("books.stale_ms", fmt.Sprintf("%d", r.Books.StaleMS))
 	safe("models.primary", r.Models.Primary)
 	safe("models.ladder", strings.Join(r.Models.Ladder, ","))
 	safe("models.cooldown_s", fmt.Sprintf("%d", r.Models.CooldownS))
@@ -265,6 +359,9 @@ func (r Resolved) KeyValues() map[string]string {
 	for _, f := range fn {
 		safe("feeds."+f+".kind", r.Feeds[f].Kind)
 		safe("feeds."+f+".interval_s", fmt.Sprintf("%d", r.Feeds[f].IntervalS))
+		if q := r.Feeds[f].QueryTemplate; q != "" {
+			safe("feeds."+f+".query_template", q)
+		}
 	}
 	return kv
 }

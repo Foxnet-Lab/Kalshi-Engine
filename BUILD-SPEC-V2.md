@@ -1,7 +1,7 @@
 # Kalshi Engine v2 — Ground-Up Rebuild Specification
 
 **Date:** 2026-12-14
-**Status:** v2.6 — decisions locked (Go single binary · spec lives here · paper-first sequencing). **v2.7 proposed revision** (2026-12-16): three adopted-but-unimplemented normative additions preserving I1–I11 + four-plane boundaries — **§15.8** Falsifiable Hypothesis & Settlement Reflection Loop (M2b/M5, Memory plane), **§8.1** Forward-Only Edge Policy & Sample-Floor Gate (M3/M5, Decision/calibration), **§18.5.1** Three-Key Live Arming, Kill-Switch File & Graduation Ladder (M3, **Write / `ExecutionGateway` seam**). None of the three adds a new plane or mutates an invariant; each extends an existing seam (Read/Memory groundings, Decision calibration, Write execution gate) without crossing it. **v1.9 review pass** applied 2026-12-14 (per `docs/BUILD-SPEC-V2-CRITIQUE.md`): §6.1 ExitChain (`DecideExit` E1–E5), correlated event/series caps + I6 extension (B5), risk-file ownership table (B1), underwriter budget = approved placements only (B2), immutable cap floor (G7), replay positive-control fixtures (B4), vector/analog append-only carve-out (G1), seeded-calibration weights + shrinkage (G2), unified demo/live gating (G3), fee boot-validation (G4), demo-parity + prod read-only scale validation (G5/G6), §18.6 hardening. **v2.0 correctness pass** applied 2026-12-14 (live-exchange-docs alignment + internal-consistency review): fee model corrected to per-fill `ceil(M·0.07·C·P·(1−P))` to $0.0001 with per-series multiplier and maker-pays (no maker rebate) (F1); V2 order semantics — side = YES leg only, required `time_in_force`/`self_trade_prevention_type`, `reduce_only`=IOC-only, outcome-unknown no-blind-resubmit protocol (F2); book-hub applier seq-based gap detection, no clock-discard, no new-level resnapshot churn, subscription-fixed `update_interval_ms`, conflated-cross tolerance in gate 4 (F3); balance dedicated bucket (F4); recommended `external-api.*` hosts + user-ws fill/order hosts (F5); MLB season example fixed (F6); anti-martingale unified to adverse-move only with `--reentry-min-age` (F7); `--exit-strategy` — no mode disables exits (F8); DecideExit E3 discretionary-only + `--ack-exit-loss` escape (F9); copilot reads P4 (F10); batch split rule + cancel=2/item (F11); v1 `proxySchemaReload` removed (F12); `Book.Seq` is int64 (F13); ledger example made consistent + `--max-daily-exposure` vs `--max-daily-loss` realized-stop split (F14/F15); CONSOLE reachable via `=`/`+` (F16); book-event downsample + audit-volume math (F17). Normative exchange contract (§12, re-checked 2026-12-14 against live docs: API Keys, Rate Limits, API Environments, Orderbook Updates, Create Order V2, Order Errors, Fee Rounding, kalshi.com/fee-schedule), configuration contract (§18), replay harness (§19.1), sports entity/facts schema (§15.7), resilience & degraded modes (§18.7).
+**Status:** v2.6 — decisions locked (Go single binary · spec lives here · paper-first sequencing). **v2.7 proposed revision** (2026-12-16): three adopted-but-unimplemented normative additions preserving I1–I11 + four-plane boundaries — **§15.8** Falsifiable Hypothesis & Settlement Reflection Loop (M2b/M5, Memory plane), **§8.1** Forward-Only Edge Policy & Sample-Floor Gate (M3/M5, Decision/calibration), **§18.5.1** Three-Key Live Arming, Kill-Switch File & Graduation Ladder (M3, **Write / `ExecutionGateway` seam**). None of the three adds a new plane or mutates an invariant; each extends an existing seam (Read/Memory groundings, Decision calibration, Write execution gate) without crossing it. **v2.8 proposed revision** (2026-12-16): **§10.4** Pluggable Web-Search Feed Seam & Point-in-Time Caching and **§10.5** Change-Gated Micro-Batching & Event-Level Sharing (both M3, Research plane) + their cross-table registrations (§18.2 key env vars, §18.3 batching flags, §18.4 `feeds.<id>` web extensions) — again plane-respecting: the web seam just adds Read-plane feeds with I9 replay, and batching never changes the pure `Decide()` inputs. **v1.9 review pass** applied 2026-12-14 (per `docs/BUILD-SPEC-V2-CRITIQUE.md`): §6.1 ExitChain (`DecideExit` E1–E5), correlated event/series caps + I6 extension (B5), risk-file ownership table (B1), underwriter budget = approved placements only (B2), immutable cap floor (G7), replay positive-control fixtures (B4), vector/analog append-only carve-out (G1), seeded-calibration weights + shrinkage (G2), unified demo/live gating (G3), fee boot-validation (G4), demo-parity + prod read-only scale validation (G5/G6), §18.6 hardening. **v2.0 correctness pass** applied 2026-12-14 (live-exchange-docs alignment + internal-consistency review): fee model corrected to per-fill `ceil(M·0.07·C·P·(1−P))` to $0.0001 with per-series multiplier and maker-pays (no maker rebate) (F1); V2 order semantics — side = YES leg only, required `time_in_force`/`self_trade_prevention_type`, `reduce_only`=IOC-only, outcome-unknown no-blind-resubmit protocol (F2); book-hub applier seq-based gap detection, no clock-discard, no new-level resnapshot churn, subscription-fixed `update_interval_ms`, conflated-cross tolerance in gate 4 (F3); balance dedicated bucket (F4); recommended `external-api.*` hosts + user-ws fill/order hosts (F5); MLB season example fixed (F6); anti-martingale unified to adverse-move only with `--reentry-min-age` (F7); `--exit-strategy` — no mode disables exits (F8); DecideExit E3 discretionary-only + `--ack-exit-loss` escape (F9); copilot reads P4 (F10); batch split rule + cancel=2/item (F11); v1 `proxySchemaReload` removed (F12); `Book.Seq` is int64 (F13); ledger example made consistent + `--max-daily-exposure` vs `--max-daily-loss` realized-stop split (F14/F15); CONSOLE reachable via `=`/`+` (F16); book-event downsample + audit-volume math (F17). Normative exchange contract (§12, re-checked 2026-12-14 against live docs: API Keys, Rate Limits, API Environments, Orderbook Updates, Create Order V2, Order Errors, Fee Rounding, kalshi.com/fee-schedule), configuration contract (§18), replay harness (§19.1), sports entity/facts schema (§15.7), resilience & degraded modes (§18.7).
 
 **v2.1 fix round** (2026-12-14, follow-up review): maker fee corrected — maker multiplier **defaults to 0** on most series; 0.0175/0.035 only on the documented maker-fee list (takers always 0.07) (R1); user-ws serves `fill`/`user_orders` **only** (error 8 otherwise), `market_positions` stays on the market-data connection (R2); M1 walk cost hedged until `/account/endpoint_costs` resolves flat-vs-per-item billing (≈52 min vs ≈86 h) and the broken M1 table cell repaired (R3); stale per-contract fee formula removed from §9 (R4); gate 3 aligned to ECE/baseline with a defined net-Brier domain baseline (R5); anti-martingale unified to **AND** (`pass_ts − last_fill_at ≥ --reentry-min-age` + changed context fingerprint) across gate 7, the flag, and replay a2 (R6); replay a3 now checks `--max-daily-exposure` and `--max-daily-loss` (R7); `--base` default = `external-api.kalshi.com` (R8); §18.4 config example keys updated (R9); §12.9 diagram is seq-ordered (R10); memory + audit share one book sample → I7 book-path rebuild is exact (R11); `directive.propose`/`directive.affirm` bus events + pending-proposal store (5-min TTL) in `copilot_actions` (R12); balance class = P2, REST+**FIX** bucket note + §12.6 boot-verify list extended (R13); `realized_loss_today` = gross losses only, wins never offset (R14).
 
@@ -259,6 +259,27 @@ BUY NO is symmetric on \(1-P\). Fees are subtracted **before** the edge gate, no
 - Model routing: primary model → free-model ladder with per-model cooldowns (worked in v1 — keep).
 - Deterministic rule parser for arithmetic-certain markets stays (free money, zero LLM risk).
 - **Underwriter v2:** status-aware input (real `close_time`/`status` from exchange — v1 fed it `now+2h` guesses, causing "market concluded" misreads), veto taxonomy (`illiquid|thin_edge|status_misread|calibration_reject`), and an hourly **approved-placement** budget (default 5/hr) that survives restarts. Vetoes are metered as diagnostics (AGENTS/RATE LIMITS) and **never** consume the budget — I4 budgets trading, not vetoing. Fail-open on `--uw-timeout` leaves static caps + banner, with gate 3 (calibrated-or-silent) still the calibration backstop.
+
+### 10.4 Pluggable Web-Search Feed Seam & Point-in-Time Caching
+
+- **Provider routing (`internal/research/feeds.go`):**
+  - Route `FeedRegistry` by `FeedSpec.Kind` prefix: `kalshi.*` -> `KalshiFeedClient` (P3-governed Kalshi REST); `web.linkup` / `web.exa` / `web.tinyfish` -> optional `net/http` adapters (`CGO_ENABLED=0`, zero Kalshi governor token consumption).
+  - Strictly disabled when the provider's API key env var is absent (zero startup error, zero fallback spam).
+  - Provider isolation: each adapter runs under its own `§18.7` circuit breaker and emits `feed.stale` independently on outage or `> 2x interval_s` staleness.
+- **Provider rules (`I7`, `I9`):**
+  - `web.exa`: use `contents.maxAgeHours` (never deprecated `livecrawl`) and `contents.highlights`; prefer raw excerpts over synthesized answer APIs so the M2 `Verifier` controls evidence.
+  - Pin all web-search observations to `source_tier: "news"` unless the source domain appears on an explicit `official` allowlist in config.
+  - Emit `EvFeedObs` with fetched timestamp and source URL; store retrieved snapshots in `memory.db` for strict `I9` replay (never rely on third-party `publishedDate` filters alone for replay equivalence).
+  - Render injected web excerpts in **both** `Context.Prompt` (`PromptHash`) and `Context.Fingerprint` per `AGENTS.md` Shared Feature & Prompt Parity.
+- **`(entity, topic)` SQLite TTL cache:**
+  - Cache web-search responses in `memory.db` keyed by `(entity_key, topic_hash)` with configurable TTL (`cache_ttl_s`, default `300`) so sibling tickers sharing a team, city, or macro event reuse one fetch.
+
+### 10.5 Change-Gated Micro-Batching & Event-Level Sharing
+
+- **Research gating:** Skip `Researcher -> Communicator -> Verifier` passes when `Context.Fingerprint` is unchanged and mid-price moved `< 2¢` (`--research-min-move-cents`, default `2`).
+- **Event-level `Researcher` sharing:** For multi-strike events sharing an `event_ticker`, run `Researcher` **once** per `event_ticker` per pass and fan out lightweight probability/edge evaluation per strike.
+- **LLM micro-batching:** Flush `5–10` changed same-domain markets inside a `500ms–2s` window (`--llm-batch-max`, `--llm-batch-wait-ms`), preserving per-ticker `ResearchReadPayload` audit records (`I7`) and unique `ResearchPassID`s.
+- **Embedding micro-batching (`internal/embed`):** Flush on `max_batch=32` or `max_wait=250ms` (whichever hits first); skip re-embedding identical `(ticker, Context.Fingerprint)` tuples.
 
 ## 11. Lifecycle (`risk/risk.go` state machine)
 
@@ -819,6 +840,9 @@ One config file: `~/.kalshi/config.json` (path overridable with `--config`). Sch
 | `KALSHI_BASE` | REST base URL (overrides `--base` default) | validated per §18.5 regardless of source |
 | `KALSHI_ALLOW_DEMO` | `=1` sets the `--allow-demo` default (the one demo escape hatch, §18.5) | logs a prominent boot warning |
 | `KALSHI_LIVE` | `=true` — key 1 of the §18.5.1 three-key live arming (with `execution.live: true` in config and `dry_run == false`) | missing ⇒ dry-run/paper interception at the `ExecutionGateway`; never implicitly bypassed |
+| `LINKUP_API_KEY` | enables the `web.linkup` feed adapter (§10.4) | absent ⇒ adapter strictly disabled, zero fallback spam |
+| `EXA_API_KEY` | enables the `web.exa` feed adapter (§10.4) | absent ⇒ adapter strictly disabled |
+| `TINYFISH_API_KEY` | enables the `web.tinyfish` feed adapter (§10.4) | absent ⇒ adapter strictly disabled |
 
 Credentials are read only from these vars / `--key-*` flags / config `credentials` block — **never from a deploy script**, never echoed. No key-looking string may appear in any default or template.
 
@@ -857,6 +881,9 @@ Credentials are read only from these vars / `--key-*` flags / config `credential
 | Flag | Default | Meaning |
 |---|---|---|
 | `--min-edge-cents` | `2` | minimum net edge after fees (gate 5) |
+| `--research-min-move-cents` | `2` | skip LLM passes when the fingerprint is unchanged and mid moved `< 2¢` (§10.5) |
+| `--llm-batch-max` | `8` | flush `5–10` changed same-domain markets per batch (§10.5) |
+| `--llm-batch-wait-ms` | `1000` | LLM micro-batch flush window `500ms–2s` (§10.5) |
 | `--min-calibration-n` | `20` | min samples before a lane may trade (gate 3) |
 | `--ece-freeze` | `0.15` | lane freeze threshold on ECE — the calibration measure (I2/G22) |
 | `--brier-freeze` | `0.25` | lane freeze threshold on Brier **relative to the domain baseline** (never freezes honest 50/50 lanes, G22) |
@@ -944,7 +971,9 @@ Everything domain-shaped lives in the config file, not code (§16). Shape (abrid
                       "venue_weather", "fixture", "score", "stat", "odds"]
     }
   },
-  "feeds": { "weather.venue": {"kind":"openmeteo", "interval_s":900} },
+  "feeds": { "weather.venue": {"kind":"openmeteo", "interval_s":900},
+             "web.nfl": {"kind":"web.exa", "interval_s":300, "query_template":"{team} injury report",
+                          "max_results":5, "cache_ttl_s":300, "official_domains":["nfl.com","nflpa.com"]} },
   "memory": { "vector_version": "1.0", "tieout_schedule": "0 */6 * * *" }
 }
 ```

@@ -209,3 +209,6 @@ func emitLog(k, format string, args ...any) {
 }
 
 var _ = strings.TrimSpace // (kept for future schema-error surfacing)
+
+// ProjectQPUPrior is defined in qpu_projection.go — the single seam
+// Decide()/DecideExit() call for QPU prior consultation (§4.3.2, I3).
