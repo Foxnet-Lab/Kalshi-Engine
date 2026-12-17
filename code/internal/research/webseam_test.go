@@ -254,15 +254,21 @@ func TestLinkupAdapterParity(t *testing.T) {
 		b := make([]byte, 4096)
 		n, _ := r.Body.Read(b)
 		gotBody = string(b[:n])
-		// Linkup's actual searchResults envelope.
-		_, _ = w.Write([]byte(`{"id":"lk-1","answers":[{"type":"searchResults","query":"saints injury","results":[
-			{"name":"Saints injury report","url":"https://www.nfl.com/news/inj","content":"Kamara is questionable for Sunday","publishedDate":"2026-12-15","sourceType":"web"},
-			{"name":"Depth chart","url":"https://www.espn.com/nfl/team/depth","content":"RB1 listed as Doubtful","publishedDate":"2026-12-15","sourceType":"web"}
-		]}]}`))
+		// Linkup's documented TOP-LEVEL results envelope (M3H2-AUD-02):
+		// {"results":[{name,url,content,type,publishedAt}]}.
+		_, _ = w.Write([]byte(`{"results":[
+			{"name":"Saints injury report","url":"https://www.nfl.com/news/inj","content":"Kamara is questionable for Sunday","type":"web","publishedAt":"2026-12-15T13:00:00Z"},
+			{"name":"Depth chart","url":"https://www.espn.com/nfl/team/depth","content":"RB1 listed as Doubtful","type":"web","publishedAt":"2026-12-15T13:00:00Z"},
+			{"name":"Spoof","url":"https://nfl.com.evil.io/a","content":"fake","type":"web","publishedAt":"2026-12-15T13:00:00Z"}
+		]}`))
 	}))
 	t.Cleanup(srv.Close)
-	adapter := NewLinkupAdapter("key-123", srv.URL, []string{"nfl.com"}, 5)
-	obs, err := adapter.Fetch(context.Background(), FeedSpec{ID: "web.nfl", Kind: "web.linkup"}, "saints injury")
+	adapter := NewLinkupAdapter("key-123", srv.URL, nil, 5)
+	// Per-feed knobs (M3H2-AUD-03): max_results truncates to 1, and the
+	// allowlist comes from the SPEC, not the constructor.
+	obs, err := adapter.Fetch(context.Background(),
+		FeedSpec{ID: "web.nfl", Kind: "web.linkup", MaxResults: 1, OfficialDomains: []string{"nfl.com"}},
+		"saints injury")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -274,14 +280,30 @@ func TestLinkupAdapterParity(t *testing.T) {
 	if req["q"] != "saints injury" || req["outputType"] != "searchResults" || req["depth"] != "standard" {
 		t.Fatalf("linkup body = %v (want q/depth/outputType)", req)
 	}
-	if len(obs) != 2 {
-		t.Fatalf("linkup obs = %d, want 2", len(obs))
+	if req["maxResults"] != float64(1) {
+		t.Fatalf("linkup maxResults = %v, want 1 (per-feed max_results)", req["maxResults"])
 	}
-	if obs[0].Tier != "official" || obs[1].Tier != "news" {
-		t.Fatalf("tiers = %q/%q (nfl.com official, espn.com news)", obs[0].Tier, obs[1].Tier)
+	if len(obs) != 1 {
+		t.Fatalf("linkup obs = %d, want 1 (per-feed max_results truncation)", len(obs))
+	}
+	if obs[0].Tier != "official" {
+		t.Fatalf("tier = %q, want official (spec.official_domains nfl.com)", obs[0].Tier)
 	}
 	if !strings.Contains(obs[0].Text, "questionable") {
 		t.Fatalf("linkup excerpt = %q", obs[0].Text)
+	}
+	// Default fallback when the spec carries no knobs: constructor official
+	// allowlist + default max_results apply.
+	obs2, err := adapter.Fetch(context.Background(),
+		FeedSpec{ID: "web.nfl", Kind: "web.linkup"}, "saints injury")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(obs2) != 3 {
+		t.Fatalf("default-fallback obs = %d, want 3 (all results, default cap)", len(obs2))
+	}
+	if obs2[1].Tier != "news" || obs2[2].Tier != "news" {
+		t.Fatalf("espn.spoof tiers = %q/%q, want news (strict host, no default allowlist)", obs2[1].Tier, obs2[2].Tier)
 	}
 }
 

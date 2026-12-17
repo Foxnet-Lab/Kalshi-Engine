@@ -60,8 +60,13 @@ func (r *RoutingFetcher) Fetch(ctx context.Context, spec FeedSpec) ([]domain.Fee
 		}
 		query := renderQuery(spec.QueryTemplate, spec.ID)
 		cacheKey := "web:" + spec.ID + ":" + hashQuery(query)
+		// Per-feed cache TTL (feeds.<id>.cache_ttl_s) overrides the global.
+		ttl := r.ttl
+		if spec.CacheTTLS > 0 {
+			ttl = time.Duration(spec.CacheTTLS) * time.Second
+		}
 		if r.store != nil {
-			if body, ok := r.store.WebSearchCached(cacheKey, r.ttl); ok {
+			if body, ok := r.store.WebSearchCached(cacheKey, ttl); ok {
 				var cached []domain.FeedObservationPayload
 				if json.Unmarshal([]byte(body), &cached) == nil {
 					return cached, nil // sibling ticker cache hit (§10.4)
@@ -136,7 +141,15 @@ func (a *exaAdapter) Fetch(ctx context.Context, spec FeedSpec, query string) ([]
 	if a.apiKey == "" {
 		return nil, ErrNoTarget // strictly disabled when EXA_API_KEY absent
 	}
-	req := exaReq{Query: query, NumResults: a.maxResults}
+	n := a.maxResults
+	if spec.MaxResults > 0 {
+		n = spec.MaxResults // per-feed feeds.<id>.max_results wins
+	}
+	official := a.official
+	if len(spec.OfficialDomains) > 0 {
+		official = lowerSet(spec.OfficialDomains) // per-feed official_domains wins
+	}
+	req := exaReq{Query: query, NumResults: n}
 	req.Contents.MaxAgeHours = 168
 	req.Contents.Highlights = true
 	body, _ := json.Marshal(req)
@@ -176,7 +189,11 @@ func (a *exaAdapter) Fetch(ctx context.Context, spec FeedSpec, query string) ([]
 		} else if r.Text != "" {
 			excerpt = r.Text
 		}
-		obs = append(obs, webObservation(spec, r.URL, excerpt, r.PublishedDate, a.official))
+		obs = append(obs, webObservation(spec, r.URL, excerpt, r.PublishedDate, official))
+	}
+	// Belt-and-braces: providers may over-return; never exceed the requested cap.
+	if len(obs) > n {
+		obs = obs[:n]
 	}
 	return obs, nil
 }
@@ -221,27 +238,35 @@ func NewLinkupAdapter(apiKey, base string, official []string, maxResults int) *l
 
 func (a *linkupAdapter) Kind() string { return "web.linkup" }
 
-// linkupResp mirrors Linkup's /v1/search searchResults envelope.
+// linkupResp mirrors Linkup's documented top-level POST /v1/search
+// (outputType "searchResults") envelope — results[] sits at the TOP level
+// (M3H2-AUD-02), each row carrying name/url/content/type/publishedAt.
 type linkupResp struct {
-	Answers []struct {
-		Type    string `json:"type"`
-		Results []struct {
-			Name      string `json:"name"`
-			URL       string `json:"url"`
-			Content   string `json:"content"`
-			Published string `json:"publishedDate"`
-		} `json:"results"`
-	} `json:"answers"`
+	Results []struct {
+		Name        string `json:"name"`
+		URL         string `json:"url"`
+		Content     string `json:"content"`
+		Type        string `json:"type"`
+		PublishedAt string `json:"publishedAt"`
+	} `json:"results"`
 }
 
 func (a *linkupAdapter) Fetch(ctx context.Context, spec FeedSpec, query string) ([]domain.FeedObservationPayload, error) {
 	if a.apiKey == "" {
 		return nil, ErrNoTarget // strictly disabled without LINKUP_API_KEY
 	}
+	n := a.maxResults
+	if spec.MaxResults > 0 {
+		n = spec.MaxResults // per-feed feeds.<id>.max_results wins
+	}
+	official := a.official
+	if len(spec.OfficialDomains) > 0 {
+		official = lowerSet(spec.OfficialDomains) // per-feed official_domains wins
+	}
 	body, _ := json.Marshal(map[string]any{
 		"q": query, "depth": "standard",
 		"outputType": "searchResults", // structured results (never chat/stream)
-		"maxResults": a.maxResults,
+		"maxResults": n,
 	})
 	hreq, err := http.NewRequestWithContext(ctx, http.MethodPost, a.base, strings.NewReader(string(body)))
 	if err != nil {
@@ -262,20 +287,18 @@ func (a *linkupAdapter) Fetch(ctx context.Context, spec FeedSpec, query string) 
 		return nil, err
 	}
 	var obs []domain.FeedObservationPayload
-	for _, ans := range out.Answers {
-		if ans.Type != "searchResults" {
+	for _, r := range out.Results {
+		excerpt := strings.TrimSpace(r.Content)
+		if excerpt == "" {
+			excerpt = strings.TrimSpace(r.Name)
+		}
+		if excerpt == "" || r.URL == "" {
 			continue
 		}
-		for _, r := range ans.Results {
-			excerpt := strings.TrimSpace(r.Content)
-			if excerpt == "" {
-				excerpt = strings.TrimSpace(r.Name)
-			}
-			if excerpt == "" || r.URL == "" {
-				continue
-			}
-			obs = append(obs, webObservation(spec, r.URL, excerpt, r.Published, a.official))
-		}
+		obs = append(obs, webObservation(spec, r.URL, excerpt, r.PublishedAt, official))
+	}
+	if len(obs) > n {
+		obs = obs[:n]
 	}
 	return obs, nil
 }
@@ -314,6 +337,14 @@ func (a *tinyFishAdapter) Fetch(ctx context.Context, spec FeedSpec, query string
 	if a.apiKey == "" {
 		return nil, ErrNoTarget // strictly disabled without TINYFISH_API_KEY
 	}
+	n := a.maxResults
+	if spec.MaxResults > 0 {
+		n = spec.MaxResults // per-feed feeds.<id>.max_results wins
+	}
+	official := a.official
+	if len(spec.OfficialDomains) > 0 {
+		official = lowerSet(spec.OfficialDomains) // per-feed official_domains wins
+	}
 	q := url.Values{"query": {query}}
 	hreq, err := http.NewRequestWithContext(ctx, http.MethodGet, a.base+"?"+q.Encode(), nil)
 	if err != nil {
@@ -341,7 +372,10 @@ func (a *tinyFishAdapter) Fetch(ctx context.Context, spec FeedSpec, query string
 		if excerpt == "" || r.URL == "" {
 			continue
 		}
-		obs = append(obs, webObservation(spec, r.URL, excerpt, "", a.official))
+		obs = append(obs, webObservation(spec, r.URL, excerpt, "", official))
+	}
+	if len(obs) > n {
+		obs = obs[:n]
 	}
 	return obs, nil
 }

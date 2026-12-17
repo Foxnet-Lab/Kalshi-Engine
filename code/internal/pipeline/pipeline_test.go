@@ -237,11 +237,13 @@ func TestDecideExitGates(t *testing.T) {
 	if d.GateFail != 0 || d.Action != "MARKET" {
 		t.Fatalf("dead-money exit: %+v", d)
 	}
-	// M3H1-AUD-05: NO independent reference -> never fail open; bound to a
-	// non-crossing LIMIT at the bid.
+	// M3H2-AUD-01: NO independent reference -> NEVER a marketable sell at the
+	// bid; E3 runs first, and the fallback is a PASSIVE non-crossing sell
+	// LIMIT at max(yes-ask, floor). bid 0.46 / ask 0.50, entry 0.50, count 5,
+	// floor = 0.50 - 1.0/5 = 0.30 -> passive LIMIT @ ask 0.50.
 	noRef := DecideExit(opts, st, market(), pos, bd, domain.ExitRequest{Reason: "dead_money"})
-	if noRef.GateFail != 0 || noRef.Action != "LIMIT" || noRef.Price != 0.46 {
-		t.Fatalf("no-reference exit = %+v (want LIMIT @ bid 0.46)", noRef)
+	if noRef.GateFail != 0 || noRef.Action != "LIMIT" || noRef.Price != 0.50 {
+		t.Fatalf("no-reference exit = %+v (want passive LIMIT @ ask 0.50)", noRef)
 	}
 	// Loss floor breach: entry 0.50, bid 0.20 -> loss 0.30 < 1.00 still fine; use a
 	// tighter floor to prove the cap.
@@ -271,13 +273,28 @@ func TestDecideExitGates(t *testing.T) {
 		domain.ExitRequest{Reason: "take_profit", ReferencePrice: 0.315}); d4.GateFail == 3 {
 		t.Fatalf("ack-exit-loss should escape E3")
 	}
-	// E2: independent reference (last trade) — wide book vs reference blocks.
+	// E2: independent reference (last trade) — wide book vs reference blocks
+	// (E3 passes first: floor = 0.50 - 1.0/5 = 0.30, bid 0.40 >= floor).
 	ref := 0.70
-	wide := book(0.20, 0.24, now) // bid far below the reference
+	wide := book(0.40, 0.44, now) // bid far below the reference ref 0.70
 	d5 := DecideExit(opts, st, market(), pos, wide,
 		domain.ExitRequest{Reason: "take_profit", ReferencePrice: ref})
 	if d5.GateFail != 2 || d5.Action != "LIMIT" {
-		t.Fatalf("E2 reference guard = %d/%s (ref 0.70 vs bid 0.20)", d5.GateFail, d5.Action)
+		t.Fatalf("E2 reference guard = %d/%s (ref 0.70 vs bid 0.40)", d5.GateFail, d5.Action)
+	}
+	if math.Abs(d5.Price-0.58) > 1e-9 { // ref-maxCross = 0.70 - 3*(0.44-0.40) = 0.58
+		t.Fatalf("E2 limit price = %v, want 0.58", d5.Price)
+	}
+	// E3 precedence: a discretionary dump on a WIDE book with NO reference must
+	// GateFail 3 at the floor — never a marketable LIMIT at the bid.
+	big := domain.Position{Ticker: "KXA", Side: "yes", Count: 100, EntryAvg: 0.90}
+	stBig := state()
+	stBig.PerTicker["KXA"] = domain.TickerRisk{Held: 100, EntryAvg: 0.90}
+	dumpBook := book(0.02, 0.60, now)
+	dump := DecideExit(opts, stBig, market(), big, dumpBook,
+		domain.ExitRequest{Reason: "dead_money", ReferencePrice: 0})
+	if dump.GateFail != 3 || dump.Action != "LIMIT" || dump.Price < 0.89 {
+		t.Fatalf("E3-precedes-zero-ref = %d/%s @ %v (want GateFail 3, Price >= 0.89)", dump.GateFail, dump.Action, dump.Price)
 	}
 	// E4: unknown reason.
 	if d5 := DecideExit(opts, st, market(), pos, book(0.55, 0.60, now),

@@ -252,39 +252,56 @@ func DecideExit(o Options, state domain.RiskState, m domain.Market, pos domain.P
 	}
 	maxCross := float64(o.ExitCrossMaxSpread) * spread
 	exitAt := bid // we SELL the YES leg at the bid
+
+	// ---- E3: discretionary loss floor — ALWAYS enforced BEFORE any E2
+	// emission (M3H2-AUD-01): no discretionary exit (take_profit / dead_money
+	// / directive) may ever emit below pos.EntryAvg - exitMaxLoss/count,
+	// regardless of whether req.ReferencePrice is 0 or > 0. adverse_stop and
+	// --ack-exit-loss stay exempt. ----
+	discretionary := req.Reason == "take_profit" || req.Reason == "dead_money" || req.Reason == "directive"
+	floor := 0.0
+	if discretionary && !o.AckExitLoss {
+		floor = pos.EntryAvg - o.ExitMaxLoss/pos.Count
+		if exitAt < floor {
+			return domain.ExitDecision{Action: "LIMIT", Price: floor, Size: pos.Count,
+				Reason: "exit-max-loss breached", GateFail: 3, BookSeq: b.Seq,
+				Banner: "exit-max-loss breached ($" + fmtPrice((pos.EntryAvg-exitAt)*pos.Count) + "): LIMIT @ " + fmtPrice(floor)}
+		}
+	}
+
+	// ---- E2 continued: marketability vs the INDEPENDENT reference ----
 	// M3-AUD-02: the reference is the LAST TRADE / depth-walk VWAP passed on
 	// the request — never `mid - 3*spread` re-derived from the same book.
 	// adverse_stop is exempt (I6 lets the stop through regardless).
 	if req.Reason != "adverse_stop" {
 		ref := req.ReferencePrice
-		if ref <= 0 {
-			// M3H1-AUD-05: never fail open WITHOUT an independent reference —
-			// bound the exit to a NON-CROSSING LIMIT at the bid (a caller that
-			// wants a market exit must supply last-trade/VWAP).
-			return domain.ExitDecision{Action: "LIMIT", Price: exitAt, Size: pos.Count,
-				Reason: "no independent exit reference", GateFail: 0, BookSeq: b.Seq,
-				Banner: "no independent exit reference: LIMIT @ bid " + fmtPrice(exitAt) + " (never crosses)"}
-		}
-		if exitAt < ref-maxCross {
-			limitPrice := ref - maxCross
-			if limitPrice > 0 {
-				return ed(2, "LIMIT", "spread guard vs reference @ "+fmtPrice(limitPrice))
+		if ref > 0 {
+			if exitAt < ref-maxCross {
+				limitPrice := ref - maxCross
+				if limitPrice < floor {
+					limitPrice = floor // never emit below the E3 floor
+				}
+				if limitPrice > 0 {
+					return domain.ExitDecision{Action: "LIMIT", Price: limitPrice, Size: pos.Count,
+						Reason:   "spread guard vs reference: LIMIT @ " + fmtPrice(limitPrice),
+						GateFail: 2, BookSeq: b.Seq}
+				}
+				return ed(2, "HOLD", "spread guard vs reference")
 			}
-			return ed(2, "HOLD", "spread guard vs reference")
+		} else {
+			// M3H2-AUD-01: NO independent reference -> NEVER a marketable sell
+			// at the bid; emit a PASSIVE NON-CROSSING sell LIMIT at
+			// max(yes-ask, floor) AFTER E3 (a caller that wants a market exit
+			// must supply last-trade/VWAP).
+			price := b.YesAsk
+			if price < floor {
+				price = floor
+			}
+			return domain.ExitDecision{Action: "LIMIT", Price: price, Size: pos.Count,
+				Reason: "no independent exit reference (passive)", GateFail: 0, BookSeq: b.Seq,
+				Banner: "no independent exit reference: passive LIMIT @ " + fmtPrice(price) + " (never crosses)"}
 		}
 	}
-
-	// ---- E3: discretionary loss floor in DOLLARS PER POSITION ----
-	// (entry - exit) * count vs --exit-max-loss ($1.00 default) — M3-AUD-02.
-	loss := (pos.EntryAvg - exitAt) * pos.Count
-	discretionary := req.Reason == "take_profit" || req.Reason == "dead_money" || req.Reason == "directive"
-	if discretionary && loss > o.ExitMaxLoss && !o.AckExitLoss {
-		floor := pos.EntryAvg - o.ExitMaxLoss/pos.Count
-		return domain.ExitDecision{Action: "LIMIT", Price: floor, Size: pos.Count,
-			Reason: "exit-max-loss breached", GateFail: 3, BookSeq: b.Seq,
-			Banner: "exit-max-loss breached ($" + fmtPrice(loss) + "): LIMIT @ " + fmtPrice(floor)}
-	}
-	// adverse_stop is exempt (I6 lets the stop through).
 
 	// ---- E5: directives must pass E1–E4 (they did) ----
 	return domain.ExitDecision{
@@ -311,7 +328,13 @@ func gwCap(o Options, state domain.RiskState, m domain.Market, ask float64) floa
 	}
 	tr := state.PerTicker[m.Ticker]
 	sr := state.PerSeries[m.Series]
-	markHeadroom := o.MarketCapDollars - (tr.EntryAvg*tr.Held + tr.ExposureDollars)
+	// M3H2-AUD-04: per-market dollars used ONCE — ExposureDollars already IS
+	// the cost basis; EntryAvg*Held must not be added on top (double count).
+	used := tr.ExposureDollars
+	if c := tr.EntryAvg * tr.Held; c > used {
+		used = c
+	}
+	markHeadroom := o.MarketCapDollars - used
 	serHeadroom := o.SeriesCapDollars - sr.ExposureDollars
 	dailyHeadroom := o.MaxDailyExposure - state.DailyExposureUsed
 	equityAtRisk := o.EquityFractionCap * state.Equity

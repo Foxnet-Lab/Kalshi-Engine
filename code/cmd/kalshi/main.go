@@ -462,23 +462,25 @@ func main() {
 					return ""
 				})
 			}
+			// Live /live_data/* target resolution (feeds skip when no active
+			// target — never literal "{...}" paths). The Kalshi feed client is
+			// built BEFORE NewPlane and passed via PlaneOptions.Fetcher so the
+			// RoutingFetcher (web seam) wraps it — SetFetcher after the plane
+			// would clobber the router (M3H2-AUD-03).
+			fc := research.NewKalshiFeedClient(cl, bd.Resolve)
 			researchPl = research.NewPlane(research.PlaneOptions{
 				Bus:          bus,
 				Conf:         cfg,
 				HTTPClient:   cl,
+				Fetcher:      fc,
 				BudgetFile:   "",
 				Mem:          memProv,
 				MinMoveCents: *researchMinMove,
 				BatchMax:     *llmBatchMax,
 				BatchWaitMS:  *llmBatchWaitMS,
 				WebStore:     memStore,
-				Web:          buildWebProviders(&cfg),
+				Web:          buildWebProviders(),
 			})
-			// Live /live_data/* target resolution (feeds skip when no active
-			// target — never literal "{...}" paths). config.feeds overrides were
-			// already merged by NewPlane.
-			fc := research.NewKalshiFeedClient(cl, bd.Resolve)
-			researchPl.Feeds.SetFetcher(fc)
 			bd.walk(runCtx) // immediate first board
 		}
 		if derr != nil && *wsURL == "" {
@@ -880,33 +882,21 @@ func (b *board) Resolve(spec research.FeedSpec) (string, url.Values, bool) {
 // buildWebProviders constructs the §10.4 web-search adapters from the env keys
 // (LINKUP_API_KEY/EXA_API_KEY/TINYFISH_API_KEY — NEVER logged) so PlaneOptions.
 // Web only contains providers that are actually enabled; absent keys leave the
-// feed strictly disabled (zero governor spend, zero fallback spam).
-func buildWebProviders(cfg *config.Resolved) map[string]research.WebProvider {
+// feed strictly disabled (zero governor spend, zero fallback spam). Per-feed
+// official_domains / max_results / cache_ttl_s flow through the registered
+// FeedSpec into each adapter and the RoutingFetcher (M3H2-AUD-03).
+func buildWebProviders() map[string]research.WebProvider {
 	prov := map[string]research.WebProvider{}
-	official := officialDomains(cfg)
 	if k := os.Getenv("EXA_API_KEY"); k != "" {
-		prov["web.exa"] = research.NewExaAdapter(k, "https://api.exa.ai", official, 5)
+		prov["web.exa"] = research.NewExaAdapter(k, "https://api.exa.ai", nil, 5)
 	}
 	if k := os.Getenv("LINKUP_API_KEY"); k != "" {
-		prov["web.linkup"] = research.NewLinkupAdapter(k, "https://api.linkup.so/v1/search", official, 5)
+		prov["web.linkup"] = research.NewLinkupAdapter(k, "https://api.linkup.so/v1/search", nil, 5)
 	}
 	if k := os.Getenv("TINYFISH_API_KEY"); k != "" {
-		prov["web.tinyfish"] = research.NewTinyFishAdapter(k, "https://api.search.tinyfish.ai", official, 5)
+		prov["web.tinyfish"] = research.NewTinyFishAdapter(k, "https://api.search.tinyfish.ai", nil, 5)
 	}
 	return prov
-}
-
-// officialDomains collects the §10.4 official-domain allowlist from the
-// feeds.<id>.official_domains config — NEVER hardcoded (M3H1-AUD-03).
-func officialDomains(cfg *config.Resolved) []string {
-	var out []string
-	for _, f := range cfg.Feeds {
-		if !strings.HasPrefix(f.Kind, "web.") {
-			continue
-		}
-		out = append(out, f.OfficialDomains...)
-	}
-	return out
 }
 
 // newCorrID is a fresh per-pass correlation id (M2-AUD-03 — never static).

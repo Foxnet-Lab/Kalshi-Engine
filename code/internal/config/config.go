@@ -42,6 +42,7 @@ type FeedCfg struct {
 	QueryTemplate   string   `json:"query_template,omitempty"`
 	MaxResults      int      `json:"max_results,omitempty"`
 	OfficialDomains []string `json:"official_domains,omitempty"` // §10.4 web-feed allowlist (M3H1-AUD-03)
+	CacheTTLS       int      `json:"cache_ttl_s,omitempty"`      // per-feed web-search TTL seconds (M3H2-AUD-03)
 }
 
 // UW is the §10 underwriter block (CLI flags win over it).

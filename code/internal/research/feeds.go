@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -27,14 +28,17 @@ import (
 )
 
 // FeedSpec is one registered feed source. Kind selects the wire envelope
-// decoder (§ openapi.yaml, M2-AUD-01); web.* kinds carry their query template.
+// decoder (§ openapi.yaml, M2-AUD-01); web.* kinds carry their query template
+// and per-feed search knobs (M3H2-AUD-03).
 type FeedSpec struct {
-	ID            string
-	Kind          string
-	IntervalS     int
-	Path          string // canonical REST path (placeholder tokens resolved by the client)
-	QueryTemplate string // web-search query template (§10.4)
-	MaxResults    int    // web-search result cap (default 5)
+	ID              string
+	Kind            string
+	IntervalS       int
+	Path            string   // canonical REST path (placeholder tokens resolved by the client)
+	QueryTemplate   string   // web-search query template (§10.4)
+	MaxResults      int      // web-search result cap (default 5)
+	OfficialDomains []string // per-feed §10.4 official-domain allowlist
+	CacheTTLS       int      // per-feed web-search TTL seconds (0 = global default)
 }
 
 // DefaultFeedSpecs are the canonical feeds (openapi.yaml live_data section +
@@ -411,12 +415,14 @@ func (r *FeedRegistry) SetSpecs(specs []FeedSpec) {
 	}
 }
 
-// MergedSpecs returns the built-in specs overridden by config.feeds
-// (kind + interval_s), keeping order deterministic.
+// MergedSpecs returns the built-in specs overridden by config.feeds (kind +
+// interval_s + web knobs), PLUS any feed id that config defines and the
+// defaults don't (web.* feeds are config-defined), in deterministic sorted
+// id order (M3H2-AUD-03).
 func (r *FeedRegistry) MergedSpecs(cfgFeeds map[string]config.FeedCfg) []FeedSpec {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	out := make([]FeedSpec, 0, len(r.specs))
+	merged := make(map[string]FeedSpec, len(r.specs)+len(cfgFeeds))
 	for id, s := range r.specs {
 		if c, ok := cfgFeeds[id]; ok {
 			if c.Kind != "" {
@@ -431,8 +437,34 @@ func (r *FeedRegistry) MergedSpecs(cfgFeeds map[string]config.FeedCfg) []FeedSpe
 			if c.MaxResults > 0 {
 				s.MaxResults = c.MaxResults
 			}
+			if len(c.OfficialDomains) > 0 {
+				s.OfficialDomains = c.OfficialDomains
+			}
+			if c.CacheTTLS > 0 {
+				s.CacheTTLS = c.CacheTTLS
+			}
 		}
-		out = append(out, s)
+		merged[id] = s
+	}
+	// Config-defined feeds with no built-in default (web.* search feeds).
+	for id, c := range cfgFeeds {
+		if _, ok := merged[id]; ok {
+			continue
+		}
+		merged[id] = FeedSpec{
+			ID: id, Kind: c.Kind, IntervalS: c.IntervalS,
+			QueryTemplate: c.QueryTemplate, MaxResults: c.MaxResults,
+			OfficialDomains: c.OfficialDomains, CacheTTLS: c.CacheTTLS,
+		}
+	}
+	ids := make([]string, 0, len(merged))
+	for id := range merged {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	out := make([]FeedSpec, 0, len(ids))
+	for _, id := range ids {
+		out = append(out, merged[id])
 	}
 	return out
 }
