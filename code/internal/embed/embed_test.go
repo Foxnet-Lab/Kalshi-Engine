@@ -16,6 +16,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -227,20 +228,31 @@ func TestRebuildFromAuditJSONLRecovery(t *testing.T) {
 	}
 }
 
-// M2BC-AUD-05: cold-start /historical/* backfill labels settled markets with
-// kalshi.historical + settlement_ts (I9 no-lookahead preserved).
+// M2BC-AUD-05/06: cold-start /historical/* backfill decodes the EXACT
+// openapi.yaml payloads (market_settled_ts + finalized Market rows), maps
+// outcomes I9 (yes/no/scalar; "" skipped — never 0.5), populates Domain via
+// the shared classifier, and feeds AnalogQuery/PriorFor.
 func TestBackfillHistoricalSeeds(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/historical/cutoff"):
-			_, _ = fmt.Fprint(w, `{"cutoff":"2025-01-01T00:00:00Z"}`)
+			_, _ = fmt.Fprint(w, `{"market_settled_ts":"2026-01-01T00:00:00.000000000Z","foo":"bar"}`)
 		case strings.HasSuffix(r.URL.Path, "/historical/markets"):
 			_, _ = fmt.Fprint(w, `{"markets":[
-				{"ticker":"KXH-1","status":"settled","result":"yes","close_time":"2026-01-02T02:00:00Z",
-				 "settlement_ts":"1767376800"},
-				{"ticker":"KXH-2","status":"settled","result":"no","close_time":"2026-01-02T03:00:00Z",
-				 "settlement_ts":"1767380400"},
-				{"ticker":"KXH-3","status":"open","result":"","settlement_ts":""}
+				{"ticker":"KXNFLX","event_ticker":"KXNFL-SEASON-26","title":"NFL game winner",
+				 "rules_primary":"Resolves Yes if...","status":"finalized","result":"yes",
+				 "settlement_value_dollars":"","last_price_dollars":"0.55",
+				 "close_time":"2026-01-02T02:00:00.000000000Z","settlement_ts":"2026-01-02T03:00:00.000000000Z"},
+				{"ticker":"KXWX","event_ticker":"KXWX-1","title":"Will Miami hit 80F?",
+				 "rules_primary":"","status":"finalized","result":"scalar",
+				 "settlement_value_dollars":"1.0","last_price_dollars":"0.5",
+				 "close_time":"2026-01-02T03:00:00.000000000Z","settlement_ts":"2026-01-02T04:00:00.000000000Z"},
+				{"ticker":"KXV","event_ticker":"KXV-1","title":"v","rules_primary":"","status":"finalized",
+				 "result":"","settlement_value_dollars":"","last_price_dollars":"",
+				 "close_time":"2026-01-01T00:00:00Z","settlement_ts":"2026-01-01T01:00:00.000000000Z"},
+				{"ticker":"KXOPEN","event_ticker":"KX-2","title":"x","rules_primary":"","status":"open",
+				 "result":"yes","settlement_value_dollars":"","last_price_dollars":"",
+				 "close_time":"2026-01-03T00:00:00Z","settlement_ts":"2026-01-03T01:00:00.000000000Z"}
 			],"cursor":""}`)
 		default:
 			http.NotFound(w, r)
@@ -256,23 +268,32 @@ func TestBackfillHistoricalSeeds(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// KXNFLX (nfl, 1.0) + KXWX (weather scalar 1.0) seeded; KXV ("" result) and
+	// KXOPEN (status open) skipped — the 0.5 is NEVER fabricated.
 	if n != 2 {
-		t.Fatalf("backfill seeded %d, want 2 (open market skipped)", n)
+		t.Fatalf("backfill seeded %d, want 2 (void + open rows skipped, I9)", n)
 	}
 	if s.VectorCount() != 2 {
 		t.Fatalf("vectors = %d, want 2", s.VectorCount())
 	}
-	// Label source + label_ts drive no-lookahead: a query BEFORE settlement
-	// sees nothing; after settlement it sees the analog.
-	settledAt := time.Unix(1767376800, 0).UTC()
-	early := settledAt.Add(-time.Hour)
-	if res, _ := s.AnalogQuery(ctx, "", []float32{0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5}, early, 5); len(res.Hits) != 0 {
-		t.Fatalf("lookahead: analog served before settlement_ts (I9)")
+	// Domain populated via the shared classifier: KXNFLX -> sports.nfl, and the
+	// same-domain analog ranks FIRST (cross-domain fallback may still appear).
+	if res, _ := s.AnalogQuery(ctx, "sports.nfl", []float32{0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5}, time.Now().UTC().Add(time.Hour), 5); len(res.Hits) == 0 || res.Hits[0].Ticker != "KXNFLX" {
+		t.Fatalf("sports.nfl analog hits = %+v, want KXNFLX first (backfilled domain match)", res.Hits)
 	}
-	after := settledAt.Add(time.Hour)
-	res, _ := s.AnalogQuery(ctx, "", []float32{0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5}, after, 5)
-	if len(res.Hits) == 0 {
-		t.Fatal("historical analog not queryable after settlement")
+	priors, _ := s.PriorFor("sports.nfl", 0.5)
+	count := 0
+	for _, b := range priors {
+		count += b.Count
+	}
+	if count != 1 {
+		t.Fatalf("sports.nfl prior seeds = %d, want 1", count)
+	}
+	// I9 no-lookahead: nothing before the settlement_ts.
+	settledAt, _ := time.Parse(time.RFC3339Nano, "2026-01-02T03:00:00.000000000Z")
+	early := settledAt.Add(-time.Hour)
+	if res, _ := s.AnalogQuery(ctx, "sports.nfl", []float32{0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5}, early, 5); len(res.Hits) != 0 {
+		t.Fatalf("lookahead: analog served before settlement_ts (I9)")
 	}
 }
 
@@ -292,4 +313,97 @@ func feedTestClient(t *testing.T, base string) *exchange.Client {
 		t.Fatal(err)
 	}
 	return cl
+}
+
+// M2BC-AUD-08: rebuild fidelity — typed replay reproduces the LIVE vector
+// bit-for-bit (vec[4..7] research/context channels), re-running is idempotent
+// (MarketRecordCount guard), pre-book settles keep label_source, and
+// SetTiedOut(tk,false) + UpsertVector never fabricates a label.
+func TestRebuildFidelityAndTiedOut(t *testing.T) {
+	dir := t.TempDir()
+	auditDir := filepath.Join(dir, "audit")
+	if err := os.MkdirAll(auditDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	bid := 0.6
+	bookTS := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	book := domain.Event{V: 1, TS: bookTS, Agent: "x", Type: domain.EvBookRecord, Ticker: "KXA",
+		Payload: domain.BookRecordPayload{BookUpdatePayload: domain.BookUpdatePayload{Seq: 1, YesBid: &bid, YesAsk: 0.62, Depth: 5}}}
+	read := domain.Event{V: 1, TS: bookTS.Add(-10 * time.Minute), Agent: "r", Type: domain.EvResearchRead, Ticker: "KXA",
+		Payload: domain.ResearchReadPayload{PRaw: 0.7, ContextFingerprint: "sports:inj"}}
+	settle := domain.Event{V: 1, TS: bookTS.Add(24 * time.Hour), Agent: "x", Type: domain.EvSettle, Ticker: "KXA",
+		Payload: domain.SettlePayload{Outcome: "yes"}}
+
+	// LIVE embedding (typed OnEvent with the research cache).
+	sLive := mustStore(t)
+	busLive, _ := audit.NewBus(t.TempDir(), "r")
+	defer func() { _ = busLive.Close() }()
+	embLive := NewEmbedder(busLive, sLive, nil)
+	embLive.OnEvent(read)
+	embLive.OnEvent(book)
+	live, _ := sLive.Vector("KXA")
+	liveBeforeSettle := append([]float32(nil), live.Vec...)
+
+	// Separate store rebuilt from the JSONL (typed replay in TS order).
+	var lines []string
+	for _, ev := range []domain.Event{settle, book, read} { // shuffled on disk
+		b, _ := json.Marshal(ev)
+		lines = append(lines, string(b))
+	}
+	if err := os.WriteFile(filepath.Join(auditDir, "2026-12-01.jsonl"), []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sReb := mustStore(t)
+	busReb, _ := audit.NewBus(t.TempDir(), "r")
+	defer func() { _ = busReb.Close() }()
+	embReb := NewEmbedder(busReb, sReb, nil)
+	if n, err := embReb.RebuildFromAudit(context.Background(), auditDir); err != nil || n != 3 {
+		t.Fatalf("ingest = %d err=%v, want 3", n, err)
+	}
+	if err := embReb.RebuildIndex(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	rebuilt, _ := sReb.Vector("KXA")
+	if !reflect.DeepEqual(liveBeforeSettle, rebuilt.Vec) {
+		t.Fatalf("rebuilt vec != live vec (M2BC-AUD-08):\n live=%v\n rebl=%v", liveBeforeSettle, rebuilt.Vec)
+	}
+	// vec[4..7] (bid/depth/p_raw/conf) equal explicitly.
+	for i := 4; i < 8; i++ {
+		if liveBeforeSettle[i] != rebuilt.Vec[i] {
+			t.Fatalf("vec[%d] = %v (rebuilt) vs %v (live): research/context channels drifted", i, rebuilt.Vec[i], liveBeforeSettle[i])
+		}
+	}
+	// Pre-book settle label: preserved with label_source == exchange settle.
+	if rebuilt.Label == nil || *rebuilt.Label != 1 || rebuilt.LabelSource != "exchange settle" {
+		t.Fatalf("pre-book settle label = %v src=%q, want 1 / exchange settle", rebuilt.Label, rebuilt.LabelSource)
+	}
+
+	// Idempotency: re-running never duplicates market_records.
+	countBefore, _ := sReb.MarketRecordCount("")
+	if n, _ := embReb.RebuildFromAudit(context.Background(), auditDir); n != 0 {
+		t.Fatalf("re-ingest on populated store = %d, want 0 (M2BC-AUD-08 guard)", n)
+	}
+	countAfter, _ := sReb.MarketRecordCount("")
+	if countAfter != countBefore {
+		t.Fatalf("market_records grew %d -> %d after idempotent re-ingest", countBefore, countAfter)
+	}
+
+	// SetTiedOut(tk, false) + UpsertVector: flag only, NEVER a 0.0 label.
+	_ = sReb.SetTiedOut("KXA", false)
+	_ = sReb.UpsertVector(memory.LabeledVector{Ticker: "KXA", VectorVersion: "1.0", Vec: rebuilt.Vec, TiedOut: true})
+	got, _ := sReb.Vector("KXA")
+	if got.TiedOut {
+		t.Fatal("tied_out flag not applied (SetTiedOut(false) must flag = tied_out 0)")
+	}
+	if got.Label == nil || *got.Label != 1 {
+		t.Fatalf("label drifted after tied_out override: %v", got.Label)
+	}
+	// A fresh unsettled ticker: SetTiedOut(false) must NOT create a label.
+	_ = sReb.UpsertVector(memory.LabeledVector{Ticker: "KXFRESH", VectorVersion: "1.0", Vec: rebuilt.Vec, TiedOut: true})
+	_ = sReb.SetTiedOut("KXFRESH", false)
+	_ = sReb.UpsertVector(memory.LabeledVector{Ticker: "KXFRESH", VectorVersion: "1.0", Vec: rebuilt.Vec, TiedOut: true})
+	fresh, _ := sReb.Vector("KXFRESH")
+	if fresh.Label != nil {
+		t.Fatalf("SetTiedOut fabricated a label on an unsettled market: %v (M2BC-AUD-08)", *fresh.Label)
+	}
 }

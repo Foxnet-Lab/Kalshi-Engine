@@ -13,7 +13,7 @@ Wait — a few more sections: it ships with a per-agent `CONSOLE`/`MEMORY`/`AGEN
 | Plane | What it does | Status |
 |---|---|---|
 | **Read** | Book hub (seq-gapped stream, snapshot-first WS client, REST fallback sweeper), canonical `/live_data/*` feeds, QPU prior loader | ⚡ M1-M2 shipped |
-| **Decision** | Pure `Decide()` gate chain, calibration (§8), sizing, exits | 🔜 M3 — gate chain + §8.6 forward-only edge policy next |
+| **Decision** | Pure `Decide()` gate chain, calibration (§8), sizing, exits | 🔜 M3 — gate chain + §8.1 forward-only edge policy next |
 | **Research** | Context assembler → Researcher → Communicator → Verifier pipeline, deterministic rule solver, v2 budgeted underwriter (I4) | ⚡ M2 shipped |
 | **Memory** | Pure-Go SQLite WAL stores (append-only, trigger-enforced), entity resolution (§15.7), analog vectors, piece-of-the-past replay | ⚡ M2b shipped |
 | **Operator** | Copilot (inform / inject / two-phase directives) + multitab lipgloss TUI | ⚡ M2c shipped |
@@ -68,7 +68,7 @@ Yes, actual quantum. Kalshi-Engine doesn't punt the hard part to a hype slide �
 
 The v2.7 spec **adopted the next three normative additions** — they're locked in the spec, just not built yet (YAGNI until the gates exist):
 
-1. **§8.6 — Forward-Only Edge Policy (M3):** the edge ledger only counts trades settled **strictly after placement** (`settle_ts > placed_at`). Small-sample floors (`<5` slice / `<10` lane) refuse to emit rules; negative ROI or Brier-worse-than-entry freezes a slice with `flat_bet_roi` surfaced in the MEMORY view. No backtest, no backfill, no priors — nothing but forward-settled reality — ever waives the floor.
+1. **§8.1 — Forward-Only Edge Policy (M3):** the edge ledger only counts trades settled **strictly after placement** (`settle_ts > placed_at`). Small-sample floors (`<5` slice / `<10` lane) refuse to emit rules; negative ROI or Brier-worse-than-entry freezes a slice with `capital_weighted_roi` surfaced in the MEMORY view. No backtest, no backfill, no priors — nothing but forward-settled reality — ever waives the floor.
 2. **§18.5.1 — Three-Key Live Arming + Kill-Switch File (M3):** real orders need `KALSHI_LIVE=true` **and** `execution.live: true` in config **and** `dry_run == false` at the single ExecutionGateway boundary — zero implicit bypasses. A `KILL_SWITCH` file in the working directory halts every new entry mid-cycle and emits a durable `system.kill_switch` audit event. Every lane graduates `paper → probation → live` on forward-only proof.
 3. **§15.8 — Falsifiable Hypothesis & Reflection Loop (M5):** every filled directional entry auto-files a `hypotheses` row (linked to its `ResearchPassID` + `ContextFingerprint`); on settle, the engine resolves it, computes `brier_delta`, and writes a terse `reflections` lesson — up to **3 prior lessons** for the same series/domain flow back into the research prompt (point-in-time, `tied_out=true` only, covered by `PromptHash`). The engine literally learns from its own misses, in front of its own model, with receipts.
 
@@ -99,7 +99,7 @@ go run ./cmd/kalshi --qpu-feed artifacts/qpu_priors.json --qpu-lane-mode shadow
 
 ## 📚 The Bible
 
-- **`BUILD-SPEC-V2.md`** — the v2 ground-up rebuild spec: invariants I1–I11, the pure `Decide()` gate chain, risk ledger, calibration (§8), memory plane (§15), token-budget governor (§12.10), dormant copilot (§17), replay harness (§19.1). v2.6 decisions locked; **v2.7 proposed revision** adopts §8.6 / §15.8 / §18.5.1.
+- **`BUILD-SPEC-V2.md`** — the v2 ground-up rebuild spec: invariants I1–I11, the pure `Decide()` gate chain, risk ledger, calibration (§8), memory plane (§15), token-budget governor (§12.10), dormant copilot (§17), replay harness (§19.1). v2.6 decisions locked; **v2.7 proposed revision** adopts §8.1 / §15.8 / §18.5.1.
 - **`docs/QPU-ENHANCEMENT-SPEC.md`** — the full quantum-prior seam: mandates, invariant matrix, worker isolation.
 - **`SPEC.md`** — the v1 post-mortem that started it all: 55 orders, 42 fills, **−$13.73** in 24h, and the three failure classes every design decision here exists to kill (un-enforced caps, overconfident sizing on the biggest bets, an underwriter that froze the pit on vetoes).
 

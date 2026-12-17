@@ -66,6 +66,7 @@ func main() {
 		allowInject     = flag.Bool("allow-copilot-inject", false, "permit operator fact injection (§17.4)")
 		allowDirectives = flag.Bool("allow-copilot-directives", false, "permit two-phase operator directives (§17.5)")
 		proposeTTL      = flag.Duration("copilot-propose-ttl", 5*time.Minute, "directive proposal TTL, lazily evaluated on affirm (§17.5)")
+		backfillHist    = flag.Bool("backfill-historical", false, "cold-start backfill: seed vector_records from /historical/* when the memory store has 0 vectors (M2BC-AUD-06)")
 	)
 	flag.Parse()
 
@@ -156,16 +157,14 @@ func main() {
 		}
 	}
 
-	// --confirm <action_id>: two-phase affirmation over the LIVE engine socket;
-	// hard-fails with a named error when the socket is unreachable (M2BC-AUD-02).
+	// --confirm <action_id>: two-phase affirmation over the LIVE engine socket —
+	// works standalone (no --m1); hard-fails with the named
+	// ErrSocketUnreachable when the socket is absent (M2BC-AUD-07).
 	if *confirmID != "" {
-		if !*m1On {
-			fmt.Fprintln(os.Stderr, "boot fail: --confirm requires the live engine (--m1 with the copilot socket up)")
+		sock := socketFlagOrDefault(*copilotSocket)
+		if !socketExists(sock) {
+			fmt.Fprintf(os.Stderr, "confirm: %v\n", copilot.ErrSocketUnreachable)
 			os.Exit(1)
-		}
-		sock := *copilotSocket
-		if sock == "" {
-			sock = defaultHome() + "/.kalshi/copilot.sock"
 		}
 		cl2, derr := copilot.Dial(sock)
 		if derr != nil {
@@ -183,22 +182,21 @@ func main() {
 	}
 
 	// --ask: one-shot operator copilot (inform | inject | directive) — dial the
-	// LIVE engine socket when reachable, else run locally against memory.
+	// LIVE engine socket when the socket file is present, else run locally.
 	if *askStr != "" {
 		if memStore == nil {
 			fmt.Fprintln(os.Stderr, "boot fail: --ask requires a working memory plane (--memory-db)")
 			os.Exit(1)
 		}
-		if rs := liveSocketPath(*copilotSocket, *dryRun, *allowDirectives); rs != "" {
+		if rs := socketFlagOrDefault(*copilotSocket); socketExists(rs) {
 			if cl2, derr := copilot.Dial(rs); derr == nil {
-				kind, m := askToMsg(*askStr)
+				_, m := askToMsg(*askStr)
 				r, aerr := cl2.Send(m)
 				_ = cl2.Close()
 				if aerr != nil {
 					fmt.Fprintf(os.Stderr, "ask (live): %v\n", aerr)
 					os.Exit(1)
 				}
-				_ = kind
 				fmt.Println("live:", r.Text)
 				return
 			}
@@ -326,6 +324,18 @@ func main() {
 
 	fmt.Println("M0 OK: types + audit bus + signed client boot-validate against the API.")
 
+	// Cold-start historical backfill (§1, M2BC-AUD-06): explicit --backfill-
+	// historical only seeds when the memory store has ZERO vectors (never
+	// duplicates live labels; backfills seed priors only, never edge floors).
+	if *backfillHist && memStore != nil && memStore.VectorCount() == 0 {
+		n, berr := embed.BackfillHistorical(ctx, cl, memStore, embed.VectorVersion, 50)
+		if berr != nil {
+			fmt.Fprintf(os.Stderr, "  backfill: %v\n", berr)
+		} else {
+			fmt.Printf("  backfill: seeded %d historical vectors (kalshi.historical)\n", n)
+		}
+	}
+
 	// M1 runtime (M1-BUNDLE-SPEC): book hub + persistent WS + sweeper + levers.
 	// Blocking lifecycle (M1-HOTFIX-3 §5): --m1 keeps the process alive until a
 	// shutdown signal, then tears down cleanly.
@@ -357,10 +367,8 @@ func main() {
 					if bd == nil {
 						return ""
 					}
-					for _, m := range bd.Markets() {
-						if m.Ticker == tk {
-							return research.DefaultRegistry().Spec(m).Name
-						}
+					if m, ok := bd.LookupMarket(tk); ok {
+						return research.DefaultRegistry().Spec(m).Name
 					}
 					return ""
 				})
@@ -422,10 +430,10 @@ func main() {
 					if bd == nil {
 						return "", "", ""
 					}
-					for _, m := range bd.Markets() {
-						if m.Ticker == tk {
-							return research.DefaultRegistry().Spec(m).Name, m.Category, m.Series
-						}
+					// Lock-only LookupMarket — the durable bus consumer must
+					// never trigger HTTP (M2BC-AUD-08).
+					if m, ok := bd.LookupMarket(tk); ok {
+						return research.DefaultRegistry().Spec(m).Name, m.Category, m.Series
 					}
 					return "", "", ""
 				}
@@ -698,6 +706,19 @@ func (b *board) Markets() []domain.Market {
 	return append([]domain.Market(nil), b.markets...)
 }
 
+// LookupMarket is a LOCK-ONLY read (no maybeWalk, no HTTP I/O — M2BC-AUD-08):
+// safe to call from the durable bus consumer's embedder meta.
+func (b *board) LookupMarket(ticker string) (domain.Market, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, m := range b.markets {
+		if m.Ticker == ticker {
+			return m, true
+		}
+	}
+	return domain.Market{}, false
+}
+
 // Resolve maps a feed spec to a concrete live path — or reports no active
 // target (the feed is skipped, never requested with literal "{...}") (M2-AUD-01).
 func (b *board) Resolve(spec research.FeedSpec) (string, url.Values, bool) {
@@ -806,16 +827,20 @@ func runAsk(ctx context.Context, cop *copilot.Copilot, ask string) (string, erro
 	return "", fmt.Errorf("--ask must start with inform: | inject: | directive:")
 }
 
-// liveSocketPath resolves the copilot socket to DIAL: the explicit flag, or
-// (dry-run + directives armed) the default path. Empty = not reachable.
-func liveSocketPath(sockFlag string, dryRun, directives bool) string {
-	if sockFlag != "" {
-		return sockFlag
+// socketFlagOrDefault returns the copilot socket path: the explicit flag if
+// set, else ~/.kalshi/copilot.sock (M2BC-AUD-07 — no directive-gating).
+func socketFlagOrDefault(flagPath string) string {
+	if flagPath != "" {
+		return flagPath
 	}
-	if dryRun && directives {
-		return defaultHome() + "/.kalshi/copilot.sock"
-	}
-	return ""
+	return defaultHome() + "/.kalshi/copilot.sock"
+}
+
+// socketExists reports whether the copilot socket file is present (the probe
+// for --ask/--confirm routing — M2BC-AUD-07).
+func socketExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
 }
 
 // askToMsg converts a --ask string to the socket wire message.

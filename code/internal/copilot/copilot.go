@@ -272,9 +272,12 @@ func (c *Copilot) Directive(ctx context.Context, d domain.DirectivePayload) erro
 	return nil
 }
 
-// Affirm confirms a pending directive proposal (two-phase §17.5): the lazy TTL
+// Affirm confirms a pending directive proposal (two-phase §17.5). The lazy TTL
 // is checked against the proposal's recorded time — no timers inside copilot.
-// Confirmed directives become Effective=true (EvDirectiveAffirm + EvDirective).
+// Looks up copilot_actions BY session_id (M2BC-AUD-07): double-affirm is
+// rejected, and the proposed DirectivePayload (Scope/Action/Args) is unmarshaled
+// from the proposal row and preserved on directive.affirmed / EvDirectiveAffirm /
+// EvDirective with Status="affirmed", Effective=true.
 func (c *Copilot) Affirm(ctx context.Context, actionID string) (domain.DirectivePayload, error) {
 	if !c.cfg.Policy.AllowDirectives {
 		c.gateRejected(ctx, "affirm", actionID)
@@ -283,28 +286,38 @@ func (c *Copilot) Affirm(ctx context.Context, actionID string) (domain.Directive
 	if c.cfg.Store == nil {
 		return domain.DirectivePayload{}, ErrUnknownDirective
 	}
-	var (
-		ts      time.Time
-		payload string
-	)
-	rows, err := c.cfg.Store.CopilotActionsByKind("directive.proposed", 200)
+	rows, err := c.cfg.Store.CopilotActionsBySession(actionID, 50)
 	if err != nil {
 		return domain.DirectivePayload{}, err
 	}
-	var pending *memory.CopilotActionRow
+	var (
+		proposed  *memory.CopilotActionRow
+		affirmed  *memory.CopilotActionRow
+		expiredTS string
+	)
 	for i := range rows {
-		if rows[i].SessionID == actionID {
-			pending = &rows[i]
-			break
+		switch rows[i].Kind {
+		case "directive.proposed":
+			r := rows[i]
+			proposed = &r
+		case "directive.affirmed":
+			r := rows[i]
+			affirmed = &r
+		case "directive.expired":
+			expiredTS = rows[i].Detail
 		}
 	}
-	if pending == nil {
+	if affirmed != nil {
+		return domain.DirectivePayload{}, fmt.Errorf("copilot: directive %s already affirmed (double-affirm rejected)", actionID)
+	}
+	if proposed == nil {
 		return domain.DirectivePayload{}, ErrUnknownDirective
 	}
-	ts, payload = pending.TS, pending.Payload
-	_ = payload
-	// Lazy TTL: proposed rows older than ProposeTTL are expired at affirm time.
-	if time.Since(ts) > c.cfg.Policy.ProposeTTL {
+	if expiredTS != "" {
+		return domain.DirectivePayload{}, ErrDirectiveExpired
+	}
+	// Lazy TTL: proposals older than ProposeTTL expire at affirm time.
+	if time.Since(proposed.TS) > c.cfg.Policy.ProposeTTL {
 		b, _ := json.Marshal(map[string]string{"status": "expired", "request_id": actionID})
 		_ = c.cfg.Store.RecordCopilotAction(time.Now().UTC(), actionID, "directive.expired", actionID, "expired", string(b))
 		if c.cfg.Bus != nil {
@@ -313,7 +326,17 @@ func (c *Copilot) Affirm(ctx context.Context, actionID string) (domain.Directive
 		}
 		return domain.DirectivePayload{}, ErrDirectiveExpired
 	}
-	d := domain.DirectivePayload{RequestID: actionID, Status: "affirmed", Effective: true, RequestedBy: "operator.affirm"}
+	// Preserve the proposal's Scope/Action/Args (M2BC-AUD-07).
+	d := domain.DirectivePayload{}
+	if err := json.Unmarshal([]byte(proposed.Payload), &d); err != nil {
+		d = domain.DirectivePayload{}
+	}
+	d.RequestID = actionID
+	d.Status = "affirmed"
+	d.Effective = true
+	if d.RequestedBy == "" {
+		d.RequestedBy = "operator.affirm"
+	}
 	db, _ := json.Marshal(d)
 	_ = c.cfg.Store.RecordCopilotAction(time.Now().UTC(), actionID, "directive.affirmed", actionID, "affirmed", string(db))
 	if c.cfg.Bus != nil {
@@ -323,7 +346,7 @@ func (c *Copilot) Affirm(ctx context.Context, actionID string) (domain.Directive
 			CorrelationID: actionID, Payload: d})
 		_ = c.cfg.Bus.Publish(domain.Event{V: 1, Type: domain.EvCopilotAction, Agent: "copilot",
 			CorrelationID: actionID,
-			Payload:       domain.CopilotActionPayload{SessionID: actionID, Kind: "directive.affirmed", Target: actionID, Detail: "affirmed"}})
+			Payload:       domain.CopilotActionPayload{SessionID: actionID, Kind: "directive.affirmed", Target: d.Scope + "/" + d.Action, Detail: "affirmed"}})
 	}
 	return d, nil
 }

@@ -69,13 +69,16 @@ type vecRow struct {
 	tiedOut                  bool
 }
 
-// pendingLabel keeps a settle label that arrived BEFORE the first book.record
-// for its ticker (M2BC-AUD-04) — applied when the vector is next upserted.
+// pendingLabel keeps a settle outcome (hasOutcome=true) that arrived BEFORE the
+// first book.record, OR a standalone tied_out override (hasOutcome=false) —
+// separately applied so SetTiedOut(tk, false) never fabricates a label on an
+// unsettled market (M2BC-AUD-08).
 type pendingLabel struct {
-	label  float64
-	ts     time.Time
-	source string
-	tied   bool
+	hasOutcome bool
+	label      float64
+	ts         time.Time
+	source     string
+	tied       bool
 }
 
 // VectorIndex is the in-process brute-force analog index (rebuilt at boot).
@@ -180,11 +183,30 @@ func (s *Store) UpsertVector(lv LabeledVector) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if pl, ok := s.pending[lv.Ticker]; ok {
+	src := lv.LabelSource
+	pl, pending := s.pending[lv.Ticker]
+	if pending && pl.hasOutcome {
 		v := pl.label
 		label, labelTS = &v, ptr(fmtTS(pl.ts))
 		tied = boolInt(pl.tied)
+		src = pl.source // propagate the settle source into label_source (M2BC-AUD-08)
 		delete(s.pending, lv.Ticker)
+	} else if pending {
+		// tied_out-only override: apply the flag but NEVER a fabricated label.
+		tied = boolInt(pl.tied)
+		delete(s.pending, lv.Ticker)
+	}
+	// A re-embed or tied-only override must never drop an EXISTING label from
+	// the derived row (M2BC-AUD-08): coalesce against the current index row.
+	labelSrc := labelSourceIf(label, src)
+	if label == nil {
+		if cur, ok := s.idx.byTicker[lv.Ticker]; ok && cur.label != nil {
+			v := *cur.label
+			label = &v
+			ts := fmtTS(cur.labelTS)
+			labelTS = &ts
+			labelSrc = cur.labelSource
+		}
 	}
 	_, err := s.db.Exec(`INSERT INTO vector_records(ticker, vector_version, vec_blob, domain, category, series,
 		close_at, label, label_ts, label_source, tied_out) VALUES(?,?,?,?,?,?,?,?,?,?,?)
@@ -195,12 +217,12 @@ func (s *Store) UpsertVector(lv LabeledVector) error {
 		label_source=CASE WHEN excluded.label IS NULL THEN vector_records.label_source ELSE excluded.label_source END,
 		tied_out=CASE WHEN excluded.label IS NULL THEN vector_records.tied_out ELSE excluded.tied_out END`,
 		lv.Ticker, lv.VectorVersion, blobFromVec(lv.Vec), lv.Domain, lv.Category, lv.Series,
-		fmtTS(lv.CloseAt), label, labelTS, labelSourceIf(label, lv.LabelSource), tied)
+		fmtTS(lv.CloseAt), label, labelTS, labelSrc, tied)
 	if err != nil {
 		return err
 	}
 	s.idx.set(&vecRow{ticker: lv.Ticker, version: lv.VectorVersion, domain: lv.Domain, category: lv.Category, series: lv.Series,
-		vec: lv.Vec, label: label, labelTS: parseTS(tsOf(labelTS)), labelSource: labelSourceIf(label, lv.LabelSource), tiedOut: tied != 0})
+		vec: lv.Vec, label: label, labelTS: parseTS(tsOf(labelTS)), labelSource: labelSrc, tiedOut: tied != 0})
 	return nil
 }
 
@@ -252,7 +274,7 @@ func (s *Store) SetSettleLabel(ticker string, outcome float64, labelTS time.Time
 	t := fmtTS(labelTS)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.pending[ticker] = pendingLabel{label: outcome, ts: labelTS, source: source, tied: tiedOut}
+	s.pending[ticker] = pendingLabel{hasOutcome: true, label: outcome, ts: labelTS, source: source, tied: tiedOut}
 	var prev *float64
 	err := s.db.QueryRow(`SELECT label FROM vector_records WHERE ticker=?`, ticker).Scan(&prev)
 	if err != nil {
@@ -299,6 +321,22 @@ func (s *Store) VectorCount() int {
 	s.idx.mu.Lock()
 	defer s.idx.mu.Unlock()
 	return len(s.idx.byTicker)
+}
+
+// Vector returns the in-process vector for a ticker (telemetry/tests —
+// M2BC-AUD-08 fidelity assertions).
+func (s *Store) Vector(ticker string) (LabeledVector, bool) {
+	s.idx.mu.Lock()
+	defer s.idx.mu.Unlock()
+	r, ok := s.idx.byTicker[ticker]
+	if !ok {
+		return LabeledVector{}, false
+	}
+	return LabeledVector{
+		Ticker: r.ticker, VectorVersion: r.version, Vec: append([]float32(nil), r.vec...),
+		Domain: r.domain, Category: r.category, Series: r.series,
+		Label: r.label, LabelTS: r.labelTS, LabelSource: r.labelSource, TiedOut: r.tiedOut,
+	}, true
 }
 
 // TiedOutTickers returns tickers flagged tied_out=false (MEMORY tab warnings).
@@ -363,12 +401,14 @@ func (s *Store) AnalogQuery(ctx context.Context, domain string, features []float
 	}
 	s.idx.mu.Unlock()
 
-	// Same-domain first, then whole-store fallback (category similarity is
-	// already encoded in the identity channel of the vector).
+	// Same-domain first (§15.5: prefer like markets), then the whole-store
+	// fallback — tiers are sorted independently so a high-score cross-domain
+	// analog never outranks a weaker same-domain one (M2BC-AUD-06).
+	sortScored(sameDomain)
+	sortScored(rest)
 	var cands []scoredAnalog
 	cands = append(cands, sameDomain...)
 	cands = append(cands, rest...)
-	sortScored(cands)
 	if len(cands) > k {
 		cands = cands[:k]
 	}

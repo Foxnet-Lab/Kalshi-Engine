@@ -115,6 +115,20 @@ func (s *Store) MarketRecordsByKind(ctx context.Context, kind string) ([]MarketR
 	return out, rows.Err()
 }
 
+// MarketRecordCount returns the total append-only market_records row count
+// (or per kind when non-empty) — the RebuildFromAudit guard (M2BC-AUD-08).
+func (s *Store) MarketRecordCount(kind string) (int, error) {
+	q := `SELECT COUNT(*) FROM market_records`
+	args := []any{}
+	if kind != "" {
+		q += ` WHERE kind=?`
+		args = append(args, kind)
+	}
+	var n int
+	err := s.db.QueryRow(q, args...).Scan(&n)
+	return n, err
+}
+
 // RecordFact appends a fact (I9 append-only; supersedes points at the prior
 // fact_id when correcting). The entity is resolved to its canonical id.
 func (s *Store) RecordFact(f Fact) (string, error) {
@@ -524,24 +538,38 @@ type CopilotActionRow struct {
 }
 
 func (s *Store) CopilotActions(limit int) ([]CopilotActionRow, error) {
-	return s.copilotActions("", limit)
+	return s.copilotActions("", "", limit)
 }
 
 // CopilotActionsByKind returns recent copilot_actions rows of one kind
 // (directive lifecycle lookups — M2BC-AUD-02).
 func (s *Store) CopilotActionsByKind(kind string, limit int) ([]CopilotActionRow, error) {
-	return s.copilotActions(kind, limit)
+	return s.copilotActions(kind, "", limit)
 }
 
-func (s *Store) copilotActions(kind string, limit int) ([]CopilotActionRow, error) {
+// CopilotActionsBySession returns recent copilot_actions rows for one
+// session/request id (directive affirm lookups — M2BC-AUD-07).
+func (s *Store) CopilotActionsBySession(session string, limit int) ([]CopilotActionRow, error) {
+	return s.copilotActions("", session, limit)
+}
+
+func (s *Store) copilotActions(kind, session string, limit int) ([]CopilotActionRow, error) {
 	if limit <= 0 {
 		limit = 50
 	}
 	q := `SELECT ts, session_id, kind, target, detail, payload_json FROM copilot_actions`
 	args := []any{}
+	conds := []string{}
 	if kind != "" {
-		q += ` WHERE kind=?`
+		conds = append(conds, `kind=?`)
 		args = append(args, kind)
+	}
+	if session != "" {
+		conds = append(conds, `session_id=?`)
+		args = append(args, session)
+	}
+	if len(conds) > 0 {
+		q += ` WHERE ` + strings.Join(conds, " AND ")
 	}
 	q += ` ORDER BY id DESC LIMIT ?`
 	args = append(args, limit)

@@ -259,12 +259,58 @@ func (e *Embedder) RebuildIndex(ctx context.Context) error {
 	return nil
 }
 
+// decodeTypedPayload re-decodes a JSONL-loaded Event's map payload into its
+// typed form so RebuildFromAudit reproduces the LIVE OnEvent behavior
+// (M2BC-AUD-08: research/communicator/book/settle/memory.label state).
+func decodeTypedPayload(ev *domain.Event) {
+	raw, err := json.Marshal(ev.Payload)
+	if err != nil {
+		return
+	}
+	switch ev.Type {
+	case domain.EvBookRecord:
+		var p domain.BookRecordPayload
+		if json.Unmarshal(raw, &p) == nil {
+			ev.Payload = p
+		}
+	case domain.EvResearchRead:
+		var p domain.ResearchReadPayload
+		if json.Unmarshal(raw, &p) == nil {
+			ev.Payload = p
+		}
+	case domain.EvCommunicatorEst:
+		var p domain.CommunicatorEstimatePayload
+		if json.Unmarshal(raw, &p) == nil {
+			ev.Payload = p
+		}
+	case domain.EvVerifierVerdict:
+		var p domain.VerifierVerdictPayload
+		if json.Unmarshal(raw, &p) == nil {
+			ev.Payload = p
+		}
+	case domain.EvSettle:
+		var p domain.SettlePayload
+		if json.Unmarshal(raw, &p) == nil {
+			ev.Payload = p
+		}
+	case domain.EvMemoryLabel:
+		var p domain.MemoryLabelPayload
+		if json.Unmarshal(raw, &p) == nil {
+			ev.Payload = p
+		}
+	}
+}
+
 // RebuildFromAudit re-ingests audit JSONL (--audit-dir/*.jsonl) into the
-// append-only store, replaying research.read / communicator.estimate /
-// verifier.verdict / book / settle / memory.label state in TIMESTAMP order —
-// the deterministic cache RebuildIndex needs for offline recovery (I7,
-// M2BC-AUD-04). Returns the number of events ingested.
+// append-only store ONLY when it is EMPTY (MarketRecordCount == 0 — re-running
+// must never duplicate rows, M2BC-AUD-08). Events replay in TIMESTAMP order
+// with typed payloads so the research/communicator/settle cache RebuildIndex
+// needs reproduces live EncodeVector bit-for-bit. Returns ingested count.
 func (e *Embedder) RebuildFromAudit(ctx context.Context, auditDir string) (int, error) {
+	// Guard: never re-ingest into a populated store (idempotency, M2BC-AUD-08).
+	if n, err := e.store.MarketRecordCount(""); err == nil && n > 0 {
+		return 0, nil
+	}
 	files, err := filepath.Glob(filepath.Join(auditDir, "*.jsonl"))
 	if err != nil {
 		return 0, err
@@ -292,11 +338,16 @@ func (e *Embedder) RebuildFromAudit(ctx context.Context, auditDir string) (int, 
 		}
 	}
 	sort.SliceStable(events, func(i, j int) bool { return events[i].TS.Before(events[j].TS) })
+	kept := 0
 	for _, ev := range events {
 		if ctx.Err() != nil {
 			break
 		}
+		// Raw JSONL lines stay raw in the store (persistVerbatim marshals the
+		// SAME envelope); only the PLAYLING of state uses typed payloads.
+		decodeTypedPayload(&ev)
 		e.OnEvent(ev)
+		kept++
 	}
-	return len(events), nil
+	return kept, nil
 }

@@ -8,6 +8,7 @@ package embed
 import (
 	"hash/fnv"
 	"math"
+	"strings"
 
 	"kalshi-v2/internal/domain"
 )
@@ -67,6 +68,43 @@ func HashF(s string) float32 {
 	h := fnv.New64a()
 	_, _ = h.Write([]byte(s))
 	return float32(h.Sum64()) / float32(math.MaxUint64)
+}
+
+// ClassifyDomain is the ONE shared §16 domain classifier (M2BC-AUD-06): the
+// backfill path and the research registry both call it so backfilled vectors
+// land in the SAME domain buckets AnalogQuery/PriorFor search. c is the
+// pre-lowered "ticker title category" combined string.
+func ClassifyDomain(c string) string {
+	switch {
+	case strings.Contains(c, "deterministic") || strings.Contains(c, "kmath") ||
+		strings.Contains(c, "math") || strings.Contains(c, "1+1") || strings.Contains(c, "2+2"):
+		return "deterministic"
+	case strings.Contains(c, "weather"):
+		return "weather"
+	case strings.Contains(c, "nfl"):
+		return "sports.nfl"
+	case strings.Contains(c, "nba"):
+		return "sports.nba"
+	case strings.Contains(c, "mlb"):
+		return "sports.mlb"
+	case strings.Contains(c, "nhl"):
+		return "sports.nhl"
+	case strings.Contains(c, "ncaa") || strings.Contains(c, "college"):
+		return "sports.ncaa"
+	case strings.Contains(c, "soccer"):
+		return "sports.soccer"
+	case strings.Contains(c, "sport"):
+		return "sports.nfl"
+	case strings.Contains(c, "politic") || strings.Contains(c, "elect") || strings.Contains(c, "race"):
+		return "politics"
+	case strings.Contains(c, "crypto") || strings.Contains(c, "btc") || strings.Contains(c, "eth"):
+		return "crypto"
+	case strings.Contains(c, "cpi") || strings.Contains(c, "inflation") || strings.Contains(c, "macro") || strings.Contains(c, "econ"):
+		return "econ.macro"
+	case strings.Contains(c, "fx") || strings.Contains(c, "forex"):
+		return "fx"
+	}
+	return "general"
 }
 
 func clamp01(f float64) float64 {

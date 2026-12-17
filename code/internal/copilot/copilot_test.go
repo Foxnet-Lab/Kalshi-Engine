@@ -248,3 +248,95 @@ func TestConfirmSocketUnreachable(t *testing.T) {
 		t.Fatalf("socket mode = %o, want 0600 (M2BC-AUD-02)", fi.Mode().Perm())
 	}
 }
+
+// M2BC-AUD-07: Affirm preserves the proposal's Scope/Action/Args on the
+// affirmed directive + EvDirective, forces Status/Effective, and rejects a
+// second affirm for the same action id.
+func TestAffirmPreservesDirectiveAndRejectsDouble(t *testing.T) {
+	s := mustStore(t)
+	bus, _ := audit.NewBus(t.TempDir(), "r")
+	defer func() { _ = bus.Close() }()
+	sub := bus.Subscribe(audit.Lossy, 64)
+	cop := New(Config{Bus: bus, Store: s, Policy: Policy{AllowDirectives: true, ProposeTTL: time.Minute}})
+
+	d := domain.DirectivePayload{RequestID: "dir-9", Scope: "risk", Action: "halt",
+		Args: map[string]any{"reason": "gap-widened"}, RequestedBy: "operator.cli"}
+	if err := cop.Directive(context.Background(), d); err != nil {
+		t.Fatal(err)
+	}
+	aff, err := cop.Affirm(context.Background(), "dir-9")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if aff.Scope != "risk" || aff.Action != "halt" || aff.Status != "affirmed" || !aff.Effective {
+		t.Fatalf("affirmed directive lost Scope/Action/Status/Effective: %+v", aff)
+	}
+	if aff.Args == nil || aff.Args["reason"] != "gap-widened" {
+		t.Fatalf("affirmed directive lost Args: %+v", aff.Args)
+	}
+	// EvDirective on the bus carries the preserved payload.
+	deadline := time.Now().Add(500 * time.Millisecond)
+	sawPreserved := false
+	for time.Now().Before(deadline) {
+		select {
+		case ev := <-sub:
+			if ev.Type == domain.EvDirective {
+				if p, ok := ev.Payload.(domain.DirectivePayload); ok && p.RequestID == "dir-9" && p.Action == "halt" && p.Args["reason"] == "gap-widened" {
+					sawPreserved = true
+				}
+			}
+		default:
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	if !sawPreserved {
+		t.Fatal("EvDirective did not preserve Scope/Action/Args (audit)")
+	}
+	// Double-affirm rejected.
+	if _, err := cop.Affirm(context.Background(), "dir-9"); err == nil {
+		t.Fatal("second affirm accepted (double-affirm must fail)")
+	}
+	// Unknown action id.
+	if _, err := cop.Affirm(context.Background(), "dir-ghost"); err != ErrUnknownDirective {
+		t.Fatalf("unknown affirm = %v, want ErrUnknownDirective", err)
+	}
+}
+
+// M2BC-AUD-07: a one-shot ask -> confirm round trip works over the LIVE Unix
+// socket with no --m1/engine plumbing on the client side (the CLI dials this
+// same socket).
+func TestAskThenConfirmOverSocketNoEngine(t *testing.T) {
+	dir := t.TempDir()
+	s := mustStore(t)
+	bus, _ := audit.NewBus(dir, "r")
+	defer func() { _ = bus.Close() }()
+	cop := New(Config{Bus: bus, Store: s, Gov: fakeGate{level: exchange.Nominal},
+		Policy: Policy{AllowSocket: true, AllowInject: true, AllowDirectives: true, ProposeTTL: time.Minute}})
+	sock := filepath.Join(dir, "copilot.sock")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = cop.Serve(ctx, sock) }()
+	waitSocket(t, sock)
+
+	cl, err := Dial(sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	// "ask" (inform) ...
+	_, err = cl.Send(Msg{Kind: "inform", Text: "inform:sports.nfl"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// propose
+	r, err := cl.Send(Msg{Kind: "directive", Directive: domain.DirectivePayload{
+		Scope: "exit", Action: "sweep", RequestID: "dir-ask", RequestedBy: "x"}})
+	if err != nil || !strings.Contains(r.Text, "proposed") {
+		t.Fatalf("propose = %q err=%v", r.Text, err)
+	}
+	// ... then "confirm" over the same live socket.
+	r, err = cl.Send(Msg{Kind: "affirm", ActionID: "dir-ask"})
+	if err != nil || !strings.Contains(r.Text, "affirmed") {
+		t.Fatalf("confirm = %q err=%v", r.Text, err)
+	}
+}

@@ -93,47 +93,16 @@ func (r *Registry) Merge(domains map[string]config.DomainCfg) *Registry {
 	return r
 }
 
-// Spec classifies a market to its §16 domain (heuristic over category/ticker —
-// documented in-line; Kalshi category strings are stable-ish, e.g.
-// "KalshiWeather", "Sports-NFL", "Politics"). M2-AUD-02: the `kxd` ticker
-// prefix is NOT a deterministic marker — KXDJIA (Dow Jones) / KXDEBT (debt)
-// are index markets, not arithmetic-rule markets — so only explicit
-// math/deterministic markers route to the rule solver.
+// Spec classifies a market to its §16 domain via the SHARED classifier
+// (embed.ClassifyDomain — M2BC-AUD-06: the backfill path and research must
+// land in the same buckets). Returns the registry's (config-merged) spec for
+// that domain; unknown domains fall back to a bare "general" spec.
 func (r *Registry) Spec(market domain.Market) DomainSpec {
-	c := strings.ToLower(market.Category + " " + market.Ticker + " " + market.Rules)
-	switch {
-	case strings.Contains(c, "deterministic") || strings.Contains(c, "kmath") ||
-		strings.Contains(c, "math") || strings.Contains(c, "1+1") || strings.Contains(c, "2+2"):
-		return r.specs["deterministic"]
-	case strings.Contains(c, "weather"):
-		return r.specs["weather"]
-	case strings.Contains(c, "nfl"):
-		return r.specs["sports.nfl"]
-	case strings.Contains(c, "nba"):
-		return r.specs["sports.nba"]
-	case strings.Contains(c, "mlb"):
-		return r.specs["sports.mlb"]
-	case strings.Contains(c, "nhl"):
-		return r.specs["sports.nhl"]
-	case strings.Contains(c, "ncaa") || strings.Contains(c, "college"):
-		return r.specs["sports.ncaa"]
-	case strings.Contains(c, "soccer"):
-		return r.specs["sports.soccer"]
-	case strings.Contains(c, "sport"):
-		return r.specs["sports.nfl"]
-	case strings.Contains(c, "politic") || strings.Contains(c, "elect") || strings.Contains(c, "race"):
-		return r.specs["politics"]
-	case strings.Contains(c, "crypto") || strings.Contains(c, "btc") || strings.Contains(c, "eth"):
-		return r.specs["crypto"]
-	case strings.Contains(c, "cpi") || strings.Contains(c, "inflation") || strings.Contains(c, "macro") || strings.Contains(c, "econ"):
-		return r.specs["econ.macro"]
-	case strings.Contains(c, "fx") || strings.Contains(c, "forex"):
-		return r.specs["fx"]
-	}
-	if s, ok := r.specs["general"]; ok {
+	name := embed.ClassifyDomain(strings.ToLower(market.Category + " " + market.Ticker + " " + market.Rules))
+	if s, ok := r.specs[name]; ok {
 		return s
 	}
-	return DomainSpec{Name: "general"}
+	return DomainSpec{Name: name}
 }
 
 // FeedSource is the context-side view of the feed plane (I9: stale feeds are
