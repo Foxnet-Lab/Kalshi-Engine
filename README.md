@@ -1,5 +1,9 @@
 # Kalshi-Engine v2 — The Quantum-Backed Prediction-Market Machine
 
+<p align="center">
+  <img src="assets/kalshi-engine-banner.jpg" alt="FOXNET Kalshi-Engine — Quantum-Backed Forecasting" width="100%"/>
+</p>
+
 > **You bring the conviction. The engine brings the edge: live order books, a four-plane research stack, an underwriting brain that vetoes 4,800 bad bets so you don't have to — and an off-exchange *IBM Quantum* kernel that scores settled history while the market sleeps.**
 
 Kalshi-Engine is a ground-up, paper-first autonomous trading engine for Kalshi prediction markets, built as a single **CGO-free static Go binary** plus an **isolated IBM Quantum (Qiskit) prior worker**. It streams every book over WebSocket, injects real-world context from **six canonical Kalshi `/live_data/*` endpoints** (weather index + calibrations, milestone game stats, event live data, batch, forecast percentiles — the FX/econ/injury/ISS context feeds land with the deep researcher), routes research through a three-stage LLM ladder with per-model circuit breakers (vendor providers are wiring-in-progress — publish-only today), sizes and vets each bet under a budgeted underwriter, and remembers **everything** — every trade, every claim, every settled outcome — in a WAL-backed memory plane it can replay at any point in time (I7/I9).
