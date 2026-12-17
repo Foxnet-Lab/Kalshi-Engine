@@ -59,6 +59,10 @@ func (c *Collector) OnEvent(ev domain.Event) {
 		if p, ok := ev.Payload.(domain.QPUPriorsPayload); ok && len(p.Priors) > 0 {
 			c.st.QPUFeed = "on: " + p.ArtifactID
 		}
+	case domain.EvHypothesis:
+		c.st.Hypotheses++
+	case domain.EvReflection:
+		c.st.Reflections++
 	}
 	// TRADES tab consumes decision/exit/fill/order/settle events through the
 	// same non-blocking collector path.

@@ -24,6 +24,9 @@ type Status struct {
 	Starved       bool
 	SweepWandered int64
 	QPUFeed       string // "on: <path>" or "off"
+	Hypotheses    int
+	Reflections   int
+	Calibration   []LaneTelemetry // optional live per-lane calibration status
 }
 
 // Render returns the ANSI status pane (single fixed-width block).
@@ -44,6 +47,22 @@ func Render(s Status) string {
 		fmt.Fprintf(&b, "│ governor choke level: %s\n", chokeColor(s.Choke))
 	}
 	fmt.Fprintf(&b, "│ qpu-feed: %s\n", s.QPUFeed)
+	fmt.Fprintf(&b, "│ hypotheses=%d · reflections=%d\n", s.Hypotheses, s.Reflections)
+	if len(s.Calibration) > 0 {
+		b.WriteString("│ calibration lanes:\n")
+		for _, l := range s.Calibration {
+			badge := "active"
+			if l.Frozen {
+				badge = "FROZEN"
+			}
+			line := fmt.Sprintf("│   %s N=%d brier_delta=%s %s",
+				l.Lane, l.N, fmtSigned4(l.BrierDelta), badge)
+			if l.Reason != "" {
+				line += " (" + l.Reason + ")"
+			}
+			b.WriteString(line + "\n")
+		}
+	}
 	b.WriteString("└─────────────────────────────────────────────────────")
 	return b.String()
 }
