@@ -85,17 +85,24 @@ type Config struct {
 	BrierFreeze     float64
 	PriorSource     PriorSource
 	PriorWidth      float64
+	// ShrinkBeta is the add-β smoothing pseudo-count for §8 p_raw -> p_cal
+	// bins (default 1.0). SeedsPerSelfSettle weights memory analog seeds
+	// toward self-settles (default 5 analog seeds ≈ 1 self-settle, §8/G2).
+	ShrinkBeta         float64
+	SeedsPerSelfSettle float64
 }
 
 // DefaultConfig returns the §18.3 / §8.1 defaults.
 func DefaultConfig() Config {
 	return Config{
-		MinSliceN:       5,
-		MinLaneN:        10,
-		MinCalibrationN: 20,
-		ECEFreeze:       0.15,
-		BrierFreeze:     0.25,
-		PriorWidth:      0.1,
+		MinSliceN:          5,
+		MinLaneN:           10,
+		MinCalibrationN:    20,
+		ECEFreeze:          0.15,
+		BrierFreeze:        0.25,
+		PriorWidth:         0.1,
+		ShrinkBeta:         1.0,
+		SeedsPerSelfSettle: 5,
 	}
 }
 
@@ -130,6 +137,8 @@ type EdgePolicy struct {
 	eceFreeze       float64
 	brierFreeze     float64
 	priorWidth      float64
+	shrinkBeta      float64
+	seedsPerSettle  float64
 
 	mu          sync.Mutex
 	slices      map[string][]Sample
@@ -166,6 +175,12 @@ func NewPolicy(cfg Config) *EdgePolicy {
 	if cfg.PriorWidth <= 0 {
 		cfg.PriorWidth = def.PriorWidth
 	}
+	if cfg.ShrinkBeta <= 0 {
+		cfg.ShrinkBeta = def.ShrinkBeta
+	}
+	if cfg.SeedsPerSelfSettle <= 0 {
+		cfg.SeedsPerSelfSettle = def.SeedsPerSelfSettle
+	}
 	return &EdgePolicy{
 		minSliceN:       cfg.MinSliceN,
 		minLaneN:        cfg.MinLaneN,
@@ -173,6 +188,8 @@ func NewPolicy(cfg Config) *EdgePolicy {
 		eceFreeze:       cfg.ECEFreeze,
 		brierFreeze:     cfg.BrierFreeze,
 		priorWidth:      cfg.PriorWidth,
+		shrinkBeta:      cfg.ShrinkBeta,
+		seedsPerSettle:  cfg.SeedsPerSelfSettle,
 		slices:          map[string][]Sample{},
 		lanes:           map[string][]Sample{},
 		priorSource:     cfg.PriorSource,
@@ -287,6 +304,9 @@ func (e *EdgePolicy) verdictLocked(domainName, series, side string, bucket float
 }
 
 // EdgePolicies is the Calibrator view for Gate 3 (slice-keyed verdicts).
+// A lane frozen by the §8 ECE/Brier rule emits a wildcard sentinel keyed by
+// domain.EdgeSliceKey(lane, "*", "*", 0) so unseen (series, bucket) slices are
+// blocked by Gate 3 as well (paired with the sentinel check in pipeline.go).
 func (e *EdgePolicy) EdgePolicies() map[string]domain.EdgeSlicePolicy {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -304,7 +324,120 @@ func (e *EdgePolicy) EdgePolicies() map[string]domain.EdgeSlicePolicy {
 		}
 		out[key] = e.verdictLocked(domainName, series, side, bucket)
 	}
+	for lane, samples := range e.lanes {
+		lm := e.laneStatsLocked(lane, samples, true)
+		if !lm.Frozen {
+			continue
+		}
+		out[domain.EdgeSliceKey(lane, "*", "*", 0)] = domain.EdgeSlicePolicy{
+			Domain: lane, Series: "*", Side: "*", EdgeBucket: 0,
+			N: lm.ForwardN, CapitalWeightedROI: lm.CapitalWeightedROI,
+			BrierDelta: lm.BrierDelta, State: "frozen", AllowTrade: false,
+		}
+	}
 	return out
+}
+
+// Calibrate maps a raw model probability pRaw to a calibrated pCal using §8
+// 10-bin add-β shrinkage (plus a weighted memory-prior seed when the lane has
+// fewer than min_calibration_n forward-settled samples). It is deterministic:
+// the same state and pRaw always produce the same pCal.
+//
+// ok reports whether a grounded mapping exists: the lane has >= min calibration
+// forward samples, or a tied-out memory prior seed is attached (and the lane is
+// not frozen). §8.1 Gate 3 still enforces the strict forward-only CalibN floor
+// independently — priors never waive that floor.
+func (e *EdgePolicy) Calibrate(domainName string, pRaw float64) (pCal float64, ok bool) {
+	lane := NormalizeLane(domainName)
+	e.mu.Lock()
+	samples := append([]Sample(nil), e.lanes[lane]...)
+	src := e.priorSource
+	beta := e.shrinkBeta
+	seedsPer := e.seedsPerSettle
+	priorWidth := e.priorWidth
+	minN := e.minCalibrationN
+	e.mu.Unlock()
+
+	lm := e.laneStatsLocked(lane, samples, true)
+	if lm.Frozen {
+		return 0.5, false
+	}
+
+	var binN [10]int
+	var binOut [10]float64
+	for _, s := range samples {
+		p := clamp01(s.ModelProb)
+		y := clamp01(s.Outcome)
+		b := int(math.Floor(p * 10))
+		if b < 0 {
+			b = 0
+		}
+		if b > 9 {
+			b = 9
+		}
+		binN[b]++
+		binOut[b] += y
+	}
+
+	hasPrior := false
+	priorRate := 0.0
+	priorTotal := 0
+	if len(samples) < minN && src != nil && seedsPer > 0 {
+		if buckets, err := src.PriorFor(lane, priorWidth); err == nil {
+			if total, rate, ok := priorStats(buckets); ok {
+				hasPrior = true
+				priorRate = rate
+				priorTotal = total
+			}
+		}
+	}
+
+	b := int(math.Floor(clamp01(pRaw) * 10))
+	if b < 0 {
+		b = 0
+	}
+	if b > 9 {
+		b = 9
+	}
+	n := float64(binN[b])
+	y := binOut[b]
+	if hasPrior {
+		// Weighted prior seed: default 5 analog seeds ≈ 1 self-settle. Both
+		// the add-β pseudo-count and the weighted seed shrink toward the
+		// domain base rate (a new domain therefore starts at its honest prior).
+		w := float64(priorTotal) / seedsPer
+		pCal = (y + (beta+w)*priorRate) / (n + beta + w)
+	} else {
+		// Canonical add-β smoothing toward 0.5: a 2-sample bin never reads
+		// 0-or-1, and an empty lane returns the uninformative 0.5.
+		pCal = (y + beta*0.5) / (n + beta)
+	}
+	if math.IsNaN(pCal) || math.IsInf(pCal, 0) {
+		pCal = 0.5
+	}
+	if pCal < 0 {
+		pCal = 0
+	}
+	if pCal > 1 {
+		pCal = 1
+	}
+	ok = len(samples) >= minN || hasPrior
+	return pCal, ok
+}
+
+func priorStats(buckets []PriorBucket) (total int, rate float64, ok bool) {
+	sum := 0.0
+	for _, b := range buckets {
+		if b.Count <= 0 {
+			continue
+		}
+		total += b.Count
+		sum += b.BaseRate * float64(b.Count)
+	}
+	if total == 0 {
+		return 0, 0, false
+	}
+	return total, sum / float64(total), true
 }
 
 // LaneN is the Calibrator view of the forward-settled lane count.

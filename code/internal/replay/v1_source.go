@@ -272,8 +272,8 @@ func BuildV1Steps(fx *V1Fixtures) []Step {
 			Kind: StepDecide, At: o.CreatedTime.UTC(), Tag: tag,
 			CorrelationID: fmt.Sprintf("v1-order-%04d", i),
 			Ticker:        o.Ticker, Market: m, Signal: sig,
-			Plan: domain.UnderwritePlan{}, // null/empty plan
-			Book: domain.Book{},           // absent book -> gate 4 unsane
+			Plan: domain.UnderwritePlan{Approved: true}, // §19.1 pass-through null-plan advisor
+			Book: domain.Book{},                         // absent book -> gate 4 unsane
 		}})
 	}
 	for i, s := range fx.Settlements {
