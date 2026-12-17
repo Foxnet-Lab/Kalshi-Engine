@@ -47,7 +47,7 @@ func TestConcurrentLedgerMutations(t *testing.T) {
 					base.Add(time.Duration(i)*time.Millisecond), true)
 				l.CommitPlacement(base.Add(time.Duration(i) * time.Millisecond))
 				if i%7 == 0 {
-					l.RecordSettle(tk, 0, base.Add(time.Duration(i)*time.Millisecond), 0.5, 1)
+					l.RecordSettle(tk, "KXS", 0, base.Add(time.Duration(i)*time.Millisecond), 0.5, 1)
 				}
 			}
 		}(w)

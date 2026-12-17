@@ -24,7 +24,6 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-packages = ["qpu_worker"]
 py-modules = ["extract", "kernel_model", "run_worker"]
 
 [tool.pytest.ini_options]

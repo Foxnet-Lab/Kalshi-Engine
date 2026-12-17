@@ -52,7 +52,15 @@ func m4Harness(t *testing.T, batchWait time.Duration) (*M4Runtime, *risk.Ledger,
 		Armed:    false, Simulate: true, KillDirs: []string{dir},
 		OrderIDPrefix: "t",
 		DomainOf:      func(m domain.Market) string { return "sports.nfl" },
-		BatchWait:     batchWait, BatchMax: 2, MinMoveCents: 2,
+		MarketOf: func(ticker string) (domain.Market, bool) {
+			return domain.Market{Ticker: ticker, Series: "KXS", Category: "Sports-NFL",
+				Status: "active", Verified: true, CloseAt: time.Now().Add(3 * time.Hour)}, true
+		},
+		BookOf: func(ticker string) (domain.Book, bool) {
+			bid, nobid := 0.52, 0.44
+			return domain.Book{YesBid: &bid, NoBid: &nobid, YesAsk: 0.55, YesSize: 100, NoSize: 100, At: time.Now()}, true
+		},
+		BatchWait: batchWait, BatchMax: 2, MinMoveCents: 2,
 	})
 	t.Cleanup(rt.Close)
 	return rt, led, mem, bus
@@ -142,5 +150,83 @@ func TestM4GraduationLadderWiring(t *testing.T) {
 	}
 	if tier := led.LaneTier("sports.nfl"); tier != "probation" {
 		t.Fatalf("lane tier = %s, want probation (n=10, Brier-skill)", tier)
+	}
+}
+
+// M4-HOTFIX-1 §5.5: the end-to-end chain QueueMarkets -> BatchRead ->
+// (verdict+plan signal) -> EvaluateAndDispatch -> OnSettle, plus the Gate 3
+// LANE-WIDE freeze sentinel EdgeSliceKey(lane,"*","*",0) that blocks unseen
+// series/buckets.
+func TestM4LaneFreezeSentinel(t *testing.T) {
+	rt, led, _, bus := m4Harness(t, 30*time.Millisecond)
+	sub := bus.Subscribe(audit.Lossy, 512)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	plan := domain.UnderwritePlan{Approved: true}
+
+	// 1) Queue a changed market -> the §10.5 batcher flushes -> research.read.
+	bid, nobid := 0.52, 0.44
+	bk := domain.Book{YesBid: &bid, NoBid: &nobid, YesAsk: 0.55, YesSize: 100, NoSize: 100, At: now}
+	m := domain.Market{Ticker: "KXA", Series: "KXS", Category: "Sports-NFL",
+		Status: "active", Verified: true, CloseAt: now.Add(3 * time.Hour)}
+	rt.QueueMarkets([]research.BatchItem{{Market: m, Book: bk, Corr: "q1"}})
+
+	reads := 0
+	for i := 0; i < 60 && reads < 1; i++ {
+		select {
+		case ev := <-sub:
+			if ev.Type == domain.EvResearchRead && ev.CorrelationID == "q1" {
+				reads++
+			}
+		default:
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	if reads != 1 {
+		t.Fatalf("batched research.read = %d, want 1", reads)
+	}
+
+	// 2) Verdict + plan on the same correlation -> signal loop dispatches.
+	_ = bus.Publish(domain.Event{V: 1, Type: domain.EvVerifierVerdict, Agent: "test",
+		Ticker: "KXA", CorrelationID: "q1",
+		Payload: domain.VerifierVerdictPayload{Level: 0.7, Confidence: 0.9, Model: "m"}})
+	_ = bus.Publish(domain.Event{V: 1, Type: domain.EvUnderwritePlan, Agent: "test",
+		Ticker: "KXA", CorrelationID: "q1",
+		Payload: domain.UnderwritePlanPayload{Approved: true, MaxContracts: 10, MaxPrice: 0.9}})
+
+	held := 0.0
+	for i := 0; i < 60 && held == 0; i++ {
+		held = led.Snapshot().PerTicker["KXA"].Held
+		time.Sleep(5 * time.Millisecond)
+	}
+	if held <= 0 {
+		t.Fatalf("signal-loop dispatch failed: held = %v", held)
+	}
+
+	// 3) Settle -> §8.1 sample recorded (edge policies appear on the ledger).
+	rt.OnFill(m, 0.55, 3, "c", "rp-f", now, 0.7, "yes")
+	if !rt.OnSettle(m, 0, now.Add(24*time.Hour)) {
+		t.Fatal("settle must apply")
+	}
+	if st := led.Snapshot(); len(st.EdgePolicies) == 0 {
+		t.Fatal("calibration map empty after settle")
+	}
+
+	// 4) LANE-WIDE freeze sentinel: EdgeSliceKey(lane,"*","*",0) blocks a NEW
+	// series/bucket of the same lane at Gate 3.
+	calibN := map[string]int{"sports.nfl": 30}
+	sentinel := map[string]domain.EdgeSlicePolicy{
+		domain.EdgeSliceKey("sports.nfl", "*", "*", 0): {Domain: "sports.nfl", State: "frozen", AllowTrade: false},
+	}
+	led.SetLaneCalibration(calibN, sentinel)
+	m2 := m
+	m2.Series = "KXS-OTHER" // unseen series — must still freeze (lane-wide)
+	dd, res, err := rt.EvaluateAndDispatch(ctx, m2, bk, domain.Signal{
+		Source: "llm", PYesCal: 0.65, ResearchPassID: "rp-f", ExpiresAt: now.Add(time.Hour)}, plan, "c-freeze")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dd.GateFail != 3 || res.Blocked != true {
+		t.Fatalf("lane-wide freeze must GateFail 3: %+v / %+v", dd, res)
 	}
 }

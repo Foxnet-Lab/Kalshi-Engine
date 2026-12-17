@@ -1,16 +1,16 @@
 package exchange
 
-// §1 M4 write plane: V2 order endpoints with verbatim demo/openapi-shaped
-// fixtures — signed POST/PUT/DELETE, exchange_index echo (§12.1/API-OPP #6),
-// order groups (cancel_order_on_pause), native exit triggers (API-OPP #1),
-// and the §12.5 outcome-unknown reconcile protocol (GET, never blind retry).
+// M4-HOTFIX-1 §2 (M4-AUD-01): V2 write family under
+// /trade-api/v2/portfolio/events/orders + order_groups/create. Tests assert
+// the request JSON keys/enums (reject legacy side "yes"/"no", count_fp,
+// yes_price_dollars, missing time_in_force / self_trade_prevention_type) and
+// the 201 response shapes (top-level fill_count/remaining_count, NO status).
 
 import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
-	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -41,123 +41,98 @@ func fixtureBody(t *testing.T, name string) []byte {
 	return b
 }
 
-func TestPlaceOrder(t *testing.T) {
-	var gotMethod, gotPath, gotBody, gotAuth string
+func validCreate() CreateOrderV2Request {
+	return CreateOrderV2Request{
+		Ticker: "KXA", Side: SideBid, Count: "3.00", Price: "0.5500",
+		TimeInForce: TIFGoodTillCanceled, SelfTradePreventionType: STPTakerAtCross,
+		CancelOrderOnPause: true, ExchangeIndex: 2,
+	}
+}
+
+func TestCreateOrderV2Wire(t *testing.T) {
+	var reqJSON map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotMethod, gotPath = r.Method, r.URL.Path
-		gotAuth = r.Header.Get("KALSHI-ACCESS-SIGNATURE")
-		b, _ := io.ReadAll(r.Body)
-		gotBody = string(b)
-		w.Header().Set("Content-Type", "application/json")
-		if r.URL.Path == "/trade-api/v2/portfolio/orders" && r.Method == http.MethodPost {
-			_, _ = w.Write(fixtureBody(t, "order_create.json"))
-			return
+		if r.Method != http.MethodPost || r.URL.Path != "/trade-api/v2/portfolio/events/orders" {
+			t.Fatalf("method/path = %s %s", r.Method, r.URL.Path)
 		}
-		http.NotFound(w, r)
+		b, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(b, &reqJSON)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(fixtureBody(t, "order_resting.json"))
 	}))
 	t.Cleanup(srv.Close)
 	cl := orderClient(t, srv)
 
-	res, err := cl.PlaceOrder(context.Background(), PlaceOrderRequest{
-		Ticker: "KXNFLSPREAD-26DEC16NOCAR-CAR6", ClientOrderID: "hh_782341",
-		Side: "yes", Action: "buy", CountFP: "3.00", Type: "limit",
-		NoPriceDollars: "0.4500", CancelOrderOnPause: true, ExchangeIndex: 2,
-	})
+	res, err := cl.PlaceOrder(context.Background(), validCreate())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if gotMethod != "POST" || gotPath != "/trade-api/v2/portfolio/orders" {
-		t.Fatalf("method/path = %s %s", gotMethod, gotPath)
+	// Exact request keys — v2 names only.
+	if reqJSON["side"] != "bid" {
+		t.Fatalf("side = %v, want bid", reqJSON["side"])
 	}
-	if gotAuth == "" {
-		t.Fatal("missing signed signature header")
+	if reqJSON["count"] != "3.00" || reqJSON["price"] != "0.5500" {
+		t.Fatalf("count/price = %v/%v", reqJSON["count"], reqJSON["price"])
 	}
-	var req map[string]any
-	_ = json.Unmarshal([]byte(gotBody), &req)
-	if req["client_order_id"] != "hh_782341" || req["count_fp"] != "3.00" {
-		t.Fatalf("body = %v", req)
+	if _, ok := reqJSON["count_fp"]; ok {
+		t.Fatal("legacy count_fp leaked into the request")
 	}
-	if req["cancel_order_on_pause"] != true {
-		t.Fatalf("cancel_order_on_pause not sent: %v", req["cancel_order_on_pause"])
+	if _, ok := reqJSON["yes_price_dollars"]; ok {
+		t.Fatal("legacy yes_price_dollars leaked into the request")
 	}
-	if req["exchange_index"] != float64(2) {
-		t.Fatalf("exchange_index not sent: %v", req["exchange_index"])
+	if _, ok := reqJSON["action"]; ok || reqJSON["type"] != nil {
+		t.Fatal("legacy action/type leaked into the request")
 	}
-	// exchange_index ECHOED on the response (§12.1/API-OPP #6).
-	if res.ExchangeIndex != 2 {
-		t.Fatalf("exchange_index echo = %d, want 2", res.ExchangeIndex)
+	if reqJSON["time_in_force"] != "good_till_canceled" || reqJSON["self_trade_prevention_type"] != "taker_at_cross" {
+		t.Fatalf("tif/stp = %v/%v", reqJSON["time_in_force"], reqJSON["self_trade_prevention_type"])
 	}
-	if res.OrderID == "" || res.Status != OrderStatusResting || res.CountFP != "3.00" {
-		t.Fatalf("order = %+v", res)
+	if reqJSON["cancel_order_on_pause"] != true || reqJSON["exchange_index"] != float64(2) {
+		t.Fatalf("pause/index = %v/%v", reqJSON["cancel_order_on_pause"], reqJSON["exchange_index"])
 	}
-	if res.NoPrice != 0.45 { // raw no_price_dollars echoed verbatim
-		t.Fatalf("no price = %v, want 0.45", res.NoPrice)
+	if res.OrderID == "" || res.Filled() || !res.Resting() {
+		t.Fatalf("resting result = %+v", res)
+	}
+	if res.RemainingCount != 3 {
+		t.Fatalf("remaining = %v, want 3", res.RemainingCount)
 	}
 	if len(res.Raw) == 0 {
 		t.Fatal("raw wire body not retained")
 	}
 }
 
-func TestCancelAndAmend(t *testing.T) {
-	var gotDelPath, gotPutPath, gotQuery string
-	var putBody string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		switch {
-		case r.Method == http.MethodDelete && r.URL.Path == "/trade-api/v2/portfolio/orders/01a270af-ef60-7ba0-8e3d-79ac47f3f9b1":
-			gotDelPath, gotQuery = r.URL.Path, r.URL.RawQuery
-			_, _ = w.Write(fixtureBody(t, "order_cancel.json"))
-		case r.Method == http.MethodPut && r.URL.Path == "/trade-api/v2/portfolio/orders/01a270af-ef60-7ba0-8e3d-79ac47f3f9b1":
-			gotPutPath = r.URL.Path
-			b, _ := io.ReadAll(r.Body)
-			putBody = string(b)
-			_, _ = w.Write(fixtureBody(t, "order_amend.json"))
-		default:
-			http.NotFound(w, r)
+func TestCreateOrderV2Validation(t *testing.T) {
+	cl := orderClient(t, httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Fatal("validation failure must not reach the wire")
+	})))
+	bad := []CreateOrderV2Request{
+		func() CreateOrderV2Request { r := validCreate(); r.Side = "yes"; return r }(),
+		func() CreateOrderV2Request { r := validCreate(); r.TimeInForce = "good_until_cancelled"; return r }(),
+		func() CreateOrderV2Request { r := validCreate(); r.SelfTradePreventionType = ""; return r }(),
+		func() CreateOrderV2Request { r := validCreate(); r.Count = ""; return r }(),
+		func() CreateOrderV2Request {
+			r := validCreate()
+			r.ReduceOnly = true
+			r.TimeInForce = TIFGoodTillCanceled
+			return r
+		}(),
+	}
+	for i, r := range bad {
+		if _, err := cl.PlaceOrder(context.Background(), r); err == nil {
+			t.Fatalf("invalid request %d passed: %+v", i, r)
 		}
-	}))
-	t.Cleanup(srv.Close)
-	cl := orderClient(t, srv)
-	oid := "01a270af-ef60-7ba0-8e3d-79ac47f3f9b1"
-
-	del, err := cl.CancelOrder(context.Background(), oid, 2)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if gotDelPath == "" || !strings.Contains(gotQuery, "exchange_index=2") {
-		t.Fatalf("cancel path/query = %s %s", gotDelPath, gotQuery)
-	}
-	if del.Status != OrderStatusCanceled || del.ExchangeIndex != 2 {
-		t.Fatalf("cancel = %+v", del)
-	}
-
-	am, err := cl.AmendOrder(context.Background(), oid, "decrease", "2.00", 2)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if gotPutPath == "" {
-		t.Fatal("amend PUT not issued")
-	}
-	var pb map[string]any
-	_ = json.Unmarshal([]byte(putBody), &pb)
-	if pb["action"] != "decrease" || pb["count_fp"] != "2.00" {
-		t.Fatalf("amend body = %v", pb)
-	}
-	if am.Status != OrderStatusResting || am.CountFP != "1.00" {
-		t.Fatalf("amended order = %+v", am)
 	}
 }
 
-func TestOrderGroupAndExitTrigger(t *testing.T) {
-	var groupPath, exitPath string
+func TestCreateOrderV2FilledAndExitTrigger(t *testing.T) {
+	var exitBody map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
-		case "/trade-api/v2/portfolio/order_groups/create":
-			groupPath = r.URL.Path
-			_, _ = w.Write(fixtureBody(t, "order_group.json"))
+		case "/trade-api/v2/portfolio/events/orders":
+			_, _ = w.Write(fixtureBody(t, "order_filled.json"))
 		case "/trade-api/v2/portfolio/events/orders/with_exit_trigger":
-			exitPath = r.URL.Path
+			b, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(b, &exitBody)
 			_, _ = w.Write(fixtureBody(t, "exit_trigger.json"))
 		default:
 			http.NotFound(w, r)
@@ -166,79 +141,180 @@ func TestOrderGroupAndExitTrigger(t *testing.T) {
 	t.Cleanup(srv.Close)
 	cl := orderClient(t, srv)
 
-	if raw, err := cl.CreateOrderGroup(context.Background(), OrderGroupRequest{
-		Name: "kxa-cap-15s", Type: "rolling", MaxContracts: 15, WindowSeconds: 15,
-	}); err != nil {
+	res, err := cl.PlaceOrder(context.Background(), validCreate())
+	if err != nil {
 		t.Fatal(err)
-	} else if !json.Valid(raw) {
-		t.Fatal("order group response invalid")
 	}
-	if groupPath == "" {
-		t.Fatal("order group create not issued")
+	if !res.Filled() || !res.Executed() || res.FillCount != 3 {
+		t.Fatalf("filled result = %+v", res)
+	}
+	if res.AverageFillPrice != 0.55 {
+		t.Fatalf("avg fill price = %v, want 0.55", res.AverageFillPrice)
 	}
 
-	tr, err := cl.PlaceWithExitTrigger(context.Background(), ExitTriggerOrder{
-		Ticker: "KXA", ClientOrderID: "hh_exit_9921", Side: "yes", Action: "sell",
-		CountFP: "2.00", TriggerKind: "take_profit", TriggerYesPrice: "0.8500", ExchangeIndex: 2,
+	// Exit trigger embeds the order request + nested exit_trigger.
+	tr, err := cl.PlaceWithExitTrigger(context.Background(), validCreate(),
+		ExitTriggerV2{TakeProfitPrice: "0.8500"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if exitBody["side"] != "bid" || exitBody["count"] != "3.00" {
+		t.Fatalf("exit-trigger order = %v", exitBody)
+	}
+	et, ok := exitBody["exit_trigger"].(map[string]any)
+	if !ok || et["take_profit_price"] != "0.8500" {
+		t.Fatalf("exit_trigger = %v", exitBody["exit_trigger"])
+	}
+	if tr.OrderID == "" || tr.FillCount != 2 {
+		t.Fatalf("exit-trigger result = %+v", tr)
+	}
+}
+
+func TestCancelAmendDecreaseV2(t *testing.T) {
+	var delPath, amendPath, decreasePath, delQuery string
+	var amendBody, decreaseBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		b, _ := io.ReadAll(r.Body)
+		switch {
+		case r.Method == http.MethodDelete && r.URL.Path == "/trade-api/v2/portfolio/events/orders/01a270af-ef60-7ba0-8e3d-79ac47f3f9b1":
+			delPath, delQuery = r.URL.Path, r.URL.RawQuery
+			_, _ = w.Write(fixtureBody(t, "order_canceled.json"))
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/amend"):
+			amendPath = r.URL.Path
+			_ = json.Unmarshal(b, &amendBody)
+			_, _ = w.Write(fixtureBody(t, "order_amended.json"))
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/decrease"):
+			decreasePath = r.URL.Path
+			_ = json.Unmarshal(b, &decreaseBody)
+			_, _ = w.Write(fixtureBody(t, "order_decreased.json"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	cl := orderClient(t, srv)
+	oid := "01a270af-ef60-7ba0-8e3d-79ac47f3f9b1"
+
+	cc, err := cl.CancelOrder(context.Background(), oid, CancelOrderV2Params{ExchangeIndex: 2, MarketTicker: "KXA"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if delPath == "" || !strings.Contains(delQuery, "exchange_index=2") || !strings.Contains(delQuery, "market_ticker=KXA") {
+		t.Fatalf("cancel path/query = %s %s", delPath, delQuery)
+	}
+	if cc.ReducedBy != "3.00" {
+		t.Fatalf("cancel reduced_by = %v", cc.ReducedBy)
+	}
+
+	am, err := cl.AmendOrder(context.Background(), oid, AmendOrderV2Request{
+		Ticker: "KXA", Side: SideBid, Count: "2.00",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if exitPath == "" {
-		t.Fatal("exit trigger not issued")
+	if amendPath == "" || amendBody["side"] != "bid" || amendBody["count"] != "2.00" {
+		t.Fatalf("amend = %s %v", amendPath, amendBody)
 	}
-	if tr.Status != OrderStatusResting || tr.ExchangeIndex != 2 {
-		t.Fatalf("exit trigger = %+v", tr)
+	if am.ReducedBy != "1.00" {
+		t.Fatalf("amend reduced_by = %v", am.ReducedBy)
+	}
+
+	dec, err := cl.DecreaseOrder(context.Background(), oid, DecreaseOrderV2Request{ReduceBy: "2.00", ExchangeIndex: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if decreasePath == "" || decreaseBody["reduce_by"] != "2.00" {
+		t.Fatalf("decrease = %s %v", decreasePath, decreaseBody)
+	}
+	if dec.ReducedBy != "2.00" {
+		t.Fatalf("decrease reduced_by = %v", dec.ReducedBy)
 	}
 }
 
-// TestReconcileOrder§125: an ambiguous dispatch (POST timed out) must be
-// resolved by GET /portfolio/orders/{id} — the WRITE is NEVER blind-retried,
-// so a retry can never double-fill (no second POST hits the server).
-func TestReconcileOrder(t *testing.T) {
-	var posts, gets int
+func TestOrderGroupV2(t *testing.T) {
+	var groupPath string
+	var groupBody map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		if r.Method == http.MethodPost {
-			posts++
-			// Simulate the ambiguous dispatch: connection dropped, no body.
-			http.Error(w, "connection reset", 502)
+		if r.URL.Path != "/trade-api/v2/portfolio/order_groups/create" {
+			http.NotFound(w, r)
 			return
 		}
-		if r.Method == http.MethodGet && r.URL.Path == "/trade-api/v2/portfolio/orders/01a270af-ef60-7ba0-8e3d-79ac47f3f9b1" {
-			gets++
-			_, _ = w.Write(fixtureBody(t, "order_reconcile.json"))
+		groupPath = r.URL.Path
+		b, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(b, &groupBody)
+		_, _ = w.Write(fixtureBody(t, "order_group.json"))
+	}))
+	t.Cleanup(srv.Close)
+	cl := orderClient(t, srv)
+
+	grp, err := cl.CreateOrderGroup(context.Background(), OrderGroupV2Request{
+		Name: "kxa-cap", ContractsLimitFP: "15.00", ExchangeIndex: 3,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if groupPath == "" || grp.OrderGroupID == "" || grp.ExchangeIndex != 3 {
+		t.Fatalf("group = %+v", grp)
+	}
+	if groupBody["contracts_limit_fp"] != "15.00" || groupBody["contracts_limit"] != nil {
+		t.Fatalf("group body = %v", groupBody)
+	}
+}
+
+// ReconcileByClientOrderID (§12.5, M4-AUD-02): after an ambiguous dispatch the
+// order is found by client_order_id on the LIST endpoint — never the legacy
+// GET /portfolio/orders/{client_order_id}.
+func TestReconcileByClientOrderID(t *testing.T) {
+	var listPath string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/trade-api/v2/portfolio/orders" {
+			listPath = r.URL.Path
+			_, _ = w.Write(fixtureBody(t, "orders_list.json"))
 			return
 		}
 		http.NotFound(w, r)
 	}))
 	t.Cleanup(srv.Close)
 	cl := orderClient(t, srv)
-	oid := "01a270af-ef60-7ba0-8e3d-79ac47f3f9b1"
 
-	// Dispatch attempt #1: outcome unknown (502 after signing).
-	if _, err := cl.PlaceOrder(context.Background(), PlaceOrderRequest{
-		Ticker: "KXA", ClientOrderID: "hh_782341", Side: "yes", Action: "buy",
-		CountFP: "3.00", Type: "limit", NoPriceDollars: "0.45",
-	}); err == nil {
-		t.Fatal("ambiguous dispatch must surface an error")
-	}
-	// §12.5: RECONCILE — never re-POST.
-	res, err := cl.ReconcileOrder(context.Background(), oid)
+	got, err := cl.ReconcileByClientOrderID(context.Background(), "KXA", "kalshi_ambiguous")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if posts != 1 {
-		t.Fatalf("POSTs = %d, want 1 (no blind retry)", posts)
+	if listPath == "" {
+		t.Fatal("list endpoint not hit")
 	}
-	if gets != 1 {
-		t.Fatalf("reconcile GETs = %d, want 1", gets)
+	if got.ClientOrderID != "kalshi_ambiguous" || got.FillCount != 2 || got.Status != "executed" {
+		t.Fatalf("reconciled = %+v", got)
 	}
-	if res.OrderID != oid || res.Status != OrderStatusResting {
-		t.Fatalf("reconciled = %+v", res)
+	if got.YesPrice != 0.55 {
+		t.Fatalf("yes price = %v", got.YesPrice)
 	}
-	if res.ExchangeIndex != 2 {
-		t.Fatalf("reconcile exchange_index = %d, want 2", res.ExchangeIndex)
+
+	if _, err := cl.ReconcileByClientOrderID(context.Background(), "KXA", "kalshi_missing"); err == nil {
+		t.Fatal("missing client_order_id must error")
 	}
-	_ = fmt.Sprint // keep fmt imported for the fixture helpers below
+}
+
+func TestReconcileOrderByUUID(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/trade-api/v2/portfolio/orders/01a270af-ef60-7ba0-8e3d-79ac47f3f9b1" {
+			_, _ = w.Write(fixtureBody(t, "order_single.json"))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	cl := orderClient(t, srv)
+	got, err := cl.ReconcileOrder(context.Background(), "01a270af-ef60-7ba0-8e3d-79ac47f3f9b1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != "resting" || got.FillCount != 0 || got.RemainingCount != 3 || got.YesPrice != 0.55 {
+		t.Fatalf("reconciled uuid = %+v", got)
+	}
 }

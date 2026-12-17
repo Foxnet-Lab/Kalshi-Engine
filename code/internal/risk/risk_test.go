@@ -5,6 +5,7 @@ package risk
 
 import (
 	"context"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -30,12 +31,15 @@ func TestRestartDrillPreservesState(t *testing.T) {
 	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 	l1, _ := Open(path, nil, Options{MaxDailyExposure: 5, MaxDailyLoss: 3, UWHourlyBudget: 5}, t.TempDir())
 	l1.SetNow(now)
-	// fills + a committed placement + a loss settle (kill -9 analog: we do NOT
-	// call Flush before "crash" — the ledger persists on change).
+	// fills + committed placements (I4 budget is commit-metered — M4-AUD-03) +
+	// a loss settle (kill -9 analog: we do NOT call Flush before "crash" — the
+	// ledger persists on change).
 	m := domain.Market{Ticker: "KXA", Series: "KXS", Category: "Sports-NFL"}
-	l1.RecordFill(m, 0.5, 2, "c", "fp-1", now, true)         // budget consumed
-	l1.RecordFill(m, 0.5, 2, "c", "fp-2", now, true)         // budget consumed
-	l1.RecordSettle("KXA", 0, now.Add(24*time.Hour), 0.5, 4) // realized loss 2.0
+	l1.RecordFill(m, 0.5, 2, "c", "fp-1", now, false) // budgetOK ignored — CommitPlacement meters
+	l1.RecordFill(m, 0.5, 2, "c", "fp-2", now, false)
+	l1.CommitPlacement(now)                                         // placement 1
+	l1.CommitPlacement(now)                                         // placement 2
+	l1.RecordSettle("KXA", "KXS", 0, now.Add(24*time.Hour), 0.5, 4) // realized loss 2.0
 	l1.SetEquity(100)
 
 	// "restart": a NEW ledger on the same file (no in-memory handoff).
@@ -45,8 +49,9 @@ func TestRestartDrillPreservesState(t *testing.T) {
 	}
 	st := l2.Snapshot()
 	tr := st.PerTicker["KXA"]
-	if tr.Held != 4 || tr.EntryAvg != 0.5 {
-		t.Fatalf("held/entry after restart = %v/%v, want 4/0.5", tr.Held, tr.EntryAvg)
+	// The settle ZEROED the position (M4-AUD-03) — Held/EntryAvg must be 0.
+	if tr.Held != 0 || tr.EntryAvg != 0 {
+		t.Fatalf("held/entry after restart = %v/%v, want 0/0 (settled position closed)", tr.Held, tr.EntryAvg)
 	}
 	if st.HourlyOrdersUsed != 2 {
 		t.Fatalf("hourly budget after restart = %d, want 2 (persisted)", st.HourlyOrdersUsed)
@@ -58,7 +63,7 @@ func TestRestartDrillPreservesState(t *testing.T) {
 		t.Fatal("seen_settlements not persisted")
 	}
 	// The same settle again is a no-op (dedup).
-	if l2.RecordSettle("KXA", 0, now.Add(24*time.Hour), 0.5, 4) {
+	if l2.RecordSettle("KXA", "KXS", 0, now.Add(24*time.Hour), 0.5, 4) {
 		t.Fatal("duplicate settle applied (seen_settlements dedup broken)")
 	}
 }
@@ -244,5 +249,107 @@ func TestReconcilePreservesLastFillOnDisappearance(t *testing.T) {
 	}
 	if got := l2.Snapshot().PerTicker["KXA"]; got.LastFillPassFingerprint != "fp-abc" {
 		t.Fatalf("I6 fingerprint lost after restart: %+v", got)
+	}
+}
+
+// --- M4-AUD-03: exit + settlement accounting ---
+
+func TestExitAccounting(t *testing.T) {
+	l, _ := openLedger(t)
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	m := domain.Market{Ticker: "KXA", Series: "KXS", Category: "Sports-NFL"}
+	l.SetNow(now)
+	// Entry: 4 @ 0.50 = $2.00 exposure, $2.00 DailyExposureUsed.
+	l.RecordFill(m, 0.50, 4, "c", "fp-entry", now, false)
+	l.RecordFill(m, 0.50, 4, "c", "fp-entry2", now, false) // 8 @ 0.50 = $4.00
+	st := l.Snapshot()
+	if st.PerTicker["KXA"].Held != 8 || st.PerTicker["KXA"].EntryAvg != 0.50 {
+		t.Fatalf("entry = %+v", st.PerTicker["KXA"])
+	}
+	if st.DailyExposureUsed != 4.0 || st.PerSeries["KXS"].ExposureDollars != 4.0 {
+		t.Fatalf("entry exposure = daily %v series %v", st.DailyExposureUsed, st.PerSeries["KXS"].ExposureDollars)
+	}
+	// Losing exit: close 5 @ 0.40. costBasis = 0.50*5 = 2.50, proceeds = 2.00,
+	// realized loss += 0.50. Exposure released 2.50 (clamped); DailyExposureUsed
+	// NEVER credited intraday; LastFillPrice PRESERVED (entry 0.50).
+	l.RecordFill(m, 0.40, -5, "c", "fp-exit", now.Add(time.Minute), false)
+	st2 := l.Snapshot()
+	tr := st2.PerTicker["KXA"]
+	if tr.Held != 3 || math.Abs(tr.EntryAvg-0.50) > 1e-9 {
+		t.Fatalf("after exit held/entry = %v/%v", tr.Held, tr.EntryAvg)
+	}
+	if math.Abs(tr.ExposureDollars-1.5) > 1e-9 { // 4.0 - 2.5
+		t.Fatalf("ticker exposure = %v, want 1.5", tr.ExposureDollars)
+	}
+	if math.Abs(st2.PerSeries["KXS"].ExposureDollars-1.5) > 1e-9 {
+		t.Fatalf("series exposure = %v, want 1.5", st2.PerSeries["KXS"].ExposureDollars)
+	}
+	if st2.DailyExposureUsed != 4.0 {
+		t.Fatalf("daily exposure credited on exit = %v, want 4.0 (no intraday credit)", st2.DailyExposureUsed)
+	}
+	if tr.LastFillPrice != 0.50 || tr.LastFillPassFingerprint != "fp-entry2" {
+		t.Fatalf("entry LastFill* overwritten by exit: %+v", tr)
+	}
+	if math.Abs(st2.RealizedLossToday-0.50) > 1e-9 {
+		t.Fatalf("realized loss = %v, want 0.50", st2.RealizedLossToday)
+	}
+	// Profitable exit: close the last 3 @ 0.60 — no ADDITIONAL loss.
+	l.RecordFill(m, 0.60, -3, "c", "fp-exit2", now.Add(2*time.Minute), false)
+	st3 := l.Snapshot()
+	if st3.PerTicker["KXA"].Held != 0 || st3.PerTicker["KXA"].EntryAvg != 0 {
+		t.Fatalf("fully closed: %+v", st3.PerTicker["KXA"])
+	}
+	if math.Abs(st3.RealizedLossToday-0.50) > 1e-9 {
+		t.Fatalf("profit must not add loss: %v", st3.RealizedLossToday)
+	}
+	if st3.PerTicker["KXA"].ExposureDollars != 0 || st3.PerSeries["KXS"].ExposureDollars != 0 {
+		t.Fatalf("exposure not clamped to zero: %+v", st3.PerTicker["KXA"])
+	}
+}
+
+func TestSettlementAccounting(t *testing.T) {
+	l, _ := openLedger(t)
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	mk := func(tk string) domain.Market {
+		return domain.Market{Ticker: tk, Series: "KXS", Category: "Sports-NFL"}
+	}
+	l.SetNow(now)
+	settle := now.Add(24 * time.Hour)
+
+	// YES settlement: 2 YES @ 0.50, outcome 0 -> loss 1.00; position zeroed.
+	l.RecordFill(mk("KXA"), 0.50, 2, "c", "fp", now, false)
+	if !l.RecordSettle("KXA", "KXS", 0, settle, 0.50, 2) {
+		t.Fatal("yes settle not applied")
+	}
+	st := l.Snapshot()
+	if math.Abs(st.RealizedLossToday-1.0) > 1e-9 {
+		t.Fatalf("yes loss = %v, want 1.0", st.RealizedLossToday)
+	}
+	if tr := st.PerTicker["KXA"]; tr.Held != 0 || tr.ExposureDollars != 0 || tr.EntryAvg != 0 {
+		t.Fatalf("yes settle left position: %+v", tr)
+	}
+
+	// NO settlement: 4 NO contracts. Ledger stores the YES-leg entry price;
+	// NO cost per contract = 1 - entry. Held is negative.
+	// Entry: side ask at YES price 0.60 (p_no = 0.40). Retained in ledger as
+	// positive YES-side bookkeeping per contract cost... use negative size.
+	l.RecordFill(mk("KXB"), 0.60, -4, "c", "fp", now, false)
+	// NO loses when outcome > entry (outcome 1): loss = (1 - 0.60)*4 = 1.60.
+	if !l.RecordSettle("KXB", "KXS", 1, settle, 0.60, -4) {
+		t.Fatal("no settle not applied")
+	}
+	st2 := l.Snapshot()
+	if math.Abs(st2.RealizedLossToday-(1.0+1.6)) > 1e-9 {
+		t.Fatalf("no loss = %v, want 2.6 total", st2.RealizedLossToday)
+	}
+
+	// Scalar settlement: 5 YES @ 0.80 settle at outcome 0.60 -> loss 0.20*5.
+	l.RecordFill(mk("KXC"), 0.80, 5, "c", "fp", now, false)
+	if !l.RecordSettle("KXC", "KXS", 0.60, settle, 0.80, 5) {
+		t.Fatal("scalar settle not applied")
+	}
+	st3 := l.Snapshot()
+	if math.Abs(st3.RealizedLossToday-(1.0+1.6+1.0)) > 1e-9 {
+		t.Fatalf("scalar loss = %v, want 3.6 total", st3.RealizedLossToday)
 	}
 }

@@ -137,13 +137,47 @@ func (l *Ledger) RiskLocked() bool {
 	return l.st.RiskLocked
 }
 
-// RecordFill applies a filled entry: per-ticker + per-series ledger, exposure,
-// hourly order credit. Persists atomically INSIDE the critical section.
+// RecordFill applies a filled ENTRY or EXIT to the ledger atomically.
+//
+// ENTRY (size >= 0): accumulates Held/EntryAvg/ExposureDollars (per-ticker +
+// per-series), stamps the entry LastFill*, and adds to DailyExposureUsed.
+//
+// EXIT (size < 0): releases the pro-rata COST BASIS (EntryAvg*closed, clamped
+// >= 0) from per-ticker + per-series exposure, adds max(0, cost - proceeds) to
+// RealizedLossToday, ZEROES EntryAvg when fully closed, PRESERVES the entry
+// LastFill* (I6 anti-martingale), and NEVER credits DailyExposureUsed intraday
+// (M4-AUD-03).
+//
+// The I4 hourly budget is metered EXCLUSIVELY by CommitPlacement; every caller
+// passes budgetOK=false (the param is retained for caller clarity only).
 func (l *Ledger) RecordFill(m domain.Market, price, size float64, corr, passFP string, passTS time.Time, budgetOK bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	fillCost := price * size
 	tr := l.st.PerTicker[m.Ticker]
+	sr := l.st.PerSeries[m.Series]
+	if size < 0 {
+		// ---- EXIT (risk-reducing) ----
+		closed := -size
+		costBasis := tr.EntryAvg * closed
+		proceeds := price * closed
+		tr.Held += size
+		tr.ExposureDollars = math.Max(0, tr.ExposureDollars-costBasis)
+		sr.ExposureDollars = math.Max(0, sr.ExposureDollars-costBasis)
+		if tr.Held == 0 {
+			tr.EntryAvg = 0
+			tr.Side = ""
+		}
+		if loss := costBasis - proceeds; loss > 0 {
+			l.st.RealizedLossToday += loss
+			l.maybeBreachDailyLossLocked()
+		}
+		l.st.PerTicker[m.Ticker] = tr
+		l.st.PerSeries[m.Series] = sr
+		_ = l.persistLocked()
+		return
+	}
+	// ---- ENTRY ----
+	fillCost := price * size
 	oldHeld := tr.Held
 	tr.Held += size
 	tr.LastFillPrice = price
@@ -152,16 +186,16 @@ func (l *Ledger) RecordFill(m domain.Market, price, size float64, corr, passFP s
 	tr.ExposureDollars += fillCost
 	tr.LastFillPassFingerprint = passFP
 	l.st.PerTicker[m.Ticker] = tr
-	sr := l.st.PerSeries[m.Series]
 	sr.ExposureDollars += fillCost
 	sr.LastFillPrice = price
 	sr.LastFillAt = passTS
 	sr.LastFillPassFingerprint = passFP
 	l.st.PerSeries[m.Series] = sr
 	l.st.DailyExposureUsed += fillCost
-	if budgetOK {
-		l.st.HourlyOrdersUsed++
-	}
+	// I4 (M4-AUD-03): the hourly placement budget is metered EXCLUSIVELY by
+	// CommitPlacement — fills never increment it. The budgetOK parameter is
+	// retained for caller clarity only and is deliberately IGNORED.
+	_ = budgetOK
 	_ = corr
 	_ = l.persistLocked()
 }
@@ -183,10 +217,17 @@ func (l *Ledger) CommitPlacement(now time.Time) bool {
 	return true
 }
 
-// RecordSettle applies a settled outcome once (seen_settlements dedup, I7) and
-// accumulates REALIZED LOSS ONLY (wins never offset — §7/F14). Returns true
-// when the settlement was newly applied.
-func (l *Ledger) RecordSettle(ticker string, outcome float64, settleTS time.Time, entry, size float64) bool {
+// RecordSettle applies a settled outcome once (seen_settlements dedup, I7) with
+// SIGNED realized loss (M4-AUD-03):
+//   - YES (size > 0): loses when outcome < entry; loss = (entry - outcome)*size.
+//   - NO  (size < 0): keeps the YES-leg entry price; NO loses when outcome >
+//     entry (NO wins on outcome < 0.5, loses on > 0.5): loss = (outcome-entry)*(-size).
+//   - scalar (0 < outcome < 1): the same formulas give proportional loss.
+//
+// Wins never offset (realized-loss-only stop, §7/F14). The settlement ZEROES
+// the ticker position (Held/ExposureDollars/EntryAvg) and decrements the
+// series exposure (clamped >= 0). Returns true when newly applied.
+func (l *Ledger) RecordSettle(ticker, series string, outcome float64, settleTS time.Time, entry, size float64) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	key := ticker + "@" + settleTS.Format(time.RFC3339Nano)
@@ -197,17 +238,47 @@ func (l *Ledger) RecordSettle(ticker string, outcome float64, settleTS time.Time
 	}
 	l.st.SeenSettlements = append(l.st.SeenSettlements, key)
 	l.boundSeenLocked()
-	if outcome < 0.5 {
-		l.st.RealizedLossToday += entry * size
-		if l.st.RealizedLossToday > l.st.MaxDailyLoss {
-			l.st.RiskLocked = true
-			if !containsStr(l.st.HardLocks, "daily_loss_breached") {
-				l.st.HardLocks = append(l.st.HardLocks, "daily_loss_breached")
+	tr := l.st.PerTicker[ticker]
+	sr := l.st.PerSeries[series]
+	exposure := tr.ExposureDollars
+
+	var loss float64
+	contracts := math.Abs(size)
+	if contracts > 0 {
+		if size >= 0 {
+			if per := entry - outcome; per > 0 {
+				loss = per * contracts
+			}
+		} else {
+			if per := outcome - entry; per > 0 {
+				loss = per * contracts
 			}
 		}
 	}
+	if loss > 0 {
+		l.st.RealizedLossToday += loss
+		l.maybeBreachDailyLossLocked()
+	}
+	// Position fully settled: zero the ticker, decrement series exposure.
+	tr.Held = 0
+	tr.ExposureDollars = 0
+	tr.EntryAvg = 0
+	tr.Side = ""
+	l.st.PerTicker[ticker] = tr
+	sr.ExposureDollars = math.Max(0, sr.ExposureDollars-exposure)
+	l.st.PerSeries[series] = sr
 	_ = l.persistLocked()
 	return true
+}
+
+// maybeBreachDailyLossLocked trips the daily-loss hard lock (caller holds mu).
+func (l *Ledger) maybeBreachDailyLossLocked() {
+	if l.st.RealizedLossToday > l.st.MaxDailyLoss {
+		l.st.RiskLocked = true
+		if !containsStr(l.st.HardLocks, "daily_loss_breached") {
+			l.st.HardLocks = append(l.st.HardLocks, "daily_loss_breached")
+		}
+	}
 }
 
 // boundSeenLocked evicts the OLDEST seen-selection keys past the cap so

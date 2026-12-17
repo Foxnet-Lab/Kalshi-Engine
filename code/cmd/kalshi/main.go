@@ -445,6 +445,7 @@ func main() {
 		var (
 			bd         *board
 			researchPl *research.Plane
+			hub        *read.BookHub // late-bound by StartM1 (M4 signal loop books)
 		)
 		if *m2On {
 			bd = newBoard(cl)
@@ -489,6 +490,15 @@ func main() {
 		// writable ledger; without one the plane stays offline (read-only).
 		var m4 *app.M4Runtime
 		if ledger != nil {
+			// M4-AUD-04 (§5.1): MarketOf/BookOf drive the signal loop's
+			// dispatch (board + hub); the hub boots INSIDE StartM1, so the
+			// BookOf closure reads a late-bound variable.
+			lookupMarket := func(ticker string) (domain.Market, bool) {
+				if bd != nil {
+					return bd.LookupMarket(ticker)
+				}
+				return domain.Market{}, false
+			}
 			m4 = app.WireM4(runCtx, app.M4Options{
 				Bus:           bus,
 				Client:        cl,
@@ -501,24 +511,31 @@ func main() {
 				Simulate:      !risk.Armed(os.Getenv("KALSHI_LIVE") == "true", cfg.ExecutionLive, *dryRun, *allowReal),
 				KillDirs:      []string{cwdForKillSwitch()},
 				OrderIDPrefix: "kalshi",
+				// DomainOf falls back to the shared classifier when the board
+				// misses (M4-AUD-04) so Gate 3/§8.1 keys stay consistent.
 				DomainOf: func(m domain.Market) string {
-					if bd != nil {
-						if mk, ok := bd.LookupMarket(m.Ticker); ok {
-							return research.DefaultRegistry().Spec(mk).Name
-						}
+					if mkt, ok := lookupMarket(m.Ticker); ok {
+						return research.DefaultRegistry().Spec(mkt).Name
 					}
-					return ""
+					return research.DefaultRegistry().Spec(m).Name
+				},
+				MarketOf: lookupMarket,
+				BookOf: func(ticker string) (domain.Book, bool) {
+					if hub == nil {
+						return domain.Book{}, false
+					}
+					return hub.Latest(ticker)
 				},
 				BatchMax: *llmBatchMax, BatchWait: time.Duration(*llmBatchWaitMS) * time.Millisecond,
 				MinMoveCents: *researchMinMove,
 			})
+			defer m4.Close() // graceful batcher/signal-loop teardown (M4-AUD-04)
 			armed := risk.Armed(os.Getenv("KALSHI_LIVE") == "true", cfg.ExecutionLive, *dryRun, *allowReal)
 			mode := "paper-sim"
 			if armed {
 				mode = "LIVE"
 			}
 			fmt.Printf("  m4: write plane online (%s) — Decide/DecideExit -> gateway, §8.1/§15.8/graduation wired\n", mode)
-			_ = m4 // batcher lifecycle is runCtx-bound; Close() at shutdown if needed
 		}
 		if derr != nil && *wsURL == "" {
 			fmt.Printf("  m1: WARN cannot derive WS host: %v (set --ws-url)\n", derr)
@@ -537,6 +554,8 @@ func main() {
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "  m1: %v\n", err)
 			} else {
+				// Bind the hub so the M4 signal loop can read live books.
+				hub = rt.Hub
 				fmt.Printf("  m1: book hub + ws (%s) + sweeper online (hot=%d)\n",
 					mws, rt.Hub.Stats().Hot)
 			}

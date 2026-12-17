@@ -6,6 +6,7 @@ package pipeline
 
 import (
 	"math"
+	"strings"
 	"testing"
 	"time"
 
@@ -304,3 +305,22 @@ func TestDecideExitGates(t *testing.T) {
 }
 
 func ptr(f float64) *float64 { return &f }
+
+// M4-HOTFIX-1 §5.5: the LANE-WIDE freeze sentinel EdgeSliceKey(lane,"*","*",0)
+// blocks unseen series/buckets of a frozen lane at Gate 3.
+func TestDecideGate3LaneWideFreeze(t *testing.T) {
+	opts := o()
+	st := state()
+	now := st.Now
+	// Calibrated, but the whole lane is frozen via the sentinel key.
+	st.CalibN["sports.nfl"] = 30
+	st.EdgePolicies[domain.EdgeSliceKey("sports.nfl", "*", "*", 0)] = domain.EdgeSlicePolicy{
+		Domain: "sports.nfl", State: "frozen", AllowTrade: false,
+	}
+	m := market()
+	m.Series = "KXS-UNSEEN" // no per-slice policy exists — lane-wide sentinel must still block
+	d := Decide(opts, st, m, book(0.5, 0.55, now), sig(0.65, "p"), plan())
+	if d.GateFail != 3 || !strings.Contains(d.Reason, "lane-wide") {
+		t.Fatalf("lane-wide freeze = %d/%q, want GateFail 3 lane-wide", d.GateFail, d.Reason)
+	}
+}

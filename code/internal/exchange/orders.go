@@ -1,12 +1,23 @@
 package exchange
 
-// §1 M4 write plane: V2 order endpoints with exact openapi.yaml wire fields
-// (API-OPPORTUNITIES #1/#6, M2-AUD-01 parity rules). Signed POST/PUT/DELETE
-// through the §12.10 governor (placement/cancel are P0 = survival class, write
-// bucket), exchange_index echoed on every response (§12.1, API-OPP #6 — omitting
-// it bills every shard's Write budget), and the §12.5 outcome-unknown reconcile
-// protocol (never blind-retry a dispatch whose outcome is ambiguous — reconcile
-// via GET instead, so a retry can never double-fill).
+// M4-HOTFIX-1 §2 (M4-AUD-01, API_BUG): the V2 write family lives under
+// /trade-api/v2/portfolio/events/orders (CreateOrderV2 / CancelOrderV2 /
+// AmendOrderV2 / DecreaseOrderV2 / CreateOrderWithExitTrigger) and
+// /trade-api/v2/portfolio/order_groups/create — NEVER the legacy
+// /portfolio/orders POST/PUT/DELETE, `side: "yes"|"no"`, or `count_fp`.
+//
+// Wire (openapi.yaml @ d57c13e):
+//   - side is "bid" (buy YES / sell NO) or "ask" (sell YES / buy NO); buying
+//     NO at p_no is side:"ask" at YES price = 1.00 - p_no.
+//   - count is FixedPointCount, price is FixedPointDollars (YES side).
+//   - time_in_force: "fill_or_kill" | "good_till_canceled" | "immediate_or_cancel".
+//   - self_trade_prevention_type: "taker_at_cross" | "maker".
+//   - V2 write responses (201) carry TOP-LEVEL order_id, client_order_id,
+//     fill_count, remaining_count, average_fill_price, average_fee_paid, ts_ms
+//     — there is NO `status`, `count_fp`, or `yes_price_dollars` on the write
+//     response. Resting vs terminal is DERIVED from fill_count/remaining_count.
+//   - GET /portfolio/orders/{order_id} reads fill_count_fp, remaining_count_fp,
+//     initial_count_fp, book_side, outcome_side, yes_price_dollars, status.
 
 import (
 	"bytes"
@@ -20,210 +31,394 @@ import (
 	"time"
 )
 
-// v2OrderPath is the canonical order collection path (client appends base).
-const v2OrderPath = "/trade-api/v2/portfolio/orders"
-
-// PlaceOrderRequest mirrors POST /portfolio/orders (openapi.yaml). ClientOrderID
-// is REQUIRED by the exchange exactly-once key; CancelOrderOnPause is the
-// order-group backstop (API-OPP #1); ExchangeIndex isolates the shard Write
-// budget (API-OPP #6). Exactly one of YesPriceDollars / NoPriceDollars is set.
-type PlaceOrderRequest struct {
-	Ticker              string `json:"ticker"`
-	ClientOrderID       string `json:"client_order_id"`
-	Side                string `json:"side"`   // yes | no
-	Action              string `json:"action"` // buy | sell
-	CountFP             string `json:"count_fp"`
-	Type                string `json:"type"` // market | limit
-	YesPriceDollars     string `json:"yes_price_dollars,omitempty"`
-	NoPriceDollars      string `json:"no_price_dollars,omitempty"`
-	TimeInForce         string `json:"time_in_force,omitempty"` // good_until_cancelled | immediate_or_cancel
-	SelfTradePrevention string `json:"self_trade_prevention_type,omitempty"`
-	CancelOrderOnPause  bool   `json:"cancel_order_on_pause,omitempty"`
-	ExchangeIndex       int64  `json:"exchange_index,omitempty"`
-	// OrderGroup is set when the order belongs to a §12.5 order group
-	// (rolling matched-contract limit enforced in the matching engine).
-	OrderGroup string `json:"order_group,omitempty"`
-}
-
-// OrderGroupRequest mirrors POST /portfolio/order_groups/create (API-OPP #1):
-// a rolling-window matched-contract limit enforced inside the matching engine —
-// a hardware-speed backstop independent of the Go RiskState.
-type OrderGroupRequest struct {
-	Name          string `json:"name"`
-	Type          string `json:"type"`
-	MaxContracts  int64  `json:"max_contracts"`
-	WindowSeconds int64  `json:"window_seconds"`
-}
-
-// ExitTriggerOrder mirrors POST /portfolio/events/orders/with_exit_trigger: a
-// native TP/SL order that the matching engine resolves — replaces client-side
-// DecideExit sweeps for the ticker (API-OPP #1).
-type ExitTriggerOrder struct {
-	Ticker              string `json:"ticker"`
-	ClientOrderID       string `json:"client_order_id"`
-	Side                string `json:"side"`
-	Action              string `json:"action"`
-	CountFP             string `json:"count_fp"`
-	YesPriceDollars     string `json:"yes_price_dollars,omitempty"`
-	TriggerKind         string `json:"trigger_kind"` // take_profit | stop_loss
-	TriggerYesPrice     string `json:"trigger_yes_price"`
-	SecondsUntilTrigger int64  `json:"seconds_until_trigger,omitempty"`
-	ExchangeIndex       int64  `json:"exchange_index,omitempty"`
-}
-
-// OrderResult is the typed response every write returns. ExchangeIndex is the
-// shard index ISOLATED on the response (echoed per §12.1/API-OPP #6).
-type OrderResult struct {
-	OrderID       string
-	Ticker        string
-	Side          string
-	Status        string
-	CountFP       string
-	YesPrice      float64
-	NoPrice       float64
-	ExchangeIndex int64
-	Raw           json.RawMessage // untouched wire body (replay/I9)
-}
-
+// v2 order write family paths (§12.5 / openapi.yaml).
 const (
-	// OrderStatusResting / OrderStatusFilled / OrderStatusCanceled mirror the
-	// openapi "order" status enum used by the reconciled read.
-	OrderStatusResting  = "resting"
-	OrderStatusFilled   = "filled"
-	OrderStatusCanceled = "canceled"
-	OrderStatusExecuted = "executed"
+	V2EventsOrdersPath = "/trade-api/v2/portfolio/events/orders"
+	V2OrderGroupsPath  = "/trade-api/v2/portfolio/order_groups/create"
+	v2OrdersListPath   = "/trade-api/v2/portfolio/orders"
 )
 
-// PlaceOrder POSTs a signed order (P0/write). The client_order_id is the
-// exactly-once key — callers must keep it stable across §12.5 retries.
-func (c *Client) PlaceOrder(ctx context.Context, req PlaceOrderRequest) (OrderResult, error) {
-	body, err := c.do(ctx, http.MethodPost, v2OrderPath, "", req)
-	if err != nil {
-		return OrderResult{}, err
-	}
-	return decodeOrder(body)
+// V2 order enums (openapi.yaml).
+const (
+	SideBid = "bid" // buy YES / sell NO
+	SideAsk = "ask" // sell YES / buy NO
+
+	TIFFillOrKill        = "fill_or_kill"
+	TIFGoodTillCanceled  = "good_till_canceled"
+	TIFImmediateOrCancel = "immediate_or_cancel"
+
+	STPTakerAtCross = "taker_at_cross"
+	STPMaker        = "maker"
+)
+
+// CreateOrderV2Request mirrors POST /trade-api/v2/portfolio/events/orders
+// (CreateOrderV2). count = FixedPointCount, price = YES FixedPointDollars.
+type CreateOrderV2Request struct {
+	Ticker                  string `json:"ticker"`
+	Side                    string `json:"side"`                       // "bid"|"ask" — NEVER "yes"/"no"
+	Count                   string `json:"count"`                      // FixedPointCount
+	Price                   string `json:"price"`                      // YES FixedPointDollars
+	TimeInForce             string `json:"time_in_force"`              // required
+	SelfTradePreventionType string `json:"self_trade_prevention_type"` // required: taker_at_cross|maker
+	ClientOrderID           string `json:"client_order_id,omitempty"`  // exactly-once key (§12.5 reconcile)
+	OrderGroupID            string `json:"order_group_id,omitempty"`   // NOT order_group
+	PostOnly                bool   `json:"post_only,omitempty"`
+	ReduceOnly              bool   `json:"reduce_only,omitempty"` // valid ONLY with immediate_or_cancel
+	CancelOrderOnPause      bool   `json:"cancel_order_on_pause,omitempty"`
+	ExchangeIndex           int64  `json:"exchange_index,omitempty"`
 }
 
-// CancelOrder DELETEs /portfolio/orders/{order_id}, passing the exchange_index
-// on the query string so the right shard's Write bucket is billed (API-OPP #6).
-func (c *Client) CancelOrder(ctx context.Context, orderID string, exchangeIndex int64) (OrderResult, error) {
-	params := url.Values{}
-	if exchangeIndex > 0 {
-		params.Set("exchange_index", fmt.Sprintf("%d", exchangeIndex))
+// Validate rejects legacy/illegal payloads BEFORE any wire call (M4-AUD-01):
+// side must be bid|ask, count/price present, TIF + STP required, reduce_only
+// only with immediate_or_cancel.
+func (r CreateOrderV2Request) Validate() error {
+	if r.Side != SideBid && r.Side != SideAsk {
+		return fmt.Errorf("side must be %q or %q (legacy yes/no rejected)", SideBid, SideAsk)
 	}
-	body, err := c.do(ctx, http.MethodDelete, v2OrderPath, orderID, nil, params)
-	if err != nil {
-		return OrderResult{}, err
+	if strings.TrimSpace(r.Ticker) == "" {
+		return fmt.Errorf("ticker required")
 	}
-	return decodeOrder(body)
-}
-
-// AmendOrder PUTs /portfolio/orders/{order_id} — decrease/increase partial
-// cancels/fills (the documented amend path). Action: "decrease" | "increase".
-func (c *Client) AmendOrder(ctx context.Context, orderID, action, countFP string, exchangeIndex int64) (OrderResult, error) {
-	payload := map[string]any{"action": action, "count_fp": countFP}
-	if exchangeIndex > 0 {
-		payload["exchange_index"] = exchangeIndex
+	if strings.TrimSpace(r.Count) == "" || parseFPSafe(r.Count) <= 0 {
+		return fmt.Errorf("count (FixedPointCount) required and > 0")
 	}
-	body, err := c.do(ctx, http.MethodPut, v2OrderPath, orderID, payload)
-	if err != nil {
-		return OrderResult{}, err
+	if strings.TrimSpace(r.Price) == "" {
+		return fmt.Errorf("price (YES FixedPointDollars) required")
 	}
-	return decodeOrder(body)
-}
-
-// CreateOrderGroup POSTs /portfolio/order_groups/create (API-OPP #1) — the
-// rolling-window matched-contract backstop.
-func (c *Client) CreateOrderGroup(ctx context.Context, req OrderGroupRequest) (json.RawMessage, error) {
-	return c.do(ctx, http.MethodPost, "/trade-api/v2/portfolio/order_groups/create", "", req)
-}
-
-// PlaceWithExitTrigger POSTs /portfolio/events/orders/with_exit_trigger — a
-// native TP/SL order resolved by the matching engine (API-OPP #1).
-func (c *Client) PlaceWithExitTrigger(ctx context.Context, req ExitTriggerOrder) (OrderResult, error) {
-	body, err := c.do(ctx, http.MethodPost, "/trade-api/v2/portfolio/events/orders/with_exit_trigger", "", req)
-	if err != nil {
-		return OrderResult{}, err
+	switch r.TimeInForce {
+	case TIFFillOrKill, TIFGoodTillCanceled, TIFImmediateOrCancel:
+	default:
+		return fmt.Errorf("time_in_force required: fill_or_kill|good_till_canceled|immediate_or_cancel (got %q)", r.TimeInForce)
 	}
-	return decodeOrder(body)
-}
-
-// ReconcileOrder is the §12.5 outcome-unknown protocol: when a dispatch's
-// outcome is ambiguous (timeout / connection drop after signing), NEVER retry
-// the write — GET the order and converge on the exchange's actual state. The
-// caller decides from Status + FillCount whether the intent is already live
-// (resting/filled) or was never accepted (canceled/not_found).
-func (c *Client) ReconcileOrder(ctx context.Context, orderID string) (OrderResult, error) {
-	var r OrderResult
-	body, _, err := c.get(ctx, P0, v2OrderPath+"/"+url.PathEscape(orderID), nil)
-	if err != nil {
-		return r, err
+	switch r.SelfTradePreventionType {
+	case STPTakerAtCross, STPMaker:
+	default:
+		return fmt.Errorf("self_trade_prevention_type required: taker_at_cross|maker (got %q)", r.SelfTradePreventionType)
 	}
-	return decodeOrder(body)
-}
-
-// decodeOrder accepts both the bare order object (demo/list shape) and the
-// {"order": {...}} wrapper — the wire order is identical either way (§1). The
-// response-level exchange_index (top level or on the order) is echoed onto the
-// result (§12.1/API-OPP #6).
-func decodeOrder(body []byte) (OrderResult, error) {
-	var r OrderResult
-	if err := json.Unmarshal(body, &r); err != nil {
-		return r, fmt.Errorf("decode order response: %w", err)
+	if r.ReduceOnly && r.TimeInForce != TIFImmediateOrCancel {
+		return fmt.Errorf("reduce_only is valid ONLY with immediate_or_cancel")
 	}
-	if r.OrderID == "" {
-		var wrapped struct {
-			Order OrderResult `json:"order"`
-		}
-		if err := json.Unmarshal(body, &wrapped); err != nil {
-			return r, fmt.Errorf("decode order response: %w", err)
-		}
-		r = wrapped.Order
-	}
-	// Response-level shard index (top-level {"exchange_index": N}).
-	var top struct {
-		ExchangeIndex int64 `json:"exchange_index"`
-	}
-	if err := json.Unmarshal(body, &top); err == nil && top.ExchangeIndex != 0 {
-		if r.ExchangeIndex == 0 {
-			r.ExchangeIndex = top.ExchangeIndex
-		}
-	}
-	_ = top
-	r.Raw = append(json.RawMessage(nil), body...)
-	return r, nil
-}
-
-// UnmarshalJSON keeps OrderResult wire-compatible with the openapi "order"
-// object (fp/dollars strings kept as strings; prices mirrored as floats).
-func (r *OrderResult) UnmarshalJSON(b []byte) error {
-	var wire struct {
-		OrderID         string `json:"order_id"`
-		Ticker          string `json:"ticker"`
-		Side            string `json:"side"`
-		Status          string `json:"status"`
-		CountFP         string `json:"count_fp"`
-		YesPriceDollars string `json:"yes_price_dollars"`
-		NoPriceDollars  string `json:"no_price_dollars"`
-		ExchangeIndex   int64  `json:"exchange_index"`
-	}
-	if err := json.Unmarshal(b, &wire); err != nil {
-		return err
-	}
-	r.OrderID, r.Ticker, r.Side, r.Status, r.CountFP = wire.OrderID, wire.Ticker, wire.Side, wire.Status, wire.CountFP
-	r.ExchangeIndex = wire.ExchangeIndex
-	if p := parseFP(wire.YesPriceDollars); p > 0 {
-		r.YesPrice = p
-	}
-	if p := parseFP(wire.NoPriceDollars); p > 0 {
-		r.NoPrice = p
-	}
-	r.Raw = append(json.RawMessage(nil), b...)
 	return nil
 }
 
-// parseFP is the fixed-point-string parser shared with the P0 getters.
-func parseFP(s string) float64 { return fpSigned(s) }
+// OrderGroupV2Request mirrors POST /trade-api/v2/portfolio/order_groups/create.
+// Exactly one of ContractsLimit (int64 >= 1) or ContractsLimitFP
+// (FixedPointCount) is set.
+type OrderGroupV2Request struct {
+	Name             string `json:"name"`
+	ContractsLimit   int64  `json:"contracts_limit,omitempty"`
+	ContractsLimitFP string `json:"contracts_limit_fp,omitempty"`
+	Subaccount       int64  `json:"subaccount,omitempty"`
+	ExchangeIndex    int64  `json:"exchange_index,omitempty"`
+}
+
+// OrderGroupV2Response is the 201 create-group reply.
+type OrderGroupV2Response struct {
+	OrderGroupID  string `json:"order_group_id"`
+	Subaccount    int64  `json:"subaccount"`
+	ExchangeIndex int64  `json:"exchange_index"`
+}
+
+// ExitTriggerV2 nests the native TP/SL (CreateOrderWithExitTrigger).
+type ExitTriggerV2 struct {
+	TakeProfitPrice string `json:"take_profit_price,omitempty"`
+	StopLossPrice   string `json:"stop_loss_price,omitempty"`
+	Slippage        string `json:"slippage,omitempty"`
+}
+
+// AmendOrderV2Request mirrors POST .../events/orders/{order_id}/amend.
+type AmendOrderV2Request struct {
+	Ticker               string `json:"ticker"`
+	Side                 string `json:"side"` // "bid"|"ask"
+	Count                string `json:"count"`
+	Price                string `json:"price,omitempty"`
+	ClientOrderID        string `json:"client_order_id,omitempty"`
+	UpdatedClientOrderID string `json:"updated_client_order_id,omitempty"`
+	ExpirationTime       string `json:"expiration_time,omitempty"`
+	ExchangeIndex        int64  `json:"exchange_index,omitempty"`
+}
+
+// DecreaseOrderV2Request mirrors POST .../events/orders/{order_id}/decrease.
+type DecreaseOrderV2Request struct {
+	ReduceBy      string `json:"reduce_by,omitempty"`
+	ReduceTo      string `json:"reduce_to,omitempty"`
+	ExchangeIndex int64  `json:"exchange_index,omitempty"`
+	MarketTicker  string `json:"market_ticker,omitempty"`
+}
+
+// CancelOrderV2Params are the DELETE query parameters.
+type CancelOrderV2Params struct {
+	ExchangeIndex int64
+	MarketTicker  string
+	Subaccount    int64
+}
+
+// CreateOrderV2Response is the 201 write reply: TOP-LEVEL fields only. No
+// `status`, `count_fp`, or `yes_price_dollars` exist on the V2 write wire.
+type CreateOrderV2Response struct {
+	OrderID          string `json:"order_id"`
+	ClientOrderID    string `json:"client_order_id"`
+	FillCount        string `json:"fill_count"`         // FixedPointCount
+	RemainingCount   string `json:"remaining_count"`    // FixedPointCount
+	AverageFillPrice string `json:"average_fill_price"` // FixedPointDollars
+	AverageFeePaid   string `json:"average_fee_paid"`   // FixedPointDollars
+	TSMS             int64  `json:"ts_ms"`
+}
+
+// CancelOrderV2Response is the DELETE reply.
+type CancelOrderV2Response struct {
+	OrderID       string `json:"order_id"`
+	ClientOrderID string `json:"client_order_id"`
+	ReducedBy     string `json:"reduced_by"` // FixedPointCount
+	TSMS          int64  `json:"ts_ms"`
+}
+
+// AmendOrderV2Response / DecreaseOrderV2Response reuse the cancel shape
+// (order_id + client_order_id + reduced_by + ts_ms).
+type AmendOrderV2Response = CancelOrderV2Response
+type DecreaseOrderV2Response = CancelOrderV2Response
+
+// OrderResult is the typed outcome the gateway consumes. FillCount/
+// RemainingCount come from the V2 write response (or the read shapes on the
+// reconcile path); Status/BookSide/OutcomeSide/YesPrice are only populated on
+// GET reads of /portfolio/orders.
+type OrderResult struct {
+	OrderID          string
+	ClientOrderID    string
+	Side             string // echoed bid/ask from writes; outcome side on reads
+	FillCount        float64
+	RemainingCount   float64
+	InitialCount     float64
+	AverageFillPrice float64
+	AverageFeePaid   float64
+	Status           string  // reads only: resting|executed|canceled|...
+	BookSide         string  // reads only: bid|ask
+	OutcomeSide      string  // reads only: yes|no
+	YesPrice         float64 // reads only: yes_price_dollars
+	ExchangeIndex    int64
+	ReducedBy        float64
+	TSMS             int64
+	Raw              json.RawMessage
+}
+
+// Filled reports any filled quantity (V2 201 derived state).
+func (r OrderResult) Filled() bool { return r.FillCount > 0 }
+
+// Resting reports a still-open remainder after the write.
+func (r OrderResult) Resting() bool { return r.RemainingCount > 0 }
+
+// Executed reports the order fully consumed (filled with zero remaining).
+func (r OrderResult) Executed() bool { return r.FillCount > 0 && r.RemainingCount == 0 }
+
+// PlaceOrder POSTs CreateOrderV2. The client_order_id field on the response is
+// exactly-once; V2 writes echo it back.
+func (c *Client) PlaceOrder(ctx context.Context, req CreateOrderV2Request) (OrderResult, error) {
+	if err := req.Validate(); err != nil {
+		return OrderResult{}, err
+	}
+	body, err := c.do(ctx, http.MethodPost, V2EventsOrdersPath, "", req)
+	if err != nil {
+		return OrderResult{}, err
+	}
+	var v2 CreateOrderV2Response
+	if err := json.Unmarshal(body, &v2); err != nil {
+		return OrderResult{}, fmt.Errorf("decode create-order response: %w", err)
+	}
+	return orderResultFromV2(v2, body), nil
+}
+
+// CancelOrder DELETEs .../events/orders/{order_id} with the shard + market
+// query params.
+func (c *Client) CancelOrder(ctx context.Context, orderID string, p CancelOrderV2Params) (CancelOrderV2Response, error) {
+	params := url.Values{}
+	if p.ExchangeIndex > 0 {
+		params.Set("exchange_index", fmt.Sprintf("%d", p.ExchangeIndex))
+	}
+	if p.MarketTicker != "" {
+		params.Set("market_ticker", p.MarketTicker)
+	}
+	if p.Subaccount != 0 {
+		params.Set("subaccount", fmt.Sprintf("%d", p.Subaccount))
+	}
+	body, err := c.do(ctx, http.MethodDelete, V2EventsOrdersPath, orderID, nil, params)
+	if err != nil {
+		return CancelOrderV2Response{}, err
+	}
+	var r CancelOrderV2Response
+	if err := json.Unmarshal(body, &r); err != nil {
+		return r, fmt.Errorf("decode cancel response: %w", err)
+	}
+	return r, nil
+}
+
+// AmendOrder POSTs .../events/orders/{order_id}/amend (replaces the legacy PUT).
+func (c *Client) AmendOrder(ctx context.Context, orderID string, req AmendOrderV2Request) (AmendOrderV2Response, error) {
+	body, err := c.do(ctx, http.MethodPost, V2EventsOrdersPath+"/"+url.PathEscape(orderID)+"/amend", "", req)
+	if err != nil {
+		return AmendOrderV2Response{}, err
+	}
+	var r AmendOrderV2Response
+	if err := json.Unmarshal(body, &r); err != nil {
+		return r, fmt.Errorf("decode amend response: %w", err)
+	}
+	return r, nil
+}
+
+// DecreaseOrder POSTs .../events/orders/{order_id}/decrease.
+func (c *Client) DecreaseOrder(ctx context.Context, orderID string, req DecreaseOrderV2Request) (DecreaseOrderV2Response, error) {
+	body, err := c.do(ctx, http.MethodPost, V2EventsOrdersPath+"/"+url.PathEscape(orderID)+"/decrease", "", req)
+	if err != nil {
+		return DecreaseOrderV2Response{}, err
+	}
+	var r DecreaseOrderV2Response
+	if err := json.Unmarshal(body, &r); err != nil {
+		return r, fmt.Errorf("decode decrease response: %w", err)
+	}
+	return r, nil
+}
+
+// CreateOrderGroup POSTs /trade-api/v2/portfolio/order_groups/create — the
+// rolling matched-contract backstop (API-OPP #1).
+func (c *Client) CreateOrderGroup(ctx context.Context, req OrderGroupV2Request) (OrderGroupV2Response, error) {
+	body, err := c.do(ctx, http.MethodPost, V2OrderGroupsPath, "", req)
+	if err != nil {
+		return OrderGroupV2Response{}, err
+	}
+	var r OrderGroupV2Response
+	if err := json.Unmarshal(body, &r); err != nil {
+		return r, fmt.Errorf("decode order-group response: %w", err)
+	}
+	return r, nil
+}
+
+// PlaceWithExitTrigger POSTs CreateOrderWithExitTrigger: the order request
+// embedded with a nested exit_trigger (native TP/SL — API-OPP #1).
+type createWithExitTriggerBody struct {
+	CreateOrderV2Request
+	ExitTrigger ExitTriggerV2 `json:"exit_trigger"`
+}
+
+// PlaceWithExitTrigger places an order with a native exchange TP/SL trigger.
+func (c *Client) PlaceWithExitTrigger(ctx context.Context, req CreateOrderV2Request, trig ExitTriggerV2) (OrderResult, error) {
+	if err := req.Validate(); err != nil {
+		return OrderResult{}, err
+	}
+	body, err := c.do(ctx, http.MethodPost, V2EventsOrdersPath+"/with_exit_trigger", "", createWithExitTriggerBody{
+		CreateOrderV2Request: req, ExitTrigger: trig,
+	})
+	if err != nil {
+		return OrderResult{}, err
+	}
+	var v2 CreateOrderV2Response
+	if err := json.Unmarshal(body, &v2); err != nil {
+		return OrderResult{}, fmt.Errorf("decode exit-trigger response: %w", err)
+	}
+	return orderResultFromV2(v2, body), nil
+}
+
+// orderResultFromV2 maps the 201 write reply into the shared result.
+func orderResultFromV2(v2 CreateOrderV2Response, raw []byte) OrderResult {
+	return OrderResult{
+		OrderID: v2.OrderID, ClientOrderID: v2.ClientOrderID,
+		FillCount:        parseFPSafe(v2.FillCount),
+		RemainingCount:   parseFPSafe(v2.RemainingCount),
+		AverageFillPrice: parseFPSafe(v2.AverageFillPrice),
+		AverageFeePaid:   parseFPSafe(v2.AverageFeePaid),
+		TSMS:             v2.TSMS,
+		Raw:              append(json.RawMessage(nil), raw...),
+	}
+}
+
+// orderRow is the /portfolio/orders list/get row (read shape).
+type orderRow struct {
+	OrderID          string `json:"order_id"`
+	ClientOrderID    string `json:"client_order_id"`
+	Ticker           string `json:"ticker"`
+	Side             string `json:"side"`
+	Status           string `json:"status"`
+	BookSide         string `json:"book_side"`
+	OutcomeSide      string `json:"outcome_side"`
+	InitialCountFP   string `json:"initial_count_fp"`
+	FillCountFP      string `json:"fill_count_fp"`
+	RemainingCountFP string `json:"remaining_count_fp"`
+	YesPriceDollars  string `json:"yes_price_dollars"`
+	NoPriceDollars   string `json:"no_price_dollars,omitempty"`
+}
+
+func orderRowToResult(r orderRow) OrderResult {
+	return OrderResult{
+		OrderID: r.OrderID, ClientOrderID: r.ClientOrderID, Side: r.Side,
+		Status: r.Status, BookSide: r.BookSide, OutcomeSide: r.OutcomeSide,
+		InitialCount:   parseFPSafe(r.InitialCountFP),
+		FillCount:      parseFPSafe(r.FillCountFP),
+		RemainingCount: parseFPSafe(r.RemainingCountFP),
+		YesPrice:       parseFPSafe(r.YesPriceDollars),
+	}
+}
+
+// ReconcileOrder resolves a KNOWN order UUID via
+// GET /portfolio/orders/{order_id} — used only when the server actually
+// returned an order_id (§12.5).
+func (c *Client) ReconcileOrder(ctx context.Context, orderID string) (OrderResult, error) {
+	body, _, err := c.get(ctx, P0, v2OrdersListPath+"/"+url.PathEscape(orderID), nil)
+	if err != nil {
+		return OrderResult{}, err
+	}
+	// The single-order GET may wrap the row in {"order": {...}}.
+	var row orderRow
+	if err := json.Unmarshal(body, &row); err != nil || row.OrderID == "" {
+		var wrapped struct {
+			Order orderRow `json:"order"`
+		}
+		if err := json.Unmarshal(body, &wrapped); err != nil || wrapped.Order.OrderID == "" {
+			return OrderResult{}, fmt.Errorf("decode order %s: %w", orderID, err)
+		}
+		row = wrapped.Order
+	}
+	res := orderRowToResult(row)
+	res.Raw = append(json.RawMessage(nil), body...)
+	return res, nil
+}
+
+// ReconcileByClientOrderID is the §12.5 outcome-unknown protocol when the
+// server order_id was NOT received (connection dropped before the 201 body):
+// GET /portfolio/orders?ticker=<ticker> (paginating the cursor), match
+// order.client_order_id, and return the landed order. NEVER GET
+// /portfolio/orders/{client_order_id} — the list endpoint is authoritative.
+func (c *Client) ReconcileByClientOrderID(ctx context.Context, ticker, clientOrderID string) (OrderResult, error) {
+	cursor := ""
+	for {
+		params := url.Values{"limit": {"200"}}
+		if ticker != "" {
+			params.Set("ticker", ticker)
+		}
+		if cursor != "" {
+			params.Set("cursor", cursor)
+		}
+		body, err := c.AuthedGetClass(ctx, P0, v2OrdersListPath, params)
+		if err != nil {
+			return OrderResult{}, err
+		}
+		var page struct {
+			Orders []orderRow `json:"orders"`
+			Cursor string     `json:"cursor"`
+		}
+		if err := json.Unmarshal(body, &page); err != nil {
+			return OrderResult{}, fmt.Errorf("decode orders list: %w", err)
+		}
+		for _, o := range page.Orders {
+			if o.ClientOrderID == clientOrderID {
+				res := orderRowToResult(o)
+				res.Raw = append(json.RawMessage(nil), body...)
+				return res, nil
+			}
+		}
+		if page.Cursor == "" || len(page.Orders) == 0 {
+			break
+		}
+		cursor = page.Cursor
+	}
+	return OrderResult{}, fmt.Errorf("order %s not found on %s (ticker %s)", clientOrderID, v2OrdersListPath, ticker)
+}
 
 // ---------------------------------------------------------------------------
 // signed write core
@@ -307,3 +502,6 @@ func (c *Client) do(ctx context.Context, method, path, id string, payload any, p
 	}
 	return out, nil
 }
+
+// parseFPSafe mirrors fpSigned (fixed-point string -> float64).
+func parseFPSafe(s string) float64 { return fpSigned(s) }

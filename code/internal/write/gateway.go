@@ -5,14 +5,21 @@
 // KILL_SWITCH before every dispatch (halt entries / cancel non-exit intents /
 // risk-reducing exits pass), simulates paper/dry-run fills when not armed, and
 // drives lifecycle exits exclusively through pipeline.DecideExit (E1–E5).
+//
+// M4-HOTFIX-1: V2 semantics (M4-AUD-01/02) — writes go to the
+// /portfolio/events/orders family; fill size is the SIGNED direction (±1) of
+// the intent, never the decision size (no size^2); immediate partial fills are
+// deduplicated against later WS fill events (trade_id / cumulative order
+// offset); a signed write whose outcome is unknown is NEVER blind-retried —
+// reconciled by client_order_id (§12.5) and converged exactly once.
 package write
 
 import (
 	"context"
 	"errors"
 	"fmt"
-	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -47,13 +54,13 @@ type Options struct {
 
 // Result is the single-writer outcome of one dispatch.
 type Result struct {
-	Simulated     bool   // paper fill applied (I8), nothing hit the exchange
-	OrderID       string // "" when simulated
+	Simulated     bool // paper fill applied (I8), nothing hit the exchange
+	OrderID       string
 	ExchangeIndex int64
 	Status        string
 	FillPrice     float64
-	FillCount     float64
-	Blocked       bool // pre-dispatch gate refused the intent
+	FillCount     float64 // SIGNED: + for entry fills, - for exit fills
+	Blocked       bool
 	BlockReason   string
 }
 
@@ -69,6 +76,11 @@ type Gateway struct {
 	dirs   []string
 	prefix string
 	serial atomic.Int64 // per-boot client_order_id serial (unique per run)
+
+	fillMu        sync.Mutex
+	filledByOrder map[string]float64 // order_id -> cumulative contracts recorded (dedup)
+	orderInitial  map[string]float64 // order_id -> intended total (fill+remaining)
+	tradeSeen     map[string]bool    // WS trade ids already applied (bounded)
 }
 
 // NewGateway wires the single write boundary. dirs are the KILL_SWITCH search
@@ -77,6 +89,8 @@ func NewGateway(o Options) *Gateway {
 	g := &Gateway{
 		bus: o.Bus, ledger: o.Ledger, cl: o.Client, opts: o.Pipeline,
 		dirs: o.KillDirs, prefix: o.OrderIDPrefix,
+		filledByOrder: map[string]float64{}, orderInitial: map[string]float64{},
+		tradeSeen: map[string]bool{},
 	}
 	g.armed.Store(o.Armed)
 	g.sim.Store(o.Simulate)
@@ -114,6 +128,8 @@ func (g *Gateway) preflight(ctx context.Context, m domain.Market, corr string) (
 		if st.RiskLocked {
 			return Result{Blocked: true, BlockReason: "risk_locked"}, ErrRiskLocked
 		}
+		// I4 (M4-AUD-03): the hourly budget is charged EXCLUSIVELY here —
+		// fills (paper or live) never increment HourlyOrdersUsed.
 		if !g.ledger.CommitPlacement(st.Now) {
 			return Result{Blocked: true, BlockReason: "hourly_budget"}, ErrBudget
 		}
@@ -122,14 +138,14 @@ func (g *Gateway) preflight(ctx context.Context, m domain.Market, corr string) (
 }
 
 // paperFill simulates a fill (I8): the ledger is the single writer, the bus
-// observes a synthetic fill, and NOTHING touches the exchange.
+// observes a synthetic fill, and NOTHING touches the exchange. budgetOK=false
+// (the placement was already metered by CommitPlacement — M4-AUD-03).
 func (g *Gateway) paperFill(m domain.Market, price, size float64, corr, passFP string) Result {
-	// Rolls hourly budget for the paper placement too (same metering as live).
 	if g.ledger != nil {
-		g.ledger.RecordFill(m, price, size, corr, passFP, time.Now().UTC(), true)
+		g.ledger.RecordFill(m, price, size, corr, passFP, time.Now().UTC(), false)
 	}
 	g.emit("write", domain.EvFill, m.Ticker, corr, domain.FillPayload{
-		TradeID: "sim_" + g.newOrderID(), OrderID: "", Price: price, Count: size,
+		TradeID: "sim_" + g.newOrderID(), Price: price, Count: size,
 	})
 	return Result{Simulated: true, FillPrice: price, FillCount: size, Status: "simulated_fill"}
 }
@@ -148,35 +164,28 @@ func (g *Gateway) DispatchEntry(ctx context.Context, m domain.Market, b domain.B
 	}
 	if g.sim.Load() || g.cl == nil {
 		// Paper/dry-run interception (I8) — also the no-wire fallback.
-		return g.paperFill(m, d.MaxPrice, d.Size, corr, sig.ContextFingerprint), nil
+		return g.paperFill(m, effEntryPrice(b, d), d.Size, corr, sig.ResearchPassID), nil
 	}
 	// Live dispatch: exactly-once client_order_id (stable across §12.5 retries).
 	oid := g.newOrderID()
-	side := d.Side
-	if side == "" {
-		if d.Action == "SELL" {
-			side = "no"
-		} else {
-			side = "yes"
-		}
+	req := exchange.CreateOrderV2Request{
+		Ticker: m.Ticker, Side: exchange.SideBid, Count: fmt.Sprintf("%.2f", d.Size),
+		Price:                   fmt.Sprintf("%.4f", effEntryPrice(b, d)),
+		TimeInForce:             exchange.TIFGoodTillCanceled,
+		SelfTradePreventionType: exchange.STPTakerAtCross,
+		ClientOrderID:           oid,
+		CancelOrderOnPause:      true,
 	}
-	priceStr := d.MaxPrice
-	if priceStr == 0 {
-		priceStr = b.YesAsk // marketable at the ask
-	}
-	req := exchange.PlaceOrderRequest{
-		Ticker: m.Ticker, ClientOrderID: oid,
-		Side: side, Action: "buy", CountFP: fmt.Sprintf("%.2f", d.Size),
-		Type: "limit", YesPriceDollars: fmt.Sprintf("%.4f", priceStr),
-		CancelOrderOnPause: true,
+	if d.Action == "SELL" {
+		req.Side = exchange.SideAsk
 	}
 	res, err := g.cl.PlaceOrder(ctx, req)
 	if err != nil {
-		// §12.5 outcome-unknown: NEVER blind-retry a signed write — reconcile.
-		conv := g.reconcileAfterAmbiguity(ctx, oid, err)
-		return conv, err
+		// §12.5 (M4-AUD-02): NEVER blind-retry a signed write — reconcile the
+		// intent by client_order_id and converge what actually landed.
+		return g.reconcileAfterAmbiguity(ctx, m, oid, corr, sig.ResearchPassID, +1, effEntryPrice(b, d), err)
 	}
-	return g.applyOrderResult(m, res, corr, sig.ContextFingerprint, d.Size, priceStr)
+	return g.applyOrderResult(m, res, corr, sig.ResearchPassID, +1, effEntryPrice(b, d)), nil
 }
 
 // DispatchExit drives a lifecycle exit EXCLUSIVELY through pipeline.DecideExit
@@ -198,6 +207,7 @@ func (g *Gateway) DispatchExit(ctx context.Context, m domain.Market, pos domain.
 	}
 	if g.sim.Load() || g.cl == nil {
 		// Paper exit: reduce the ledger by the exit size (risk-reducing).
+		// budgetOK=false — exits never meter the I4 placement budget.
 		if g.ledger != nil {
 			g.ledger.RecordFill(m, ed.Price, -ed.Size, corr, "", time.Now().UTC(), false)
 		}
@@ -206,102 +216,184 @@ func (g *Gateway) DispatchExit(ctx context.Context, m domain.Market, pos domain.
 		})
 		return Result{Simulated: true, FillPrice: ed.Price, FillCount: -ed.Size, Status: "simulated_exit"}, nil
 	}
-	// Live exit: cancel any resting intent for this ticker, then sell the exit
-	// size at the decided price (LIMIT) or marketable (MARKET). Order groups:
-	// cancel_order_on_pause protects the resting sell across maintenance.
+	// Live exit: sell the exit size at the decided price (LIMIT) via the V2
+	// family — side "ask" sells YES; cancel_order_on_pause protects the
+	// resting sell across maintenance.
 	oid := g.newOrderID()
-	priceStr := fmt.Sprintf("%.4f", ed.Price)
-	action := "sell"
-	if ed.Price <= 0 {
-		action = "sell" // marketable
-		priceStr = ""
+	reqV2 := exchange.CreateOrderV2Request{
+		Ticker: m.Ticker, Side: exchange.SideAsk, Count: fmt.Sprintf("%.2f", ed.Size),
+		Price:                   fmt.Sprintf("%.4f", ed.Price),
+		TimeInForce:             exchange.TIFImmediateOrCancel,
+		SelfTradePreventionType: exchange.STPMaker,
+		ClientOrderID:           oid,
+		CancelOrderOnPause:      true,
 	}
-	res, err := g.cl.PlaceOrder(ctx, exchange.PlaceOrderRequest{
-		Ticker: m.Ticker, ClientOrderID: oid, Side: "yes", Action: action,
-		CountFP: fmt.Sprintf("%.2f", ed.Size), Type: "limit",
-		YesPriceDollars: priceStr, CancelOrderOnPause: true,
-	})
+	res, err := g.cl.PlaceOrder(ctx, reqV2)
 	if err != nil {
-		conv := g.reconcileAfterAmbiguity(ctx, oid, err)
-		return conv, err
+		return g.reconcileAfterAmbiguity(ctx, m, oid, corr, "", -1, ed.Price, err)
 	}
-	return g.applyOrderResult(m, res, corr, "", -ed.Size, ed.Price)
+	return g.applyOrderResult(m, res, corr, "", -1, ed.Price), nil
 }
 
-// reconcileAfterAmbiguity is the §12.5 protocol: after a signed write returned
-// an error, resolve the true state with a GET before surfacing — the caller can
-// then converge instead of double-filling.
-func (g *Gateway) reconcileAfterAmbiguity(ctx context.Context, oid string, dispatchErr error) Result {
+// reconcileAfterAmbiguity implements §12.5 (M4-AUD-02): after a signed write
+// returned an error, resolve the intent via GET (by client_order_id through
+// the list endpoint) and — if the order LANDED — converge the ledger + audit
+// events exactly like a normal response (recording any filled quantity once).
+func (g *Gateway) reconcileAfterAmbiguity(ctx context.Context, m domain.Market,
+	clientOrderID, corr, passFP string, sign float64, price float64, dispatchErr error) (Result, error) {
 	if g.cl == nil {
-		return Result{Blocked: true, BlockReason: "dispatch_ambiguous"}
+		return Result{Blocked: true, BlockReason: "dispatch_ambiguous"}, dispatchErr
 	}
-	r, err := g.cl.ReconcileOrder(ctx, oid)
+	res, err := g.cl.ReconcileByClientOrderID(ctx, m.Ticker, clientOrderID)
 	if err != nil {
-		return Result{Blocked: true, BlockReason: "unreconciled"}
+		return Result{Blocked: true, BlockReason: "unreconciled"}, dispatchErr
 	}
-	return Result{OrderID: r.OrderID, ExchangeIndex: r.ExchangeIndex, Status: r.Status,
-		Blocked: false, BlockReason: "reconciled_after_ambiguity"}
+	landed := res.Filled() || res.Resting() || res.Executed() || res.Status == "executed"
+	if !landed {
+		return Result{Blocked: true, BlockReason: "reconciled_not_found"}, dispatchErr
+	}
+	// Converge identically to a non-ambiguous response (fills once, deduped).
+	r := g.applyOrderResult(m, res, corr, passFP, sign, price)
+	r.BlockReason = "reconciled_after_ambiguity"
+	return r, nil
+}
+
+// effEntryPrice is the marketable entry price (decision max price, else ask).
+func effEntryPrice(b domain.Book, d domain.Decision) float64 {
+	if d.MaxPrice > 0 {
+		return d.MaxPrice
+	}
+	if b.YesAsk > 0 {
+		return b.YesAsk
+	}
+	return 0.55
 }
 
 // applyOrderResult records the exchange's order outcome: resting → order.placed
-// (+ exchange_index echo); filled/executed → fill recorded to the ledger.
-func (g *Gateway) applyOrderResult(m domain.Market, res exchange.OrderResult, corr, passFP string, dir, price float64) (Result, error) {
-	o := domain.OrderEventPayload{
-		OrderID: res.OrderID, Side: res.Side, Status: res.Status,
-		Price: res.YesPrice, Count: countOf(res),
+// (+ fill count); filled → fill recorded to the ledger. sign is +1.0 for an
+// ENTRY and -1.0 for an EXIT (M4-AUD-03: NEVER the decision size — that would
+// square the fill). Immediate partial fills are deduplicated against later WS
+// fill events via cumulative per-order offsets and trade ids.
+func (g *Gateway) applyOrderResult(m domain.Market, res exchange.OrderResult, corr, passFP string, sign float64, price float64) Result {
+	g.trackOrder(res)
+	status := "resting"
+	switch {
+	case res.Executed():
+		status = "executed"
+	case res.Filled():
+		status = "partial"
+	}
+	g.emit("write", domain.EvOrderPlaced, m.Ticker, corr, domain.OrderEventPayload{
+		OrderID: res.OrderID, Side: exchangeOutcomeSide(res), Status: status,
+		Price: res.AverageFillPrice, Count: res.FillCount,
 		ExchangeIndex: res.ExchangeIndex,
+	})
+	fillPrice := res.AverageFillPrice
+	if fillPrice <= 0 {
+		fillPrice = price
 	}
-	g.emit("write", domain.EvOrderPlaced, m.Ticker, corr, o)
-	if res.Status == exchange.OrderStatusFilled || res.Status == exchange.OrderStatusExecuted {
-		// filled/executed: the fill is the unit of truth — record + emit.
-		fillCount := dir * countOf(res)
-		fillPrice := effPrice(res, price)
-		if g.ledger != nil {
-			g.ledger.RecordFill(m, fillPrice, fillCount, corr, passFP, time.Now().UTC(), false)
+	if res.Filled() {
+		g.recordFillOnce(m, res, sign, corr, passFP, fillPrice)
+	}
+	return Result{OrderID: res.OrderID, ExchangeIndex: res.ExchangeIndex,
+		Status: status, FillPrice: fillPrice, FillCount: sign * res.FillCount}
+}
+
+// trackOrder remembers the order's intended total so WS fill dedup has a cap.
+func (g *Gateway) trackOrder(res exchange.OrderResult) {
+	if res.OrderID == "" {
+		return
+	}
+	g.fillMu.Lock()
+	defer g.fillMu.Unlock()
+	if _, ok := g.orderInitial[res.OrderID]; !ok {
+		if res.InitialCount > 0 {
+			g.orderInitial[res.OrderID] = res.InitialCount
+		} else {
+			g.orderInitial[res.OrderID] = res.FillCount + res.RemainingCount
 		}
-		g.emit("write", domain.EvFill, m.Ticker, corr, domain.FillPayload{
-			TradeID: "wt_" + res.OrderID, OrderID: res.OrderID,
-			Price: fillPrice, Count: fillCount,
-			ExchangeIndex: res.ExchangeIndex,
-		})
-		return Result{OrderID: res.OrderID, ExchangeIndex: res.ExchangeIndex,
-			Status: res.Status, FillPrice: fillPrice, FillCount: fillCount}, nil
 	}
-	return Result{OrderID: res.OrderID, ExchangeIndex: res.ExchangeIndex, Status: res.Status}, nil
 }
 
-// countOf parses the fixed-point count_fp on an order result.
-func countOf(res exchange.OrderResult) float64 {
-	f, _ := strconv.ParseFloat(strings.TrimSpace(res.CountFP), 64)
-	return f
-}
-
-// effPrice prefers the exchange-confirmed yes price; falls back to the
-// decision/max price when the reply does not carry one.
-func effPrice(res exchange.OrderResult, fallback float64) float64 {
-	if res.YesPrice > 0 {
-		return res.YesPrice
+// recordFillOnce applies the fill to the ledger exactly once per order —
+// including the partial-fill case where a later WS fill event re-reports part
+// of the same size (cumulative offset dedup, M4-AUD-03).
+func (g *Gateway) recordFillOnce(m domain.Market, res exchange.OrderResult, sign float64, corr, passFP string, fillPrice float64) {
+	if res.OrderID == "" {
+		return
 	}
-	return fallback
+	g.fillMu.Lock()
+	cum := g.filledByOrder[res.OrderID]
+	delta := res.FillCount - cum
+	if delta > 0 {
+		g.filledByOrder[res.OrderID] = res.FillCount
+	}
+	g.fillMu.Unlock()
+	if delta <= 0 {
+		return // already recorded (WS replay)
+	}
+	g.ledgerFill(m, sign*delta, fillPrice, corr, passFP, "wt_"+res.OrderID, res.ExchangeIndex)
 }
 
-// OnFill is the single-writer fill intake from the WS/fill stream (boundary 4):
-// the ledger picks it up exactly once (boot reconcile + seen_settlements
-// dedup).
-func (g *Gateway) OnFill(m domain.Market, price, size float64, corr, passFP string) {
+// ledgerFill is the single-writer fill application (budgetOK=false — I4
+// placement metering lives in CommitPlacement).
+func (g *Gateway) ledgerFill(m domain.Market, size, price float64, corr, passFP, tradeID string, exchangeIndex int64) {
 	if g.ledger != nil {
-		g.ledger.RecordFill(m, price, size, corr, passFP, time.Now().UTC(), true)
+		g.ledger.RecordFill(m, price, size, corr, passFP, time.Now().UTC(), false)
 	}
-	g.emit("write", domain.EvFill, m.Ticker, corr, domain.FillPayload{Price: price, Count: size})
+	g.emit("write", domain.EvFill, m.Ticker, corr, domain.FillPayload{
+		TradeID: tradeID, OrderID: orderIDOf(tradeID), Price: price, Count: size,
+		ExchangeIndex: exchangeIndex,
+	})
+}
+
+func orderIDOf(tradeID string) string {
+	if strings.HasPrefix(tradeID, "wt_") {
+		return strings.TrimPrefix(tradeID, "wt_")
+	}
+	return ""
+}
+
+// OnFill is the single-writer fill intake from the WS/fill stream (boundary 4).
+// Fills are deduplicated against immediate partial orders (trade_id + per-order
+// cumulative offset, M4-AUD-03).
+func (g *Gateway) OnFill(m domain.Market, price, size float64, corr, passFP string, tradeID, orderID string) {
+	if size == 0 {
+		return
+	}
+	if tradeID != "" {
+		g.fillMu.Lock()
+		if g.tradeSeen[tradeID] {
+			g.fillMu.Unlock()
+			return // exact replay of a known trade
+		}
+		g.tradeSeen[tradeID] = true
+		g.fillMu.Unlock()
+	}
+	if orderID != "" {
+		g.fillMu.Lock()
+		initial := g.orderInitial[orderID]
+		cum := g.filledByOrder[orderID]
+		over := initial > 0 && cum+size > initial+1e-9
+		g.fillMu.Unlock()
+		if over && size > 0 {
+			return // already covered by the immediate partial fill
+		}
+	}
+	g.ledgerFill(m, size, price, corr, passFP, tradeID, 0)
 }
 
 // OnSettle is the single-writer settle intake: the ledger dedups via
-// seen_settlements (I7) — a replayed settle is a no-op.
-func (g *Gateway) OnSettle(ticker string, outcome float64, settleTS time.Time, entry, size float64) bool {
+// seen_settlements (I7) — a replayed settle is a no-op. M4-AUD-03: the ledger
+// now closes YES/NO/scalar settlements with signed realized loss.
+func (g *Gateway) OnSettle(m domain.Market, outcome float64, settleTS time.Time) bool {
 	if g.ledger == nil {
 		return false
 	}
-	return g.ledger.RecordSettle(ticker, outcome, settleTS, entry, size)
+	tr := domain.TickerRisk{}
+	st := g.ledger.Snapshot()
+	tr = st.PerTicker[m.Ticker]
+	return g.ledger.RecordSettle(m.Ticker, m.Series, outcome, settleTS, tr.EntryAvg, tr.Held)
 }
 
 // CheckKillSwitchNow scans the sentinel immediately (dispatch + operator use).
@@ -310,4 +402,16 @@ func (g *Gateway) CheckKillSwitchNow() bool {
 		return risk.IsKillSwitchPresent(g.dirs...)
 	}
 	return g.ledger.CheckKillSwitch(g.dirs...)
+}
+
+// exchangeOutcomeSide maps the V2 write side (bid/ask) to the outcome side for
+// event payloads ("yes" for bid buys, "no" for ask sells of YES).
+func exchangeOutcomeSide(res exchange.OrderResult) string {
+	if res.OutcomeSide != "" {
+		return res.OutcomeSide
+	}
+	if res.BookSide == "ask" || res.Side == "ask" {
+		return "no"
+	}
+	return "yes"
 }

@@ -7,6 +7,7 @@ qpu-worker/.venv/
 __pycache__/
 .pytest_cache/
 *.pyc
+*.egg-info/
 # Go
 code/bin/
 qpu-worker/k_train.npy
