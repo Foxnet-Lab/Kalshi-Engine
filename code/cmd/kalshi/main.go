@@ -140,7 +140,9 @@ func main() {
 	// timestamp order (replaying research/communicator/settle state), rebuild
 	// vector_records, then exit 0 (or continue serving when --m1).
 	if *rebuildIndex && memStore != nil {
-		emb := embed.NewEmbedder(bus, memStore, nil)
+		// nil bus: offline recovery must never re-append lines to the audit
+		// JSONL (M2BC-AUD-09) — RebuildFromAudit also sets quiet internally.
+		emb := embed.NewEmbedder(nil, memStore, nil)
 		ingested, ies := emb.RebuildFromAudit(context.Background(), *auditDir)
 		if ies != nil {
 			fmt.Fprintf(os.Stderr, "  memory: audit re-ingest: %v\n", ies)

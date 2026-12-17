@@ -129,6 +129,28 @@ func (s *Store) MarketRecordCount(kind string) (int, error) {
 	return n, err
 }
 
+// MarketRecordsChronological returns ALL rows in insertion (id ASC) order —
+// the exact replay sequence RebuildIndex feeds on a populated memory.db so a
+// fresh embedder reproduces vectors bit-for-bit (M2BC-AUD-09).
+func (s *Store) MarketRecordsChronological(ctx context.Context) ([]MarketRecordRow, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT ticker, seq, ts, kind, payload_json FROM market_records ORDER BY id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []MarketRecordRow
+	for rows.Next() {
+		var r MarketRecordRow
+		var ts string
+		if err := rows.Scan(&r.Ticker, &r.Seq, &ts, &r.Kind, &r.PayloadJSON); err != nil {
+			return nil, err
+		}
+		r.TS = parseTS(ts)
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
 // RecordFact appends a fact (I9 append-only; supersedes points at the prior
 // fact_id when correcting). The entity is resolved to its canonical id.
 func (s *Store) RecordFact(f Fact) (string, error) {

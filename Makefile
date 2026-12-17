@@ -17,12 +17,15 @@ test-go-race:
 
 # --- Offline QPU worker ---
 qpu-setup:
-	cd qpu-worker && uv venv --python 3.12 .venv
+	cd qpu-worker && uv venv --python 3.12 .venv && $(PYTHON) -m pip install -e '.[dev]'
 
 test-qpu:
 	cd qpu-worker && $(PYTHON) -m pytest -q
 
 # --- all tests (both sides) ---
+# `test` = fast gate (vet + unit tests + qpu pytest). The race-enabled Go suite
+# is intentionally separate: run `make test-go-race` for ThreadSanitizer (the
+# canonical CI run — dev sandboxes with a 39-bit VMA cannot run it, CODE-M0.md).
 test: test-go test-qpu
 
 # --- worker runs (drop an atomic artifact to artifacts/) ---

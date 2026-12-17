@@ -2,9 +2,9 @@
 
 > **You bring the conviction. The engine brings the edge: live order books, a four-plane research stack, an underwriting brain that vetoes 4,800 bad bets so you don't have to — and an off-exchange *IBM Quantum* kernel that scores settled history while the market sleeps.**
 
-Kalshi-Engine is a ground-up, paper-first autonomous trading engine for Kalshi prediction markets, built as a single **CGO-free static Go binary** plus an **isolated IBM Quantum (Qiskit) prior worker**. It streams every book over WebSocket, injects real-world context (weather indices, sports injuries, FX, econ prints, ISS passes — straight from Kalshi's own canonical feeds), routes research through a three-stage LLM ladder with per-model circuit breakers, sizes and vets each bet under a budgeted underwriter, and remembers **everything** — every trade, every claim, every settled outcome — in a WAL-backed memory plane it can replay at any point in time (I7/I9).
+Kalshi-Engine is a ground-up, paper-first autonomous trading engine for Kalshi prediction markets, built as a single **CGO-free static Go binary** plus an **isolated IBM Quantum (Qiskit) prior worker**. It streams every book over WebSocket, injects real-world context from **six canonical Kalshi `/live_data/*` endpoints** (weather index + calibrations, milestone game stats, event live data, batch, forecast percentiles — the FX/econ/injury/ISS context feeds land with the deep researcher), routes research through a three-stage LLM ladder with per-model circuit breakers (vendor providers are wiring-in-progress — publish-only today), sizes and vets each bet under a budgeted underwriter, and remembers **everything** — every trade, every claim, every settled outcome — in a WAL-backed memory plane it can replay at any point in time (I7/I9).
 
-Wait — a few more sections: it ships with a per-agent `CONSOLE`/`MEMORY`/`AGENTS` multitab TUI, a dormant operator copilot on a `0600` Unix socket, and a governor that throttles the whole pit under token choke.
+It also ships with a per-agent (`RESEARCH`/`VERIFIER`/`COMMUNICATOR`/`UNDERWRITER`/`FEEDS`/`EMBEDDER`/`COPILOT`) multitab lipgloss TUI on four tabs — **`CONSOLE`, `MEMORY`, `AGENTS`, `STATUS`** — a dormant operator copilot on a `0600` Unix socket, and a token-budget governor that throttles the whole pit under choke.
 
 ---
 
@@ -12,11 +12,12 @@ Wait — a few more sections: it ships with a per-agent `CONSOLE`/`MEMORY`/`AGEN
 
 | Plane | What it does | Status |
 |---|---|---|
-| **Read** | Book hub (seq-gapped stream, snapshot-first WS client, REST fallback sweeper), canonical `/live_data/*` feeds, QPU prior loader | ⚡ M1-M2 shipped |
+| **Read** | Book hub (seq-gapped stream, snapshot-first WS client, REST fallback sweeper), 6 canonical `/live_data/*` endpoints, QPU prior loader | ⚡ M1-M2 shipped |
 | **Decision** | Pure `Decide()` gate chain, calibration (§8), sizing, exits | 🔜 M3 — gate chain + §8.1 forward-only edge policy next |
 | **Research** | Context assembler → Researcher → Communicator → Verifier pipeline, deterministic rule solver, v2 budgeted underwriter (I4) | ⚡ M2 shipped |
 | **Memory** | Pure-Go SQLite WAL stores (append-only, trigger-enforced), entity resolution (§15.7), analog vectors, piece-of-the-past replay | ⚡ M2b shipped |
-| **Operator** | Copilot (inform / inject / two-phase directives) + multitab lipgloss TUI | ⚡ M2c shipped |
+| **Operator** | Copilot (inform / inject / two-phase directives, `0600` socket) + 4-tab multitab lipgloss TUI (`CONSOLE`/`MEMORY`/`AGENTS`/`STATUS`) | ⚡ M2c shipped |
+| **Write** | `ExecutionGateway`: single boundary for real orders under the §18.5.1 three-key gate, kill switch, graduation ladder | 🔜 M4 |
 
 > **Honesty clause, because these are *gambling* markets:** the engine is **paper-first by default** (I8). Real orders require the full §18.5 three-key arming + `--allow-real` stack — nothing touches a live account by accident, and the Write plane (M4) is not built yet. Everything below runs in dry-run.
 
@@ -56,7 +57,7 @@ Yes, actual quantum. Kalshi-Engine doesn't punt the hard part to a hype slide �
 |---|---|---|
 | **M0 boot** | Signed client, contract validation, endpoint-cost table, tier discovery, WS probe | `go run ./cmd/kalshi --no-net` boot smoke, offline-clean |
 | **M1 streaming** | Book hub (stream-seq gap detection, dirty-all repair), persistent WS client (reconnect ladder, pre-ack diff queues, terminal-error re-arm), sweeper (P2 cursor walk), governor levers | `go test -race -count=20 -cpu=1,2,4` on app/exchange — clean |
-| **M2 research** | Context assembler, canonical `/live_data/*` feeds (weather/milestone/events/batch, `explode:true` query parity), 3-stage LLM ladder with circuit breakers + cooldowns, deterministic rule parser (zero-LLM), budgeted underwriter v2 (I4, persisted, fail-open) | Live-wire fixture tests vs `Foxnet-Lab/kalshi` `specs/openapi.yaml` |
+| **M2 research** | Context assembler, 6 canonical `/live_data/*` endpoints (weather venue + calibrations, milestone game_stats, event live data, batch, forecast percentiles — `explode:true` query parity), 3-stage LLM ladder with circuit breakers + cooldowns (vendor providers upcoming — publish-only today), deterministic rule parser (zero-LLM), budgeted underwriter v2 (I4, persisted, fail-open) | Live-wire fixture tests vs `Foxnet-Lab/kalshi` `specs/openapi.yaml` |
 | **M2b memory** | Pure-Go SQLite WAL (`modernc.org/sqlite`), append-only stores enforced by triggers, §15.7 entity schema (aliases, transitive merges, supersession), 8-dim versioned vectors, analog inference + priors (I9 no-lookahead) | Verbatim audit-JSONL recovery test (I7), offline `--rebuild-index` |
 | **M2c operator** | Dormant copilot (inform/inject/two-phase directives, lazy-TTL affirms, `0600` socket, `--ask`/`--confirm`), multitab lipgloss `CONSOLE`/`MEMORY`/`AGENTS` TUI | All five §17.7 gating scenarios race-clean |
 
@@ -64,35 +65,41 @@ Yes, actual quantum. Kalshi-Engine doesn't punt the hard part to a hype slide �
 
 ---
 
-## 🎯 Where it's going (M3 → M5)
+## 🎯 Where it's going (M3 → M6)
 
 The v2.7 spec **adopted the next three normative additions** — they're locked in the spec, just not built yet (YAGNI until the gates exist):
 
 1. **§8.1 — Forward-Only Edge Policy (M3):** the edge ledger only counts trades settled **strictly after placement** (`settle_ts > placed_at`). Small-sample floors (`<5` slice / `<10` lane) refuse to emit rules; negative ROI or Brier-worse-than-entry freezes a slice with `capital_weighted_roi` surfaced in the MEMORY view. No backtest, no backfill, no priors — nothing but forward-settled reality — ever waives the floor.
-2. **§18.5.1 — Three-Key Live Arming + Kill-Switch File (M3):** real orders need `KALSHI_LIVE=true` **and** `execution.live: true` in config **and** `dry_run == false` at the single ExecutionGateway boundary — zero implicit bypasses. A `KILL_SWITCH` file in the working directory halts every new entry mid-cycle and emits a durable `system.kill_switch` audit event. Every lane graduates `paper → probation → live` on forward-only proof.
-3. **§15.8 — Falsifiable Hypothesis & Reflection Loop (M5):** every filled directional entry auto-files a `hypotheses` row (linked to its `ResearchPassID` + `ContextFingerprint`); on settle, the engine resolves it, computes `brier_delta`, and writes a terse `reflections` lesson — up to **3 prior lessons** for the same series/domain flow back into the research prompt (point-in-time, `tied_out=true` only, covered by `PromptHash`). The engine literally learns from its own misses, in front of its own model, with receipts.
+2. **§18.5.1 — Three-Key Live Arming + Kill-Switch File (the M3 `ExecutionGateway` contract, normative):** real orders need `KALSHI_LIVE=true` **and** `execution.live: true` in config **and** `dry_run == false` at the single ExecutionGateway boundary — zero implicit bypasses. A `KILL_SWITCH` file in the working directory halts every new entry mid-cycle and emits a durable `system.kill_switch` audit event. Every lane graduates `paper → probation → live` on forward-only proof.
+3. **§15.8 — Falsifiable Hypothesis & Reflection Loop (M5):** every filled directional entry auto-files a `hypotheses` row (linked to its `research_pass_id` + `context_fingerprint`); on settle, the engine appends a `hypothesis_resolutions` row, computes `brier_delta`, and writes a terse `reflections` lesson — up to **3 prior lessons** for the same series/domain flow back into the research prompt (point-in-time, `tied_out=true` only, covered by `PromptHash`). The engine literally learns from its own misses, in front of its own model, with receipts.
 
-Then M4 (Write plane / real execution under the three-key gate) unlocks the live column.
+Then **M4** (Write plane / real execution under the three-key gate) unlocks the live column, and **M6** closes the loop with the **v1 24h CSV replay gate** (`§19.1` — replay the historic 55-order/10-settlement diary through the v2 pipeline), a **48h demo soak**, and a **1-contract live canary** as the final write-path proof.
+
+Relevant reading: [`AGENTS.md`](./AGENTS.md) (engineering rules + handoff gates), [`contracts/qpu_priors.schema.json`](./contracts/qpu_priors.schema.json) (the shared quantum-artifact contract), [`docs/CODE-M0.md`](./docs/CODE-M0.md) (status), and the canonical wire specs at [`Foxnet-Lab/kalshi`](https://github.com/Foxnet-Lab/kalshi) (`specs/openapi.yaml` + `specs/asyncapi.yaml`).
 
 ---
 
 ## 🚀 Quickstart
 
 ```bash
-make test        # go vet+test (code/) AND pytest (qpu-worker/), both green
-make qpu-aer     # offline quantum-kernel priors → artifacts/qpu_priors.json
-make qpu-ibm     # same, on real IBM Quantum hardware
+make test            # fast gate: go vet+unit (code/) + qpu pytest
+make test-go-race    # race-enabled Go suite (CI's canonical run) — run separately
+make qpu-setup       # qpu-worker/.venv + dev deps (fresh clone)
+make qpu-aer         # offline quantum-kernel priors → artifacts/qpu_priors.json
+make qpu-ibm         # same, on real IBM Quantum hardware (Open Plan creds)
 ```
 
 ```bash
 cd code
-go run ./cmd/kalshi --no-net                       # offline boot smoke (dry-run)
+go run ./cmd/kalshi --no-net                       # offline boot smoke (dry-run) — no creds needed
 # paper full-stack (M1+M2) against the demo env — needs --key-id/--key-file:
 go run ./cmd/kalshi --base https://external-api.demo.kalshi.co \
   --key-id <KALSHI_ACCESS_KEY> --key-file <pem> --m1 --m2
 go run ./cmd/kalshi --ask "inform:any NFL injury news?"   # copilot, no TUI needed
 go run ./cmd/kalshi --rebuild-index                # rebuild the analog index from the audit log (I7)
-go run ./cmd/kalshi --qpu-feed artifacts/qpu_priors.json --qpu-lane-mode shadow
+# the QPU feed is a signed-REST seam — requires creds (run it from the repo
+# root paths, or add --no-net if you only want the loader to no-op):
+go run ./cmd/kalshi --qpu-feed ../artifacts/qpu_priors.json --qpu-lane-mode shadow
 ```
 
 ---

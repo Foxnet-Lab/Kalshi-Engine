@@ -31,6 +31,8 @@ type Embedder struct {
 	bus   *audit.Bus
 	store *memory.Store
 	meta  func(ticker string) (domain, category, series string) // nil = "" meta
+	quiet bool                                                  // replay mode: suppress ALL bus publishes (offline JSONL recovery
+	//            must never append new lines back into --audit-dir, M2BC-AUD-09)
 
 	mu     sync.Mutex
 	states map[string]*tickerState // per-ticker research/context cache
@@ -85,10 +87,12 @@ func (e *Embedder) OnEvent(ev domain.Event) {
 		e.persistVerbatim(ev, "settle")
 		e.labelSettle(ev)
 	case domain.EvMemoryLabel:
-		// Tie-out hook (§15.6): an external label/tie-out flips the vector flag
-		// (tied_out=false -> queryable analog, excluded from calibration seeds).
+		// Tie-out hook (§15.6): external labels (NOT exchange-settle) are
+		// PERSISTED as kind "memory.label" so a populated-db RebuildIndex can
+		// replay the tied_out state, then the vector flag is flipped.
 		if p, ok := ev.Payload.(domain.MemoryLabelPayload); ok {
 			if p.LabelSource != "exchange settle" {
+				e.persistVerbatim(ev, "memory.label")
 				_ = e.store.SetTiedOut(p.Ticker, p.TiedOut)
 			}
 		}
@@ -168,8 +172,10 @@ func (e *Embedder) labelSettle(ev domain.Event) {
 	}
 	outcome := outcomeToFloat(p.Outcome)
 	e.store.SetSettleLabel(ev.Ticker, outcome, ev.TS, "exchange settle", true)
-	// Memory-label event for the MEMORY tab + downstream calibration.
-	if e.bus != nil {
+	// Memory-label event for the MEMORY tab + downstream calibration — but
+	// NEVER during offline replay (quiet): recovery must not re-append lines
+	// to the audit JSONL (M2BC-AUD-09).
+	if e.bus != nil && !e.quiet {
 		_ = e.bus.Publish(domain.Event{V: 1, Type: domain.EvMemoryLabel, Agent: "embedder",
 			Ticker:  ev.Ticker,
 			Payload: domain.MemoryLabelPayload{Ticker: ev.Ticker, Outcome: outcome, LabelSource: "exchange settle", TiedOut: true}})
@@ -191,69 +197,80 @@ func outcomeToFloat(o string) float64 {
 }
 
 // RebuildIndex re-derives vector_records from the append-only market_records
-// (derived stores are rebuildable — I7): re-embed from book rows (using the
-// research/context cache when RebuildFromAudit replayed one), re-apply settle
-// labels from settle rows, and drop the old derived vectors.
+// (derived stores are rebuildable — I7). It REPLAYS the whole log
+// chronologically (id ASC) — research.read / communicator.estimate rebuild the
+// per-ticker research cache, settle stamps labels, memory.label re-applies
+// tie-outs, and book rows embed with the replayed cache — so a BRAND-NEW
+// Embedder calling RebuildIndex on an already-populated memory.db reproduces
+// vec[0..7] + tied_out bit-for-bit with NO RebuildFromAudit (M2BC-AUD-09).
 func (e *Embedder) RebuildIndex(ctx context.Context) error {
 	if err := e.store.ClearVectors(); err != nil {
 		return err
 	}
-	books, err := e.store.MarketRecordsByKind(ctx, "book")
+	e.mu.Lock()
+	e.states = map[string]*tickerState{} // start from a clean cache
+	e.mu.Unlock()
+	e.quiet = true
+	defer func() { e.quiet = false }()
+
+	rows, err := e.store.MarketRecordsChronological(ctx)
 	if err != nil {
 		return err
 	}
-	for _, r := range books {
+	for _, r := range rows {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		var ev domain.Event
 		if err := json.Unmarshal([]byte(r.PayloadJSON), &ev); err != nil {
 			continue
 		}
-		// The stored Payload decodes as a map — re-decode into the typed payload
-		// via a JSON round trip (the log is the only input, I7).
-		raw, _ := json.Marshal(ev.Payload)
-		var p domain.BookRecordPayload
-		if err := json.Unmarshal(raw, &p); err != nil {
-			continue
-		}
-		dm, cat, series := "", "", ""
-		if e.meta != nil {
-			dm, cat, series = e.meta(r.Ticker)
-		}
-		// Rebuild WITH the replayed research/context cache (deterministic when
-		// RebuildFromAudit replayed events in timestamp order — M2BC-AUD-04).
-		e.mu.Lock()
-		st := e.states[r.Ticker]
-		e.mu.Unlock()
-		in := VectorInput{
-			Domain: dm, Category: cat, Series: series,
-			Book: domain.Book{YesBid: p.YesBid, YesAsk: p.YesAsk, YesSize: p.Depth, NoSize: p.Depth},
-		}
-		if st != nil {
-			in.Fingerprint, in.PRaw, in.Conf, in.HasResearch = st.fp, st.pRaw, st.conf, st.hasResearch
-		}
-		vec := EncodeVector(in, VectorVersion)
-		if err := e.store.UpsertVector(memory.LabeledVector{
-			Ticker: r.Ticker, VectorVersion: VectorVersion, Vec: vec,
-			Domain: dm, Category: cat, Series: series,
-		}); err != nil {
-			return err
-		}
-	}
-	settles, err := e.store.MarketRecordsByKind(ctx, "settle")
-	if err != nil {
-		return err
-	}
-	for _, r := range settles {
-		var ev domain.Event
-		if err := json.Unmarshal([]byte(r.PayloadJSON), &ev); err != nil {
-			continue
-		}
-		raw, _ := json.Marshal(ev.Payload)
-		var p domain.SettlePayload
-		if err := json.Unmarshal(raw, &p); err != nil {
-			continue
-		}
-		if _, err := e.store.SetSettleLabel(r.Ticker, outcomeToFloat(p.Outcome), r.TS, "exchange settle", true); err != nil {
-			return err
+		decodeTypedPayload(&ev)
+		switch r.Kind {
+		case "book":
+			if p, ok := ev.Payload.(domain.BookRecordPayload); ok {
+				e.mu.Lock()
+				st := e.states[r.Ticker]
+				e.mu.Unlock()
+				dm, cat, series := "", "", ""
+				if e.meta != nil {
+					dm, cat, series = e.meta(r.Ticker)
+				}
+				in := VectorInput{
+					Domain: dm, Category: cat, Series: series,
+					Book: domain.Book{YesBid: p.YesBid, YesAsk: p.YesAsk, YesSize: p.Depth, NoSize: p.Depth},
+				}
+				if st != nil {
+					in.Fingerprint, in.PRaw, in.Conf, in.HasResearch = st.fp, st.pRaw, st.conf, st.hasResearch
+				}
+				vec := EncodeVector(in, VectorVersion)
+				if err := e.store.UpsertVector(memory.LabeledVector{
+					Ticker: r.Ticker, VectorVersion: VectorVersion, Vec: vec,
+					Domain: dm, Category: cat, Series: series,
+				}); err != nil {
+					return err
+				}
+			}
+		case "research.read":
+			if p, ok := ev.Payload.(domain.ResearchReadPayload); ok {
+				e.cacheResearch(r.Ticker, p.PRaw, 0, p.ContextFingerprint)
+			}
+		case "communicator.estimate":
+			if p, ok := ev.Payload.(domain.CommunicatorEstimatePayload); ok {
+				e.cacheResearch(r.Ticker, p.Probability, p.Confidence, e.stateFP(r.Ticker))
+			}
+		case "settle":
+			if p, ok := ev.Payload.(domain.SettlePayload); ok {
+				if _, err := e.store.SetSettleLabel(r.Ticker, outcomeToFloat(p.Outcome), r.TS, "exchange settle", true); err != nil {
+					return err
+				}
+			}
+		case "memory.label":
+			if p, ok := ev.Payload.(domain.MemoryLabelPayload); ok {
+				if err := e.store.SetTiedOut(r.Ticker, p.TiedOut); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	return nil
@@ -338,6 +355,8 @@ func (e *Embedder) RebuildFromAudit(ctx context.Context, auditDir string) (int, 
 		}
 	}
 	sort.SliceStable(events, func(i, j int) bool { return events[i].TS.Before(events[j].TS) })
+	e.quiet = true // suppress ALL bus publishes during recovery (M2BC-AUD-09)
+	defer func() { e.quiet = false }()
 	kept := 0
 	for _, ev := range events {
 		if ctx.Err() != nil {

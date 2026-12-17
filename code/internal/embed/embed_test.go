@@ -388,8 +388,13 @@ func TestRebuildFidelityAndTiedOut(t *testing.T) {
 		t.Fatalf("market_records grew %d -> %d after idempotent re-ingest", countBefore, countAfter)
 	}
 
-	// SetTiedOut(tk, false) + UpsertVector: flag only, NEVER a 0.0 label.
-	_ = sReb.SetTiedOut("KXA", false)
+	// SetTiedOut(tk, false) via the embedder (persists kind "memory.label" so a
+	// populated-db RebuildIndex can replay it) — flag only, NEVER a 0.0 label.
+	embReb.OnEvent(domain.Event{V: 1, Type: domain.EvMemoryLabel, Ticker: "KXA",
+		Payload: domain.MemoryLabelPayload{Ticker: "KXA", LabelSource: "tieout.verify", TiedOut: false}})
+	if found, _ := sReb.MarketRecordCount("memory.label"); found != 1 {
+		t.Fatalf("external memory.label not persisted (M2BC-AUD-09): count=%d", found)
+	}
 	_ = sReb.UpsertVector(memory.LabeledVector{Ticker: "KXA", VectorVersion: "1.0", Vec: rebuilt.Vec, TiedOut: true})
 	got, _ := sReb.Vector("KXA")
 	if got.TiedOut {
@@ -405,5 +410,27 @@ func TestRebuildFidelityAndTiedOut(t *testing.T) {
 	fresh, _ := sReb.Vector("KXFRESH")
 	if fresh.Label != nil {
 		t.Fatalf("SetTiedOut fabricated a label on an unsettled market: %v (M2BC-AUD-08)", *fresh.Label)
+	}
+
+	// A SECOND, brand-new Embedder (nil bus) on the ALREADY-POPULATED db:
+	// RebuildFromAudit ingests 0 rows, RebuildIndex replays the log
+	// chronologically and reproduces vec[0..7] + tied_out bit-for-bit
+	// (M2BC-AUD-09) — no RebuildFromAudit needed.
+	emb2 := NewEmbedder(nil, sReb, nil)
+	if n, err := emb2.RebuildFromAudit(context.Background(), auditDir); err != nil || n != 0 {
+		t.Fatalf("fresh embedder re-ingest = %d err=%v, want 0 (populated db guard)", n, err)
+	}
+	if err := emb2.RebuildIndex(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	again, _ := sReb.Vector("KXA")
+	if !reflect.DeepEqual(liveBeforeSettle, again.Vec) {
+		t.Fatalf("populated-db rebuild vec != live vec (M2BC-AUD-09):\n live=%v\n rebl=%v", liveBeforeSettle, again.Vec)
+	}
+	if again.TiedOut {
+		t.Fatal("tied_out=false must survive a populated-db RebuildIndex (M2BC-AUD-09)")
+	}
+	if again.Label == nil || *again.Label != 1 || again.LabelSource != "exchange settle" {
+		t.Fatalf("populated-db rebuild label = %v src=%q, want 1 / exchange settle", again.Label, again.LabelSource)
 	}
 }
