@@ -34,12 +34,16 @@ import (
 	"kalshi-v2/internal/memory"
 	"kalshi-v2/internal/pipeline"
 	"kalshi-v2/internal/read"
+	"kalshi-v2/internal/replay"
 	"kalshi-v2/internal/research"
 	"kalshi-v2/internal/risk"
 	"kalshi-v2/internal/tui"
 )
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "replay" {
+		os.Exit(replay.RunCLI(os.Args[2:], os.Stdout, os.Stderr))
+	}
 	var (
 		base            = flag.String("base", "https://external-api.demo.kalshi.co", "REST base — scheme+host only, empty path (§12.1/§18.3); the client owns the /trade-api/v2 prefix")
 		keyID           = flag.String("key-id", os.Getenv("KALSHI_KEY_ID"), "API key id (KALSHI-ACCESS-KEY)")
@@ -490,6 +494,16 @@ func main() {
 		// M4 write plane: wire the 6 M3 single-writer boundaries into ONE
 		// ExecutionGateway + the risk ledger (BUILDER-A-SPEC §3). Requires a
 		// writable ledger; without one the plane stays offline (read-only).
+		edgePolicy := calib.NewPolicy(calib.Config{
+			MinSliceN:       5,
+			MinLaneN:        10,
+			MinCalibrationN: *minCalibN,
+			ECEFreeze:       *eceFreeze,
+			BrierFreeze:     *brierFreeze,
+		})
+		if memStore != nil {
+			edgePolicy.SetPriorSource(memStore)
+		}
 		var m4 *app.M4Runtime
 		if ledger != nil {
 			// M4-AUD-04 (§5.1): MarketOf/BookOf drive the signal loop's
@@ -508,7 +522,7 @@ func main() {
 				Memory:        memStore,
 				ResearchPl:    researchPl,
 				Pipeline:      pipOpts,
-				Edge:          calib.NewEdgePolicy(5, 10),
+				Edge:          edgePolicy,
 				Armed:         risk.Armed(os.Getenv("KALSHI_LIVE") == "true", cfg.ExecutionLive, *dryRun, *allowReal),
 				Simulate:      !risk.Armed(os.Getenv("KALSHI_LIVE") == "true", cfg.ExecutionLive, *dryRun, *allowReal),
 				KillDirs:      []string{cwdForKillSwitch()},
@@ -559,6 +573,9 @@ func main() {
 				// Bind the hub so the M4 signal loop can read live books
 				// (atomic — read by the signalLoop goroutine).
 				hubPtr.Store(rt.Hub)
+				if rt.View != nil {
+					rt.View.AttachTelemetry(rt.Console, edgePolicy)
+				}
 				fmt.Printf("  m1: book hub + ws (%s) + sweeper online (hot=%d)\n",
 					mws, rt.Hub.Stats().Hot)
 			}
@@ -598,6 +615,9 @@ func main() {
 								}
 							}
 							m4.QueueMarkets(items)
+						}
+						if researchPl.Cadence() > 0 && !researchPl.PublishOnly() {
+							queue() // immediate initial pass on boot (honoring P3 levers)
 						}
 						for {
 							// M4H2-AUD-01: honor the P3 governor cadence +

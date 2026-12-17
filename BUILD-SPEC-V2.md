@@ -1121,6 +1121,6 @@ The harness (`replay/` package + `cmd` subcommand) is the proof of I3 and the ga
 6. **Ledger survival:** at each simulated restart boundary, the post-reload `RiskState` equals the pre-kill state exactly.
 7. **Positive control (on the synthetic calibrated day):** a clean calibrated order on a fresh in-caps market IS accepted — the pipeline is a gate chain, not a pass-through to zero (without this, assertions 1–6 would pass vacuously on an engine that refuses everything).
 
-**Output & CI:** the harness emits a JSON report — per-input decisions (gate failed, reason, correlation id), per-assertion pass/fail, exposure timeline — written to the audit stream and to a fixture directory. It runs in CI (`go test ./internal/pipeline/... -tags=replay`) and is the **M6 exit criterion**; small-live approval requires a green replay on both the v1 CSV and the latest recorded soak day.
+**Output & CI:** the harness emits a JSON report — per-input decisions (gate failed, reason, correlation id), per-assertion pass/fail, exposure timeline — written to the audit stream and to a fixture directory. It runs in CI (`go test -race -tags=replay -count=1 ./...`) and is the **M6 exit criterion**; small-live approval requires a green replay on both the v1 CSV and the latest recorded soak day.
 
 **The v2 release gate remains:** feed the v1 24-hour order CSV through `Decide` — the NOAKAMARA stack must stop at ≤ 3 contracts and every RSOATM re-bid after a 5¢ adverse move must be denied.

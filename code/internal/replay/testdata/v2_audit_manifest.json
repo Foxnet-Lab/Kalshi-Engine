@@ -1,0 +1,76 @@
+{
+  "name": "v2-audit-day-forced-books",
+  "kind": "audit",
+  "clock_mode": "explicit",
+  "fixture_paths": {
+    "audit_jsonl": "v2_audit_day.jsonl"
+  },
+  "initial_state": {
+    "SchemaVersion": 2,
+    "UTCDay": "2026-12-16",
+    "Now": "2026-12-16T12:00:00Z",
+    "DailyExposureUsed": 1.5,
+    "MaxDailyExposure": 5,
+    "RealizedLossToday": 0,
+    "MaxDailyLoss": 3,
+    "RiskLocked": false,
+    "KillSwitchActive": false,
+    "HardLocks": [],
+    "ConsecutivePulls": 0,
+    "HourlyOrdersUsed": 1,
+    "HourWindowStart": "2026-12-16T12:00:00Z",
+    "UWHourlyBudget": 5,
+    "RestingOrders": 0,
+    "Equity": 25,
+    "SeenSettlements": [],
+    "PerTicker": {
+      "KXNFLTOTAL-26DEC13V2-1": {
+        "Held": 3,
+        "EntryAvg": 0.5,
+        "ExposureDollars": 1.5,
+        "LastFillPrice": 0.5,
+        "LastFillAt": "2026-12-16T11:59:00Z",
+        "LastFillPassFingerprint": "fp-v2-0",
+        "Side": "yes"
+      }
+    },
+    "PerSeries": {},
+    "LaneTiers": {
+      "sports.nfl": "live"
+    },
+    "CalibN": {
+      "sports.nfl": 20
+    },
+    "EdgePolicies": {},
+    "QPUSlate": null,
+    "QPULaneMode": "shadow",
+    "QPULaneFrozen": false
+  },
+  "markets": {
+    "KXNFLTOTAL-26DEC13V2-1": {
+      "ticker": "KXNFLTOTAL-26DEC13V2-1",
+      "series": "KXNFLTOTAL-26DEC13V2",
+      "category": "Sports-NFL",
+      "status": "active",
+      "close_at": "2026-12-16T20:00:00Z",
+      "title": "v2 audit day market",
+      "rules": "Replay forced book test",
+      "verified": true
+    }
+  },
+  "exit_inputs": {
+    "c-v2-2": {
+      "position": {
+        "ticker": "KXNFLTOTAL-26DEC13V2-1",
+        "side": "yes",
+        "count": 3,
+        "entry_avg": 0.50
+      },
+      "exit_request": {
+        "reason": "take_profit",
+        "threshold": 0.58,
+        "reference_price": 0.59
+      }
+    }
+  }
+}

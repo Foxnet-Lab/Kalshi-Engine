@@ -14,6 +14,7 @@ import (
 
 	"github.com/charmbracelet/lipgloss"
 
+	"kalshi-v2/internal/calib"
 	"kalshi-v2/internal/domain"
 )
 
@@ -25,9 +26,11 @@ const (
 	TabMemory
 	TabAgents
 	TabStatus
+	TabTrades
+	TabCalibration
 )
 
-var tabNames = []string{"CONSOLE", "MEMORY", "AGENTS", "STATUS"}
+var tabNames = []string{"CONSOLE", "MEMORY", "AGENTS", "STATUS", "TRADES", "CALIBRATION"}
 
 var (
 	tabBarStyle    = lipgloss.NewStyle().Padding(0, 1)
@@ -46,7 +49,11 @@ type Console struct {
 	agents    *AgentsView
 	mem       *MemoryView
 	cop       *CopilotView
+	cal       *CalibrationView
 	conv      []convLine
+
+	telemetryCollector *Collector
+	calibrator         calib.Calibrator
 }
 
 type convLine struct {
@@ -63,6 +70,7 @@ func NewConsole(runID string) *Console {
 		agents:    NewAgentsView(),
 		mem:       NewMemoryView(),
 		cop:       NewCopilotView(),
+		cal:       NewCalibrationView(),
 	}
 }
 
@@ -95,7 +103,7 @@ func isConversation(ev domain.Event) bool {
 func (c *Console) SetTab(t TabIndex) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if t < TabConsole || t > TabStatus {
+	if t < TabConsole || int(t) >= len(tabNames) {
 		return
 	}
 	c.tab = t
@@ -112,14 +120,32 @@ func (c *Console) Tab() TabIndex {
 func (c *Console) NextTab() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.tab = (c.tab + 1) % (TabStatus + 1)
+	c.tab = TabIndex((int(c.tab) + 1) % len(tabNames))
 }
 
 func (c *Console) PrevTab() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.tab = (c.tab + TabStatus) % (TabStatus + 1)
+	c.tab = TabIndex((int(c.tab) + len(tabNames) - 1) % len(tabNames))
 }
+
+// Calibration returns the CALIBRATION tab view for direct metrics updates.
+func (c *Console) Calibration() *CalibrationView {
+	return c.cal
+}
+
+// SetCalibration replaces the CALIBRATION tab's lane metrics.
+func (c *Console) SetCalibration(metrics []calib.LaneMetrics) {
+	c.cal.Replace(metrics)
+}
+
+// UpsertCalibration inserts/replaces one lane's metric row.
+func (c *Console) UpsertCalibration(m calib.LaneMetrics) {
+	c.cal.Upsert(m)
+}
+
+// SetLaneMetrics is an alias for SetCalibration.
+func (c *Console) SetLaneMetrics(metrics []calib.LaneMetrics) { c.SetCalibration(metrics) }
 
 // Render returns the full console frame (header + tab bar + active tab body).
 func (c *Console) Render() string {
@@ -127,6 +153,32 @@ func (c *Console) Render() string {
 	defer c.mu.Unlock()
 	var b strings.Builder
 	st := c.collector.Snapshot()
+	if c.telemetryCollector != nil {
+		ext := c.telemetryCollector.Snapshot()
+		// Prefer the attached collector's status when its fields are populated;
+		// keep whichever hypothesis/reflection count is larger (attachment may
+		// be fed by a different subscriber in main wiring).
+		if ext.WSState != "" {
+			st.WSState = ext.WSState
+		}
+		if ext.Choke != "" {
+			st.Choke = ext.Choke
+		}
+		if ext.Hot > st.Hot {
+			st.Hot = ext.Hot
+		}
+		if ext.Hypotheses > st.Hypotheses {
+			st.Hypotheses = ext.Hypotheses
+		}
+		if ext.Reflections > st.Reflections {
+			st.Reflections = ext.Reflections
+		}
+	}
+	tele := TelemetrySnapshot{Hypotheses: st.Hypotheses, Reflections: st.Reflections}
+	if c.calibrator != nil {
+		tele.Calibration = collectTelemetry(nil, c.calibrator).Calibration
+	}
+	st.Calibration = tele.Calibration
 	head := headerStyle.Render(fmt.Sprintf("KALSHI ENGINE · run=%s · ws=%s · choke=%s · hot=%d",
 		c.run, st.WSState, st.Choke, st.Hot))
 	b.WriteString(head + "\n")
@@ -146,11 +198,17 @@ func (c *Console) Render() string {
 	case TabConsole:
 		b.WriteString(c.renderConsole())
 	case TabMemory:
-		b.WriteString(c.mem.Render())
+		mem := c.mem.RenderWithCounts(tele.Hypotheses, tele.Reflections)
+		calLines := telemetryLines(TelemetrySnapshot{Calibration: tele.Calibration})
+		b.WriteString(insertInsideBox(mem, calLines))
 	case TabAgents:
 		b.WriteString(c.agents.Render())
 	case TabStatus:
 		b.WriteString(Render(st))
+	case TabTrades:
+		b.WriteString(c.collector.Trades().Render())
+	case TabCalibration:
+		b.WriteString(c.cal.Render())
 	}
 	return b.String()
 }
@@ -219,6 +277,8 @@ type MemoryView struct {
 	mu       sync.Mutex
 	snap     domain.MemorySnapshotPayload
 	lastSeen time.Time
+	hypN     int
+	reflN    int
 }
 
 // NewMemoryView builds the MEMORY tab sub-view.
@@ -226,25 +286,48 @@ func NewMemoryView() *MemoryView {
 	return &MemoryView{lastSeen: time.Now().UTC()}
 }
 
-// OnEvent absorbs memory.snapshot payloads (the memory plane emits them).
+// OnEvent absorbs memory.snapshot payloads and counts the §15.8 hypothesis /
+// reflection loop events (the memory plane emits them).
 func (v *MemoryView) OnEvent(ev domain.Event) {
-	if ev.Type != domain.EvMemorySnapshot {
-		return
-	}
-	if p, ok := ev.Payload.(domain.MemorySnapshotPayload); ok {
+	switch ev.Type {
+	case domain.EvMemorySnapshot:
+		if p, ok := ev.Payload.(domain.MemorySnapshotPayload); ok {
+			v.mu.Lock()
+			v.snap = p
+			v.lastSeen = time.Now().UTC()
+			v.mu.Unlock()
+		}
+	case domain.EvHypothesis:
 		v.mu.Lock()
-		v.snap = p
-		v.lastSeen = time.Now().UTC()
+		v.hypN++
+		v.mu.Unlock()
+	case domain.EvReflection:
+		v.mu.Lock()
+		v.reflN++
 		v.mu.Unlock()
 	}
 }
 
 // Render returns the MEMORY tab text.
 func (v *MemoryView) Render() string {
+	return v.RenderWithCounts(0, 0)
+}
+
+// RenderWithCounts renders the MEMORY tab using the larger of the view's own
+// event counts and externally attached telemetry counts (nil-safe).
+func (v *MemoryView) RenderWithCounts(extHyp, extRefl int) string {
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	hyp, refl := v.hypN, v.reflN
+	if extHyp > hyp {
+		hyp = extHyp
+	}
+	if extRefl > refl {
+		refl = extRefl
+	}
 	var b strings.Builder
 	b.WriteString("┌─ MEMORY ────────────────────────────────────────────\n")
+	fmt.Fprintf(&b, "│ hypotheses=%d · reflections=%d\n", hyp, refl)
 	if v.snap.Vectors > 0 {
 		fmt.Fprintf(&b, "│ vectors=%d (last seen %s)\n", v.snap.Vectors, v.lastSeen.Format("15:04:05"))
 	}

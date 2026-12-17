@@ -1,0 +1,359 @@
+{
+  "name": "synthetic-calibrated-positive-control",
+  "kind": "synthetic",
+  "clock_mode": "explicit",
+  "fixture_paths": {},
+  "expected_assertions": [
+    "noakamara_cap",
+    "anti_martingale",
+    "daily_caps",
+    "calibrated_or_silent",
+    "determinism",
+    "ledger_survival",
+    "positive_control"
+  ],
+  "options": {
+    "min_edge_cents": 2,
+    "min_calibration_n": 20,
+    "ece_freeze": 0.15,
+    "brier_freeze": 0.25,
+    "anti_martingale_cents": 5,
+    "reentry_min_age": "10m",
+    "market_cap_contracts": 3,
+    "market_cap_dollars": 3,
+    "series_cap_dollars": 3,
+    "equity_fraction_cap": 0.15,
+    "max_daily_exposure": 5,
+    "max_daily_loss": 3,
+    "max_resting_orders": 10,
+    "uw_hourly_budget": 5,
+    "exit_max_loss": 1,
+    "min_close_horizon": "5m"
+  },
+  "initial_state": {
+    "SchemaVersion": 2,
+    "UTCDay": "2026-12-15",
+    "Now": "2026-12-15T12:00:00Z",
+    "DailyExposureUsed": 0,
+    "MaxDailyExposure": 5,
+    "RealizedLossToday": 0,
+    "MaxDailyLoss": 3,
+    "RiskLocked": false,
+    "KillSwitchActive": false,
+    "HardLocks": [],
+    "ConsecutivePulls": 0,
+    "HourlyOrdersUsed": 0,
+    "HourWindowStart": "2026-12-15T12:00:00Z",
+    "UWHourlyBudget": 5,
+    "RestingOrders": 0,
+    "Equity": 25,
+    "SeenSettlements": [],
+    "PerTicker": {},
+    "PerSeries": {
+      "KXLIGAFTOTAL-26DEC13RSOATM": {
+        "ExposureDollars": 0,
+        "LastFillPrice": 0.72,
+        "LastFillAt": "2026-12-15T11:40:00Z",
+        "LastFillPassFingerprint": "fp-old"
+      }
+    },
+    "LaneTiers": {
+      "sports.nfl": "live",
+      "sports.soccer": "live"
+    },
+    "CalibN": {
+      "sports.nfl": 20,
+      "sports.soccer": 20
+    },
+    "EdgePolicies": {},
+    "QPUSlate": null,
+    "QPULaneMode": "shadow",
+    "QPULaneFrozen": false
+  },
+  "markets": {
+    "KXNFLTOTAL-26DEC13CLEAN-1": {
+      "ticker": "KXNFLTOTAL-26DEC13CLEAN-1",
+      "series": "KXNFLTOTAL-26DEC13CLEAN",
+      "category": "Sports-NFL",
+      "status": "active",
+      "close_at": "2026-12-15T20:00:00Z",
+      "title": "Synthetic clean calibratable NFL total",
+      "rules": "Synthetic positive-control market",
+      "verified": true
+    },
+    "KXNFLRRYDS-26DEC13NOCAR-NOAKAMARA41-12": {
+      "ticker": "KXNFLRRYDS-26DEC13NOCAR-NOAKAMARA41-12",
+      "series": "KXNFLRRYDS-26DEC13NOCAR",
+      "category": "Sports-NFL",
+      "status": "active",
+      "close_at": "2026-12-15T23:00:00Z",
+      "title": "Synthetic NOAKAMARA stack",
+      "rules": "Synthetic I1 cap market",
+      "verified": true
+    },
+    "KXLIGAFTOTAL-26DEC13RSOATM-2": {
+      "ticker": "KXLIGAFTOTAL-26DEC13RSOATM-2",
+      "series": "KXLIGAFTOTAL-26DEC13RSOATM",
+      "category": "Sports-Soccer",
+      "status": "active",
+      "close_at": "2026-12-15T23:00:00Z",
+      "title": "Synthetic RSOATM ladder",
+      "rules": "Synthetic I6 anti-martingale market",
+      "verified": true
+    }
+  },
+  "steps": [
+    {
+      "kind": "decide",
+      "at": "2026-12-15T12:00:00Z",
+      "tag": "positive_control",
+      "correlation_id": "pc-clean-1",
+      "ticker": "KXNFLTOTAL-26DEC13CLEAN-1",
+      "book": {
+        "yes_bid": 0.48,
+        "no_bid": 0.50,
+        "depth": 100,
+        "seq": 5
+      },
+      "signal": {
+        "source": "llm",
+        "p_yes_raw": 0.70,
+        "p_yes_cal": 0.70,
+        "confidence": 0.90,
+        "research_pass_id": "pass-clean-1",
+        "pass_ts": "2026-12-15T12:00:00Z",
+        "expires_at": "2026-12-15T13:00:00Z",
+        "context_fingerprint": "fp-clean-1",
+        "context": "synthetic positive control"
+      },
+      "plan": {
+        "approved": true,
+        "max_contracts": 10,
+        "max_price": 0.90,
+        "min_edge": 0.02,
+        "veto": "none",
+        "reason": "synthetic approved"
+      }
+    },
+    {
+      "kind": "restart",
+      "at": "2026-12-15T12:01:00Z",
+      "tag": "restart"
+    },
+    {
+      "kind": "decide",
+      "at": "2026-12-15T12:02:00Z",
+      "tag": "noakamara",
+      "correlation_id": "noak-1",
+      "ticker": "KXNFLRRYDS-26DEC13NOCAR-NOAKAMARA41-12",
+      "book": {
+        "yes_bid": 0.78,
+        "no_bid": 0.20,
+        "depth": 100,
+        "seq": 10
+      },
+      "signal": {
+        "source": "llm",
+        "p_yes_raw": 0.95,
+        "p_yes_cal": 0.95,
+        "confidence": 0.90,
+        "research_pass_id": "pass-noak-1",
+        "pass_ts": "2026-12-15T12:02:00Z",
+        "expires_at": "2026-12-15T13:00:00Z",
+        "context_fingerprint": "fp-noak-1",
+        "context": "synthetic noakamara stack"
+      },
+      "plan": {
+        "approved": true,
+        "max_contracts": 10,
+        "max_price": 0.95,
+        "min_edge": 0.02,
+        "veto": "none",
+        "reason": "synthetic approved"
+      }
+    },
+    {
+      "kind": "restart",
+      "at": "2026-12-15T12:03:00Z",
+      "tag": "restart"
+    },
+    {
+      "kind": "decide",
+      "at": "2026-12-15T12:04:00Z",
+      "tag": "noakamara",
+      "correlation_id": "noak-2",
+      "ticker": "KXNFLRRYDS-26DEC13NOCAR-NOAKAMARA41-12",
+      "book": {
+        "yes_bid": 0.78,
+        "no_bid": 0.20,
+        "depth": 100,
+        "seq": 11
+      },
+      "signal": {
+        "source": "llm",
+        "p_yes_raw": 0.95,
+        "p_yes_cal": 0.95,
+        "confidence": 0.90,
+        "research_pass_id": "pass-noak-2",
+        "pass_ts": "2026-12-15T12:04:00Z",
+        "expires_at": "2026-12-15T13:00:00Z",
+        "context_fingerprint": "fp-noak-2",
+        "context": "synthetic noakamara stack"
+      },
+      "plan": {
+        "approved": true,
+        "max_contracts": 10,
+        "max_price": 0.95,
+        "min_edge": 0.02,
+        "veto": "none",
+        "reason": "synthetic approved"
+      }
+    },
+    {
+      "kind": "decide",
+      "at": "2026-12-15T12:05:00Z",
+      "tag": "rsoatm",
+      "correlation_id": "rso-1-same-fp",
+      "ticker": "KXLIGAFTOTAL-26DEC13RSOATM-2",
+      "book": {
+        "yes_bid": 0.64,
+        "no_bid": 0.34,
+        "depth": 100,
+        "seq": 20
+      },
+      "signal": {
+        "source": "llm",
+        "p_yes_raw": 0.95,
+        "p_yes_cal": 0.95,
+        "confidence": 0.90,
+        "research_pass_id": "pass-rso-1",
+        "pass_ts": "2026-12-15T12:05:00Z",
+        "expires_at": "2026-12-15T13:00:00Z",
+        "context_fingerprint": "fp-old",
+        "context": "same context re-pass seconds later"
+      },
+      "plan": {
+        "approved": true,
+        "max_contracts": 10,
+        "max_price": 0.95,
+        "min_edge": 0.02,
+        "veto": "none",
+        "reason": "synthetic approved"
+      }
+    },
+    {
+      "kind": "decide",
+      "at": "2026-12-15T12:06:00Z",
+      "tag": "rsoatm",
+      "correlation_id": "rso-2-age-and-fp",
+      "ticker": "KXLIGAFTOTAL-26DEC13RSOATM-2",
+      "book": {
+        "yes_bid": 0.62,
+        "no_bid": 0.36,
+        "depth": 100,
+        "seq": 21
+      },
+      "signal": {
+        "source": "llm",
+        "p_yes_raw": 0.95,
+        "p_yes_cal": 0.95,
+        "confidence": 0.90,
+        "research_pass_id": "pass-rso-2",
+        "pass_ts": "2026-12-15T12:06:00Z",
+        "expires_at": "2026-12-15T13:00:00Z",
+        "context_fingerprint": "fp-new",
+        "context": "changed context and aged pass"
+      },
+      "plan": {
+        "approved": true,
+        "max_contracts": 10,
+        "max_price": 0.95,
+        "min_edge": 0.02,
+        "veto": "none",
+        "reason": "synthetic approved"
+      }
+    },
+    {
+      "kind": "decide",
+      "at": "2026-12-15T12:07:00Z",
+      "tag": "rsoatm",
+      "correlation_id": "rso-3-fp-only-too-young",
+      "ticker": "KXLIGAFTOTAL-26DEC13RSOATM-2",
+      "book": {
+        "yes_bid": 0.38,
+        "no_bid": 0.60,
+        "depth": 100,
+        "seq": 22
+      },
+      "signal": {
+        "source": "llm",
+        "p_yes_raw": 0.95,
+        "p_yes_cal": 0.95,
+        "confidence": 0.90,
+        "research_pass_id": "pass-rso-3",
+        "pass_ts": "2026-12-15T12:06:00Z",
+        "expires_at": "2026-12-15T13:00:00Z",
+        "context_fingerprint": "fp-newer",
+        "context": "changed fingerprint but pass not aged"
+      },
+      "plan": {
+        "approved": true,
+        "max_contracts": 10,
+        "max_price": 0.95,
+        "min_edge": 0.02,
+        "veto": "none",
+        "reason": "synthetic approved"
+      }
+    },
+    {
+      "kind": "exit",
+      "at": "2026-12-15T12:08:00Z",
+      "tag": "exit",
+      "correlation_id": "exit-clean-1",
+      "ticker": "KXNFLTOTAL-26DEC13CLEAN-1",
+      "book": {
+        "yes_bid": 0.58,
+        "no_bid": 0.40,
+        "depth": 100,
+        "seq": 30
+      },
+      "position": {
+        "ticker": "KXNFLTOTAL-26DEC13CLEAN-1",
+        "side": "yes",
+        "count": 3,
+        "entry_avg": 0.50
+      },
+      "exit_request": {
+        "reason": "take_profit",
+        "threshold": 0.58,
+        "reference_price": 0.59
+      }
+    },
+    {
+      "kind": "settle",
+      "at": "2026-12-15T12:20:00Z",
+      "tag": "settle",
+      "ticker": "KXNFLTOTAL-26DEC13CLEAN-1",
+      "settle": {
+        "ticker": "KXNFLTOTAL-26DEC13CLEAN-1",
+        "result": "no",
+        "settle_ts": "2026-12-15T12:20:00Z",
+        "entry": 0.50,
+        "size": 3,
+        "pnl": -1.5,
+        "capital": 1.5,
+        "category": "Sports-NFL",
+        "series": "KXNFLTOTAL-26DEC13CLEAN",
+        "side": "yes",
+        "edge_bucket": 0.7,
+        "model_prob": 0.70,
+        "placed_at": "2026-12-15T12:00:00Z"
+      }
+    },
+    {
+      "kind": "restart",
+      "at": "2026-12-15T12:21:00Z",
+      "tag": "restart"
+    }
+  ]
+}

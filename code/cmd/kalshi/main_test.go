@@ -235,3 +235,13 @@ func TestM2BootReachesOnline(t *testing.T) {
 		t.Fatalf("process did not exit after SIGTERM (output:\n%s)", output())
 	}
 }
+
+func TestReplaySubcommandVerifyGolden(t *testing.T) {
+	out, err := exec.Command(bootBin, "replay", "--verify-golden").CombinedOutput()
+	if err != nil {
+		t.Fatalf("kalshi replay --verify-golden failed: %v\n%s", err, string(out))
+	}
+	if !strings.Contains(string(out), "verdict") || !strings.Contains(string(out), "PASS") {
+		t.Fatalf("unexpected replay output:\n%s", string(out))
+	}
+}
