@@ -11,18 +11,23 @@ import (
 	"kalshi-v2/internal/domain"
 )
 
-// Collector is the event -> Status reducer for the M1 console.
+// Collector is the event -> Status reducer for the M1 console plus the
+// bounded TRADES tab reducer (non-blocking bus consumption).
 type Collector struct {
-	mu sync.Mutex
-	st Status
+	mu     sync.Mutex
+	st     Status
+	trades *TradesView
 }
 
 func NewCollector(runID string) *Collector {
-	c := &Collector{}
+	c := &Collector{trades: NewTradesView()}
 	c.st.RunID = runID
 	c.st.QPUFeed = "off"
 	return c
 }
+
+// Trades returns the bounded TRADES tab view maintained by the collector.
+func (c *Collector) Trades() *TradesView { return c.trades }
 
 func (c *Collector) Snapshot() Status {
 	c.mu.Lock()
@@ -54,5 +59,10 @@ func (c *Collector) OnEvent(ev domain.Event) {
 		if p, ok := ev.Payload.(domain.QPUPriorsPayload); ok && len(p.Priors) > 0 {
 			c.st.QPUFeed = "on: " + p.ArtifactID
 		}
+	}
+	// TRADES tab consumes decision/exit/fill/order/settle events through the
+	// same non-blocking collector path.
+	if c.trades != nil {
+		c.trades.OnEvent(ev)
 	}
 }

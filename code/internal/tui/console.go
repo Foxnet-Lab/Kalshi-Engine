@@ -14,6 +14,7 @@ import (
 
 	"github.com/charmbracelet/lipgloss"
 
+	"kalshi-v2/internal/calib"
 	"kalshi-v2/internal/domain"
 )
 
@@ -25,9 +26,11 @@ const (
 	TabMemory
 	TabAgents
 	TabStatus
+	TabTrades
+	TabCalibration
 )
 
-var tabNames = []string{"CONSOLE", "MEMORY", "AGENTS", "STATUS"}
+var tabNames = []string{"CONSOLE", "MEMORY", "AGENTS", "STATUS", "TRADES", "CALIBRATION"}
 
 var (
 	tabBarStyle    = lipgloss.NewStyle().Padding(0, 1)
@@ -46,6 +49,7 @@ type Console struct {
 	agents    *AgentsView
 	mem       *MemoryView
 	cop       *CopilotView
+	cal       *CalibrationView
 	conv      []convLine
 }
 
@@ -63,6 +67,7 @@ func NewConsole(runID string) *Console {
 		agents:    NewAgentsView(),
 		mem:       NewMemoryView(),
 		cop:       NewCopilotView(),
+		cal:       NewCalibrationView(),
 	}
 }
 
@@ -95,7 +100,7 @@ func isConversation(ev domain.Event) bool {
 func (c *Console) SetTab(t TabIndex) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if t < TabConsole || t > TabStatus {
+	if t < TabConsole || int(t) >= len(tabNames) {
 		return
 	}
 	c.tab = t
@@ -112,14 +117,32 @@ func (c *Console) Tab() TabIndex {
 func (c *Console) NextTab() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.tab = (c.tab + 1) % (TabStatus + 1)
+	c.tab = TabIndex((int(c.tab) + 1) % len(tabNames))
 }
 
 func (c *Console) PrevTab() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.tab = (c.tab + TabStatus) % (TabStatus + 1)
+	c.tab = TabIndex((int(c.tab) + len(tabNames) - 1) % len(tabNames))
 }
+
+// Calibration returns the CALIBRATION tab view for direct metrics updates.
+func (c *Console) Calibration() *CalibrationView {
+	return c.cal
+}
+
+// SetCalibration replaces the CALIBRATION tab's lane metrics.
+func (c *Console) SetCalibration(metrics []calib.LaneMetrics) {
+	c.cal.Replace(metrics)
+}
+
+// UpsertCalibration inserts/replaces one lane's metric row.
+func (c *Console) UpsertCalibration(m calib.LaneMetrics) {
+	c.cal.Upsert(m)
+}
+
+// SetLaneMetrics is an alias for SetCalibration.
+func (c *Console) SetLaneMetrics(metrics []calib.LaneMetrics) { c.SetCalibration(metrics) }
 
 // Render returns the full console frame (header + tab bar + active tab body).
 func (c *Console) Render() string {
@@ -151,6 +174,10 @@ func (c *Console) Render() string {
 		b.WriteString(c.agents.Render())
 	case TabStatus:
 		b.WriteString(Render(st))
+	case TabTrades:
+		b.WriteString(c.collector.Trades().Render())
+	case TabCalibration:
+		b.WriteString(c.cal.Render())
 	}
 	return b.String()
 }

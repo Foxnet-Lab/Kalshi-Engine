@@ -31,9 +31,9 @@ func TestConsoleMultitabRender(t *testing.T) {
 	c.OnEvent(ev(domain.EvResearchRead, "KXA", "c-1", domain.ResearchReadPayload{PassID: "p-1", Model: "m1", PRaw: 0.6, PromptHash: "ab", ContextFingerprint: "x"}))
 	c.OnEvent(ev(domain.EvMemoryLabel, "KXA", "", domain.MemoryLabelPayload{Ticker: "KXA", Outcome: 1, LabelSource: "exchange settle", TiedOut: true}))
 
-	// Status header is visible on every tab.
+	// Status header is visible on every tab (6-tab console).
 	all := c.Render()
-	for _, want := range []string{"KALSHI ENGINE", "run-x", "CONSOLE", "MEMORY", "AGENTS", "STATUS"} {
+	for _, want := range []string{"KALSHI ENGINE", "run-x", "CONSOLE", "MEMORY", "AGENTS", "STATUS", "TRADES", "CALIBRATION"} {
 		if !strings.Contains(all, want) {
 			t.Fatalf("header/tab bar missing %q:\n%s", want, all)
 		}
@@ -73,19 +73,17 @@ func TestConsoleMultitabRender(t *testing.T) {
 		t.Fatalf("STATUS tab missing ws state:\n%s", st)
 	}
 
-	// Tab cycling is bounded (4 tabs -> full cycle in 4 steps).
+	// Tab cycling is bounded (6 tabs -> full cycle in 6 steps).
 	cur := c.Tab()
-	c.NextTab()
-	c.NextTab()
-	c.NextTab()
-	c.NextTab()
+	for i := 0; i < len(tabNames); i++ {
+		c.NextTab()
+	}
 	if c.Tab() != cur {
 		t.Fatalf("NextTab did not wrap: %d -> %d", cur, c.Tab())
 	}
-	c.PrevTab()
-	c.PrevTab()
-	c.PrevTab()
-	c.PrevTab()
+	for i := 0; i < len(tabNames); i++ {
+		c.PrevTab()
+	}
 	if c.Tab() != cur {
 		t.Fatalf("PrevTab did not wrap back: %d", c.Tab())
 	}
