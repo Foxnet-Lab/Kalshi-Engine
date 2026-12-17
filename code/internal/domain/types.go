@@ -362,14 +362,16 @@ type OrderEventPayload struct {
 	Status        string  `json:"status"`
 	Price         float64 `json:"price"`
 	Count         float64 `json:"count"`
+	ExchangeIndex int64   `json:"exchange_index,omitempty"` // §12.1/API-OPP #6 — echoes the shard index on every order event
 	ExchangeError string  `json:"exchange_error,omitempty"`
 }
 
 type FillPayload struct {
-	TradeID string  `json:"trade_id"`
-	OrderID string  `json:"order_id"`
-	Price   float64 `json:"price"`
-	Count   float64 `json:"count"`
+	TradeID       string  `json:"trade_id"`
+	OrderID       string  `json:"order_id"`
+	Price         float64 `json:"price"`
+	Count         float64 `json:"count"`
+	ExchangeIndex int64   `json:"exchange_index,omitempty"` // §12.1/API-OPP #6 — shard index echoed on every fill
 }
 
 type SettlePayload struct {

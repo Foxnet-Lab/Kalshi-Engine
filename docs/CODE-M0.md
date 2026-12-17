@@ -74,6 +74,27 @@ today vs. what is test-only:
 **Exact M4 wiring points** (single-writer boundary for each):
 `pipeline.Decide` + `pipeline.DecideExit` → the execution gateway; `calib.EdgePolicy.Record` on fills → `Ledger.SetLaneCalibration`; `Ledger.Graduate` on lane floors; `Ledger.RecordFill`/`RecordSettle` from the sweeper/WS fill stream (dedup via `seen_settlements`); `memory.Store.RecordHypothesis`/`ResolveHypothesis` from the research loop + `EvSettle`; `research.Pipeline.BatchRead` from a change-gated market watcher.
 
+## M4 wiring status (2026-12-17, after BUILDER-A-SPEC)
+
+The M4 write plane is now **wired** (branch `feat/m4-write-plane`): the six
+M3 single-writer boundaries run through ONE `write.ExecutionGateway` +
+`risk.Ledger` via `app.WireM4` (see table below for the 6). `exchange`
+gained the signed V2 order endpoints (`POST/DELETE/PUT /portfolio/orders`,
+`order_groups/create`, `with_exit_trigger`, §12.5 `ReconcileOrder`) with
+verbatim fixtures; `kernel` risk ledger snapshots now correctly clone the
+CalibN/EdgePolicies/LaneTiers maps (pre-existing copy bug fixed — Gate 3
+calibration is observable). `internal/calib`, `internal/replay`,
+`internal/tui` untouched.
+
+| # | Boundary | Wiring |
+|---|---|---|
+| 1 | `Decide` / `DecideExit` → gateway | `M4Runtime.EvaluateAndDispatch` / `EvaluateExit` (paper-sim when not armed) |
+| 2 | `calib.EdgePolicy.Record` → `Ledger.SetLaneCalibration` | `OnSettle` completes the §8.1 sample; `pushCalibration` throttled map push |
+| 3 | `Ledger.Graduate` | `graduationCheck` (lane n ≥ 10 + Brier skill) per settle |
+| 4 | `Ledger.RecordFill` / `RecordSettle` | `Gateway.OnFill` / `OnSettle` (seen_settlements dedup, I7) |
+| 5 | `RecordHypothesis` / `ResolveHypothesis` | `recordHypothesis` on entry fills; `OnSettle` resolves open hypotheses |
+| 6 | `research.Pipeline.BatchRead` | change-gated `QueueMarkets` → §10.5 batcher (batch-max + flush window) |
+
 ## How to run
 
 ```

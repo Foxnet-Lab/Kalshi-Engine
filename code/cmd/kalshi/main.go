@@ -19,11 +19,13 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"kalshi-v2/internal/app"
 	"kalshi-v2/internal/audit"
+	"kalshi-v2/internal/calib"
 	"kalshi-v2/internal/config"
 	"kalshi-v2/internal/copilot"
 	"kalshi-v2/internal/domain"
@@ -34,6 +36,7 @@ import (
 	"kalshi-v2/internal/read"
 	"kalshi-v2/internal/research"
 	"kalshi-v2/internal/risk"
+	"kalshi-v2/internal/tui"
 )
 
 func main() {
@@ -444,6 +447,7 @@ func main() {
 		var (
 			bd         *board
 			researchPl *research.Plane
+			hubPtr     atomic.Pointer[read.BookHub] // late-bound by StartM1 (M4 signal loop books; race-free)
 		)
 		if *m2On {
 			bd = newBoard(cl)
@@ -483,6 +487,58 @@ func main() {
 			})
 			bd.walk(runCtx) // immediate first board
 		}
+		// M4 write plane: wire the 6 M3 single-writer boundaries into ONE
+		// ExecutionGateway + the risk ledger (BUILDER-A-SPEC §3). Requires a
+		// writable ledger; without one the plane stays offline (read-only).
+		var m4 *app.M4Runtime
+		if ledger != nil {
+			// M4-AUD-04 (§5.1): MarketOf/BookOf drive the signal loop's
+			// dispatch (board + hub); the hub boots INSIDE StartM1, so the
+			// BookOf closure reads a late-bound variable.
+			lookupMarket := func(ticker string) (domain.Market, bool) {
+				if bd != nil {
+					return bd.LookupMarket(ticker)
+				}
+				return domain.Market{}, false
+			}
+			m4 = app.WireM4(runCtx, app.M4Options{
+				Bus:           bus,
+				Client:        cl,
+				Ledger:        ledger,
+				Memory:        memStore,
+				ResearchPl:    researchPl,
+				Pipeline:      pipOpts,
+				Edge:          calib.NewEdgePolicy(5, 10),
+				Armed:         risk.Armed(os.Getenv("KALSHI_LIVE") == "true", cfg.ExecutionLive, *dryRun, *allowReal),
+				Simulate:      !risk.Armed(os.Getenv("KALSHI_LIVE") == "true", cfg.ExecutionLive, *dryRun, *allowReal),
+				KillDirs:      []string{cwdForKillSwitch()},
+				OrderIDPrefix: "kalshi",
+				// DomainOf falls back to the shared classifier when the board
+				// misses (M4-AUD-04) so Gate 3/§8.1 keys stay consistent.
+				DomainOf: func(m domain.Market) string {
+					if mkt, ok := lookupMarket(m.Ticker); ok {
+						return research.DefaultRegistry().Spec(mkt).Name
+					}
+					return research.DefaultRegistry().Spec(m).Name
+				},
+				MarketOf: lookupMarket,
+				BookOf: func(ticker string) (domain.Book, bool) {
+					if h := hubPtr.Load(); h != nil {
+						return h.Latest(ticker)
+					}
+					return domain.Book{}, false
+				},
+				BatchMax: *llmBatchMax, BatchWait: time.Duration(*llmBatchWaitMS) * time.Millisecond,
+				MinMoveCents: *researchMinMove,
+			})
+			defer m4.Close() // graceful batcher/signal-loop teardown (M4-AUD-04)
+			armed := risk.Armed(os.Getenv("KALSHI_LIVE") == "true", cfg.ExecutionLive, *dryRun, *allowReal)
+			mode := "paper-sim"
+			if armed {
+				mode = "LIVE"
+			}
+			fmt.Printf("  m4: write plane online (%s) — Decide/DecideExit -> gateway, §8.1/§15.8/graduation wired\n", mode)
+		}
 		if derr != nil && *wsURL == "" {
 			fmt.Printf("  m1: WARN cannot derive WS host: %v (set --ws-url)\n", derr)
 		} else {
@@ -500,22 +556,83 @@ func main() {
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "  m1: %v\n", err)
 			} else {
+				// Bind the hub so the M4 signal loop can read live books
+				// (atomic — read by the signalLoop goroutine).
+				hubPtr.Store(rt.Hub)
 				fmt.Printf("  m1: book hub + ws (%s) + sweeper online (hot=%d)\n",
 					mws, rt.Hub.Stats().Hot)
 			}
 			// M2 research plane (M2-SPEC §5): context assembler + canonical
 			// /live_data feeds + LLM pipeline + v2 underwriter + AGENTS tab.
-			// Providers are registered by future vendor wiring; with none the
-			// pipeline degrades to publish-only per §18.7 (never blocks).
+			// M4H1-AUD-03: with the write plane live, StartResearch market
+			// ticks are ROUTED through the change-gated §10.5 batcher
+			// (m4.QueueMarkets -> research.Pipeline.BatchRead) so siblings
+			// share one researcher pass; without a ledger the per-market
+			// StartResearch loop remains the fallback.
 			if *m2On && rt != nil && err == nil && researchPl != nil {
-				rr := app.StartResearch(runCtx, bus, app.ResearchWiring{
-					Plane:   researchPl,
-					Markets: bd.Markets,
-					Books:   rt.Hub.Latest,
-					Corr:    func(string) string { return newCorrID() }, // per-pass (M2-AUD-03)
-					Cadence: 30 * time.Second,
-				})
-				_ = rr
+				if m4 != nil {
+					// M4H2-AUD-01: the feed loop runs in its OWN goroutine — a
+					// synchronous Feeds.Start here would block main's boot until
+					// the hub's first request completes (deadlock with the WS
+					// handshake that never arrives while boot is still running).
+					go researchPl.Feeds.Start(runCtx)
+					// AGENTS tab (tui) bus subscriber — matches app.StartResearch.
+					ag := tui.NewAgentsView()
+					agSub := bus.Subscribe(audit.Lossy, 256)
+					go func() {
+						for {
+							select {
+							case <-runCtx.Done():
+								return
+							case ev := <-agSub:
+								ag.OnEvent(ev)
+							}
+						}
+					}()
+					go func() {
+						queue := func() {
+							items := make([]research.BatchItem, 0, 64)
+							for _, mk := range bd.Markets() {
+								if b, ok := rt.Hub.Latest(mk.Ticker); ok {
+									items = append(items, research.BatchItem{Market: mk, Book: b, Corr: newCorrID()})
+								}
+							}
+							m4.QueueMarkets(items)
+						}
+						for {
+							// M4H2-AUD-01: honor the P3 governor cadence +
+							// publish-only choke on EVERY tick (match Plane.Run:
+							// park when cadence==0, no passes under publish-only).
+							d := researchPl.Cadence()
+							if d <= 0 || researchPl.PublishOnly() {
+								select {
+								case <-runCtx.Done():
+									return
+								case <-time.After(500 * time.Millisecond):
+									continue
+								}
+							}
+							tk := time.NewTicker(d)
+							select {
+							case <-runCtx.Done():
+								tk.Stop()
+								return
+							case <-tk.C:
+								tk.Stop()
+								queue()
+							}
+						}
+					}()
+				} else {
+					rr := app.StartResearch(runCtx, bus, app.ResearchWiring{
+						Plane:   researchPl,
+						Markets: bd.Markets,
+						Books:   rt.Hub.Latest,
+						Corr:    func(string) string { return newCorrID() }, // per-pass (M2-AUD-03)
+						Cadence: 30 * time.Second,
+					})
+					_ = rr
+				}
 				fmt.Printf("  m2: research plane online (feeds=%d, models=%s, publish-only=%v, uw-budget=%d/hr)\n",
 					len(researchPl.Feeds.Stats()), researchPl.Router.NamesCSV(), !researchPl.Router.Registered(), cfg.UWHourlyBudget)
 			}
@@ -900,6 +1017,13 @@ func buildWebProviders() map[string]research.WebProvider {
 }
 
 // newCorrID is a fresh per-pass correlation id (M2-AUD-03 — never static).
+// cwdForKillSwitch returns the process working directory as the KILL_SWITCH
+// search root (repo root / cwd — §18.5.1).
+func cwdForKillSwitch() string {
+	d, _ := os.Getwd()
+	return d
+}
+
 func newCorrID() string {
 	b := make([]byte, 3)
 	_, _ = rand.Read(b)

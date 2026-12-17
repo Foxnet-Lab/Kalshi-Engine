@@ -109,6 +109,12 @@ func Decide(o Options, state domain.RiskState, m domain.Market, b domain.Book,
 	if n := state.CalibN[lane]; n < o.MinCalibrationN {
 		return fail(3, "SKIP", "lane under-calibrated (n<min)")
 	}
+	// M4-AUD-04 (§5.5): the LANE-WIDE sentinel EdgeSliceKey(lane,"*","*",0)
+	// freezes an entire lane — unseen series/buckets are blocked too (supports
+	// M5-AUD-01). Checked BEFORE the per-slice lookup.
+	if ep, ok := state.EdgePolicies[domain.EdgeSliceKey(lane, "*", "*", 0)]; ok && (ep.State == "frozen" || !ep.AllowTrade) {
+		return fail(3, "SKIP", "edge policy "+ep.State+" (lane-wide)")
+	}
 	sliceKey := domain.EdgeSliceKey(lane, m.Series, "yes", edgeBucket(pCal))
 	if ep, ok := state.EdgePolicies[sliceKey]; ok && (ep.State == "frozen" || !ep.AllowTrade) {
 		return fail(3, "SKIP", "edge policy "+ep.State)

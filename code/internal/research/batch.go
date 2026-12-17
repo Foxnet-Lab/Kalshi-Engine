@@ -136,6 +136,9 @@ func (p *Pipeline) BatchRead(ctx context.Context, items []BatchItem) {
 			}
 			p.emit(domain.EvVerifierVerdict, "verifier", it.Market.Ticker, it.Corr, domain.VerifierVerdictPayload{
 				Level: clamp01(vp.Level), Confidence: clamp01(vp.Confidence), Model: prov3.Name()})
+			// M4H2-AUD-02: underwrite with the STRIKE'S OWN corr so the signal
+			// loop matches accs[corr|ticker] 1:1 (no findByTicker fallback).
+			_ = p.underwrite(it.Market, it.Book, est, it.Corr)
 			_ = prov2
 		}
 	}

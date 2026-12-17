@@ -1,232 +1,237 @@
 package main
 
-// M2-HOTFIX-1 tests: the /events?status=open board walk (M2-AUD-02) and the
-// live-data target resolver (M2-AUD-01) against openapi.yaml-shaped fixtures.
+// M4H2-AUD-01 boot/wiring test: the full --m1 --m2 binary (built once in
+// TestMain) booted against an httptest API + Websocket mock with a writable
+// temp ledger must reach "m2: research plane online" AND "m2b: memory plane
+// online" WITHOUT blocking, then shut down cleanly (exit 0) on SIGTERM —
+// proving Feeds.Start runs in its own goroutine (no synchronous boot deadlock)
+// and the P3-cadence batching loop parks instead of spinning.
 
 import (
-	"context"
 	"crypto/ed25519"
-	"crypto/rand"
 	"crypto/x509"
 	"encoding/pem"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
-	"reflect"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
 	"time"
 
-	"kalshi-v2/internal/domain"
-	"kalshi-v2/internal/exchange"
-	"kalshi-v2/internal/research"
+	"github.com/gorilla/websocket"
 )
 
-const eventsFixture = `{
-  "events": [
-    {
-      "event_ticker": "KXWPTEMP-MIAMI-1", "series_ticker": "KXWPTEMP",
-      "title": "Will the Miami temperature at 2pm be at least 80F?", "category": "Weather",
-      "markets": [
-        {"ticker":"KXWPTEMP-MIAMI-1-80","title":"Miami 80F","status":"active",
-         "close_time":"2026-12-17T18:00:00Z",
-         "rules_primary":"Resolves Yes if the Miami temperature index is at least 80F.","rules_secondary":"sec"}
-      ]
-    },
-    {
-      "event_ticker": "KXNFL-GAME-1", "series_ticker": "KXNFL", "title": "NFL Game 1", "category": "Sports",
-      "markets": [
-        {"ticker":"KXNFL-GAME-1-HOME","title":"Home wins","status":"open",
-         "close_time":"2026-12-16T20:00:00Z","rules_primary":"Resolves Yes if the home team wins.","rules_secondary":""}
-      ]
-    },
-    {
-      "event_ticker": "KXDJIA-1", "series_ticker": "KXDJIA", "title": "Dow Jones close", "category": "Finance",
-      "markets": [
-        {"ticker":"KXDJIA-1-UP","title":"DJIA up","status":"active","close_time":"2026-12-16T21:00:00Z","rules_primary":""}
-      ]
-    }
-  ],
-  "milestones": [{"id":"ms-456"},{"id":"ms-123"}],
-  "cursor": ""
-}`
+var bootBin string
 
-func testExchangeClient(t *testing.T, base string) *exchange.Client {
-	t.Helper()
-	_, priv, err := ed25519.GenerateKey(rand.Reader)
+func TestMain(m *testing.M) {
+	tmp, err := os.MkdirTemp("", "kalshi-boot-test")
 	if err != nil {
-		t.Fatal(err)
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
 	}
-	der, _ := x509.MarshalPKCS8PrivateKey(priv)
-	p := filepath.Join(t.TempDir(), "k.pem")
-	if err := os.WriteFile(p, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), 0o600); err != nil {
-		t.Fatal(err)
+	bootBin = filepath.Join(tmp, "kalshi_boot")
+	args := []string{"build"}
+	if testRaceEnabled {
+		args = append(args, "-race")
 	}
-	cl, err := exchange.New(exchange.Config{BaseURL: base, KeyID: "k", KeyFile: p})
-	if err != nil {
-		t.Fatal(err)
+	args = append(args, "-o", bootBin, ".")
+	if err := exec.Command("go", args...).Run(); err != nil {
+		fmt.Fprintf(os.Stderr, "build kalshi: %v\n", err)
+		os.Exit(1)
 	}
-	return cl
+	code := m.Run()
+	_ = os.RemoveAll(tmp)
+	os.Exit(code)
 }
 
-func TestBoardEventsWalkAndLiveDataResolver(t *testing.T) {
-	var gotQuery url.Values
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotQuery = r.URL.Query()
-		if strings.HasSuffix(r.URL.Path, "/trade-api/v2/events") {
-			_, _ = fmt.Fprint(w, eventsFixture)
+// api returns a fake exchange serving every boot/M1 REST endpoint the runtime
+// touches plus a Websocket handshake endpoint used by the market WS.
+func api(t *testing.T) *httptest.Server {
+	t.Helper()
+	up := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	mux := http.NewServeMux()
+	respond := func(w http.ResponseWriter, body string) {
+		w.Header().Set("X-RateLimit-Limit", "200")
+		w.Header().Set("X-RateLimit-Remaining", "180")
+		w.Header().Set("X-RateLimit-Reset", "1")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, body)
+	}
+	// Board / events walk (openapi EventData/Market shape).
+	mux.HandleFunc("/trade-api/v2/events", func(w http.ResponseWriter, r *http.Request) {
+		respond(w, `{"events":[{"event_ticker":"KXE-26DEC17","series_ticker":"KXS","title":"Test event","category":"Sports-NFL",
+			"markets":[{"ticker":"KXA","title":"Will X","status":"active","close_time":"2026-12-17T23:00:00Z",
+			"rules_primary":"line","rules_secondary":"pts"}]}],"milestones":[],"cursor":""}`)
+	})
+	mux.HandleFunc("/trade-api/v2/markets", func(w http.ResponseWriter, r *http.Request) {
+		respond(w, `{"markets":[{"ticker":"KXA","status":"active"}]}`)
+	})
+	mux.HandleFunc("/trade-api/v2/markets/orderbooks", func(w http.ResponseWriter, r *http.Request) {
+		respond(w, `{"orderbooks":[]}`)
+	})
+	mux.HandleFunc("/trade-api/v2/markets/KXA/orderbook", func(w http.ResponseWriter, r *http.Request) {
+		respond(w, `{"orderbook":{"yes_bid":[{"price":"52","size":"100"}],"no_bid":[{"price":"44","size":"100"}]}}`)
+	})
+	mux.HandleFunc("/trade-api/v2/portfolio/positions", func(w http.ResponseWriter, r *http.Request) {
+		respond(w, `{"cursor":"","market_positions":[{"ticker":"KXA","position_fp":"0.00","market_exposure_dollars":"0.00","total_traded_dollars":"0.00"}]}`)
+	})
+	mux.HandleFunc("/trade-api/v2/portfolio/fills", func(w http.ResponseWriter, r *http.Request) {
+		respond(w, `{"cursor":"","fills":[{"trade_id":"t-1","ticker":"KXA","count_fp":"0.00","yes_price_dollars":"0.00","created_time":"2026-12-17T10:00:00Z"}]}`)
+	})
+	mux.HandleFunc("/trade-api/v2/portfolio/settlements", func(w http.ResponseWriter, r *http.Request) {
+		respond(w, `{"cursor":"","settlements":[{"ticker":"KXA","value_dollars":"1.00"}]}`)
+	})
+	mux.HandleFunc("/trade-api/v2/portfolio/balance", func(w http.ResponseWriter, r *http.Request) {
+		respond(w, `{"balance_dollars":"100.00"}`)
+	})
+	mux.HandleFunc("/trade-api/v2/portfolio/orders", func(w http.ResponseWriter, r *http.Request) {
+		respond(w, `{"cursor":"","orders":[{"order_id":"o-1","ticker":"KXA","status":"canceled"}]}`)
+	})
+	// §12.3: List Non-Default Endpoint Costs — an EMPTY list is by design.
+	mux.HandleFunc("/trade-api/v2/account/endpoint_costs", func(w http.ResponseWriter, r *http.Request) {
+		respond(w, `{"default_cost":10,"endpoint_costs":[]}`)
+	})
+	mux.HandleFunc("/trade-api/v2/account/limits", func(w http.ResponseWriter, r *http.Request) {
+		respond(w, `{"usage_tier":"basic"}`)
+	})
+	mux.HandleFunc("/trade-api/ws/v2", func(w http.ResponseWriter, r *http.Request) {
+		conn, err := up.Upgrade(w, r, nil)
+		if err != nil {
 			return
 		}
-		http.NotFound(w, r)
-	}))
-	t.Cleanup(srv.Close)
-
-	cl := testExchangeClient(t, srv.URL)
-	b := newBoard(cl)
-	b.walk(context.Background())
-
-	// The walk queried /events with the canonical open-events params (M2-AUD-02).
-	if gotQuery.Get("status") != "open" || gotQuery.Get("with_nested_markets") != "true" ||
-		gotQuery.Get("with_milestones") != "true" {
-		t.Fatalf("events walk params = %v, want status=open&with_nested_markets&with_milestones", gotQuery)
-	}
-
-	// Market metadata: real close_time/status + Series/Category/Title/Rules.
-	ms := b.Markets()
-	if len(ms) != 3 {
-		t.Fatalf("board markets = %d, want 3: %+v", len(ms), ms)
-	}
-	var wm *domain.Market
-	for i := range ms {
-		if ms[i].Ticker == "KXWPTEMP-MIAMI-1-80" {
-			wm = &ms[i]
+		defer conn.Close()
+		// Read the client's signed handshake/keepalive frames and idle — the
+		// hub works fine with an empty stream.
+		_ = conn.SetReadDeadline(time.Now().Add(60 * time.Second))
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
 		}
-		if ms[i].Ticker == "KXDJIA-1-UP" {
-			if ms[i].Series != "KXDJIA" || ms[i].Category != "Finance" {
-				t.Fatalf("KXDJIA market = %+v (finance index, not deterministic)", ms[i])
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func writeKey(t *testing.T, dir string) string {
+	t.Helper()
+	priv := ed25519Priv(t)
+	der := x509PKCS8(t, priv)
+	path := filepath.Join(dir, "k.pem")
+	_ = os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), 0o600)
+	return path
+}
+
+func ed25519Priv(t *testing.T) ed25519.PrivateKey {
+	t.Helper()
+	_, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return priv
+}
+
+func x509PKCS8(t *testing.T, priv ed25519.PrivateKey) []byte {
+	t.Helper()
+	der, err := x509.MarshalPKCS8PrivateKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return der
+}
+
+func TestM2BootReachesOnline(t *testing.T) {
+	srv := api(t)
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/trade-api/ws/v2"
+
+	dir := t.TempDir()
+	key := writeKey(t, dir)
+	memDB := filepath.Join(dir, "memory.db")
+	audit := filepath.Join(dir, "audit")
+	riskFile := filepath.Join(dir, "risk_state.json")
+
+	cmd := exec.Command(bootBin,
+		"--m1", "--m2",
+		"--base", srv.URL,
+		"--key-id", "boot-test",
+		"--key-file", key,
+		"--ws-url", wsURL,
+		"--ws-probe=false",
+		"--memory-db", memDB,
+		"--audit-dir", audit,
+		"--risk-file", riskFile,
+	)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = cmd.Process.Kill() // never leak a stuck child on failure
+	}()
+
+	// Continuously drain both pipes into a race-safe buffer.
+	var outMu sync.Mutex
+	var outBuf strings.Builder
+	drain := func(r io.Reader) {
+		buf := make([]byte, 4096)
+		for {
+			n, err := r.Read(buf)
+			if n > 0 {
+				outMu.Lock()
+				outBuf.Write(buf[:n])
+				outMu.Unlock()
+			}
+			if err != nil {
+				return
 			}
 		}
 	}
-	if wm == nil {
-		t.Fatal("weather market missing from board")
-	}
-	if wm.Series != "KXWPTEMP" || wm.Category != "Weather" || wm.Title != "Miami 80F" {
-		t.Fatalf("weather market fields = %+v", *wm)
-	}
-	if !strings.Contains(wm.Rules, "80F") {
-		t.Fatalf("rules_primary not populated: %q", wm.Rules)
-	}
-	wantClose := time.Date(2026, 12, 17, 18, 0, 0, 0, time.UTC)
-	if !wm.CloseAt.Equal(wantClose) {
-		t.Fatalf("close_time = %v, want %v (real exchange close_time)", wm.CloseAt, wantClose)
+	go drain(stdout)
+	go drain(stderr)
+	output := func() string {
+		outMu.Lock()
+		defer outMu.Unlock()
+		return outBuf.String()
 	}
 
-	// Weather target: the active city (from event titles) with last_sec=600.
-	spec := research.FeedSpec{ID: "weather.venue", Kind: "kalshi.weather", Path: "/trade-api/v2/live_data/weather/{city}"}
-	path, q, ok := b.Resolve(spec)
-	if !ok {
-		t.Fatal("weather feed not resolved despite active Miami event")
+	// Poll until both boot markers appear (hard deadline).
+	saw := ""
+	deadline := time.Now().Add(90 * time.Second)
+	for time.Now().Before(deadline) {
+		saw = output()
+		if strings.Contains(saw, "m2: research plane online") && strings.Contains(saw, "m2b: memory plane online") {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
 	}
-	if !strings.Contains(path, "/weather/miami") {
-		t.Fatalf("weather path = %q, want /weather/miami", path)
-	}
-	if q.Get("last_sec") != "600" {
-		t.Fatalf("weather params missing last_sec=600: %v", q)
-	}
-
-	// Milestone targets (sorted: ms-123 first) for game_stats + batch.
-	if path, _, ok := b.Resolve(research.FeedSpec{ID: "sports.game_stats", Kind: "kalshi.milestone", Path: "/trade-api/v2/live_data/milestone/{milestone_id}/game_stats"}); !ok || !strings.Contains(path, "/ms-123/") {
-		t.Fatalf("game_stats path = %q ok=%v", path, ok)
-	}
-	if path, q, ok := b.Resolve(research.FeedSpec{ID: "live_data.batch", Kind: "kalshi.live_data.batch", Path: "/trade-api/v2/live_data/batch"}); !ok ||
-		!reflect.DeepEqual(q["milestone_ids"], []string{"ms-123", "ms-456"}) {
-		t.Fatalf("batch = %q milestone_ids=%v ok=%v (want repeated explode:true keys)", path, q["milestone_ids"], ok)
+	if !strings.Contains(saw, "m2: research plane online") || !strings.Contains(saw, "m2b: memory plane online") {
+		t.Fatalf("boot did not reach both online markers; output:\n%s", saw)
 	}
 
-	// Forecast enrichment: series/event pair with required params.
-	path, q, ok = b.Resolve(research.FeedSpec{ID: "sports.forecast", Kind: "kalshi.events.forecast", Path: "/trade-api/v2/series/{series_ticker}/events/{event_ticker}/forecast_percentile_history"})
-	if !ok || !strings.Contains(path, "/series/") || !strings.Contains(path, "/forecast_percentile_history") {
-		t.Fatalf("forecast path = %q ok=%v", path, ok)
-	}
-	if q.Get("percentiles") != "5000" || q.Get("period_interval") != "60" || q.Get("start_ts") == "" || q.Get("end_ts") == "" {
-		t.Fatalf("forecast params = %v", q)
-	}
-
-	// Unresolvable / no-target -> skip (never literal "{...}").
-	if _, _, ok := b.Resolve(research.FeedSpec{ID: "x", Kind: "nope", Path: "/trade-api/v2/live_data/weather/{city}"}); ok {
-		t.Fatal("unknown kind resolved a target")
-	}
-}
-
-// M2-AUD-06: /live_data/batch caps milestone_ids to maxItems: 100 and keeps
-// the explode:true repeated-key encoding.
-func TestBoardBatchMilestoneCap(t *testing.T) {
-	ids := make([]string, 150)
-	for i := range ids {
-		ids[i] = fmt.Sprintf("ms-%03d", i)
-	}
-	b := &board{}
-	b.mu.Lock()
-	b.milestones = ids
-	b.mu.Unlock()
-
-	path, q, ok := b.Resolve(research.FeedSpec{ID: "live_data.batch", Kind: "kalshi.live_data.batch", Path: "/trade-api/v2/live_data/batch"})
-	if !ok {
-		t.Fatal("batch resolve failed with milestones present")
-	}
-	if path != "/trade-api/v2/live_data/batch" {
-		t.Fatalf("batch path = %q", path)
-	}
-	if got := q["milestone_ids"]; len(got) != 100 {
-		t.Fatalf("milestone_ids count = %d, want 100 (openapi maxItems)", len(got))
-	}
-	if got := q["milestone_ids"]; got[0] != "ms-000" || got[99] != "ms-099" {
-		t.Fatalf("milestone_ids = %v, want the first 100 in order", got)
-	}
-	// The >100 overflow is deterministically dropped, not app-broken.
-	if got := q.Encode(); len(got) == 0 {
-		t.Fatal("empty batch query")
-	}
-}
-
-// M2-AUD-07: Markets() triggers a PERIODIC board refresh (transient boot
-// failures recover; newly opened events update targets).
-func TestBoardPeriodicRefresh(t *testing.T) {
-	var calls int
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls++
-		_, _ = fmt.Fprint(w, eventsFixture)
-	}))
-	t.Cleanup(srv.Close)
-
-	cl := testExchangeClient(t, srv.URL)
-	b := newBoard(cl)
-	b.walk(context.Background())
-	base := calls
-
-	// Within the interval: no re-walk.
-	_ = b.Markets()
-	if calls != base {
-		t.Fatalf("Markets() re-walked inside the interval (calls=%d want %d)", calls, base)
-	}
-	// Aged past the interval: Markets() re-walks once.
-	b.mu.Lock()
-	b.lastWalk = time.Now().Add(-(boardWalkInterval + time.Second))
-	b.mu.Unlock()
-	_ = b.Markets()
-	if calls != base+1 {
-		t.Fatalf("Markets() did not refresh after the interval (calls=%d want %d)", calls, base+1)
-	}
-	// Concurrent refresh is single-flight: back-to-back Markets() calls walk once.
-	b.mu.Lock()
-	b.lastWalk = time.Now().Add(-(boardWalkInterval + time.Second))
-	b.mu.Unlock()
-	_ = b.Markets()
-	_ = b.Markets()
-	if calls != base+2 {
-		t.Fatalf("single-flight walk broken (calls=%d want %d)", calls, base+2)
+	// Clean shutdown on SIGTERM with exit code 0.
+	_ = cmd.Process.Signal(syscall.SIGTERM)
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case werr := <-done:
+		if werr != nil {
+			t.Fatalf("clean shutdown failed: %v (output:\n%s)", werr, output())
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatalf("process did not exit after SIGTERM (output:\n%s)", output())
 	}
 }

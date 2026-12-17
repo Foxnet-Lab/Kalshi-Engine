@@ -1,0 +1,15 @@
+{
+  "order": {
+    "order_id": "01a270af-ef60-7ba0-8e3d-79ac47f3f9b1",
+    "client_order_id": "kalshi_7",
+    "ticker": "KXA",
+    "side": "yes",
+    "status": "resting",
+    "book_side": "bid",
+    "outcome_side": "yes",
+    "initial_count_fp": "3.00",
+    "fill_count_fp": "0.00",
+    "remaining_count_fp": "3.00",
+    "yes_price_dollars": "0.5500"
+  }
+}
