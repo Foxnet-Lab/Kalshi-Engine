@@ -12,7 +12,7 @@ It also ships with a per-agent (`RESEARCH`/`VERIFIER`/`COMMUNICATOR`/`UNDERWRITE
 
 ---
 
-## 🧠 The Four Planes (all real, all in `code/`)
+## The Four Planes (all real, all in `code/`)
 
 <p align="center">
   <img src="assets/four-planes.jpg" alt="Four Planes — Read • Decision • Research • Memory — Zero CGO" width="100%"/>
@@ -20,12 +20,12 @@ It also ships with a per-agent (`RESEARCH`/`VERIFIER`/`COMMUNICATOR`/`UNDERWRITE
 
 | Plane | What it does | Status |
 |---|---|---|
-| **Read** | Book hub (seq-gapped stream, snapshot-first WS client, REST fallback sweeper), 6 canonical `/live_data/*` endpoints, QPU prior loader | ✅ M1-M2 shipped |
-| **Decision** | Pure `Decide()` gates 1–10 + `DecideExit()` E1–E5, durable risk ledger, §8 calibration / §8.1 forward-only edge policy, lane freeze sentinels, sizing, exits | ✅ M3 + M5 shipped |
-| **Research** | Context assembler → Researcher → Communicator → Verifier pipeline, deterministic rule solver, v2 budgeted underwriter (I4) | ✅ M2 shipped |
-| **Memory** | Pure-Go SQLite WAL stores (append-only, trigger-enforced), entity resolution (§15.7), analog vectors, §15.8 hypothesis/reflection loop, piece-of-the-past replay | ✅ M2b + M5 shipped |
-| **Operator** | Copilot (inform / inject / two-phase directives, `0600` socket) + 6-tab multitab lipgloss TUI (`CONSOLE`/`MEMORY`/`AGENTS`/`STATUS`/`TRADES`/`CALIBRATION`) with live telemetry attachment | ✅ M2c + M5 shipped |
-| **Write** | `ExecutionGateway`: single boundary for real orders under the §18.5.1 three-key gate, V2 order lifecycle, paper fills/exits, kill switch, graduation ladder | ✅ M4 shipped (paper-first; live canary pending) |
+| **Read** | Book hub (seq-gapped stream, snapshot-first WS client, REST fallback sweeper), 6 canonical `/live_data/*` endpoints, QPU prior loader | M1-M2 shipped |
+| **Decision** | Pure `Decide()` gates 1–10 + `DecideExit()` E1–E5, durable risk ledger, §8 calibration / §8.1 forward-only edge policy, lane freeze sentinels, sizing, exits | M3 + M5 shipped |
+| **Research** | Context assembler → Researcher → Communicator → Verifier pipeline, deterministic rule solver, v2 budgeted underwriter (I4) | M2 shipped |
+| **Memory** | Pure-Go SQLite WAL stores (append-only, trigger-enforced), entity resolution (§15.7), analog vectors, §15.8 hypothesis/reflection loop, piece-of-the-past replay | M2b + M5 shipped |
+| **Operator** | Copilot (inform / inject / two-phase directives, `0600` socket) + 6-tab multitab lipgloss TUI (`CONSOLE`/`MEMORY`/`AGENTS`/`STATUS`/`TRADES`/`CALIBRATION`) with live telemetry attachment | M2c + M5 shipped |
+| **Write** | `ExecutionGateway`: single boundary for real orders under the §18.5.1 three-key gate, V2 order lifecycle, paper fills/exits, kill switch, graduation ladder | M4 shipped (paper-first; live canary pending) |
 
 <p align="center">
   <img src="assets/win-the-edge.jpg" alt="Win the Edge. Prove It Forward. — Paper-First • Three-Key Gate • Full Audit Replay" width="100%"/>
@@ -35,7 +35,7 @@ It also ships with a per-agent (`RESEARCH`/`VERIFIER`/`COMMUNICATOR`/`UNDERWRITE
 
 ---
 
-## ⚛️ THE QUANTUM EDGE — `qpu-worker/` + the engine seam
+## THE QUANTUM EDGE — `qpu-worker/` + the engine seam
 
 <p align="center">
   <img src="assets/quantum-priors.jpg" alt="Off-Exchange Quantum Priors — Zero Runtime QPU Dependency" width="100%"/>
@@ -67,7 +67,7 @@ Yes, actual quantum. Kalshi-Engine doesn't punt the hard part to a hype slide �
 
 ---
 
-## 🏆 Scoreboard — what's already shipped
+## Scoreboard — what's already shipped
 
 | Milestone | Delivered | Proof it works |
 |---|---|---|
@@ -85,7 +85,7 @@ Yes, actual quantum. Kalshi-Engine doesn't punt the hard part to a hype slide �
 
 ---
 
-## 🎯 M3 → M6 status & release path
+## M3 → M6 status & release path
 
 The v2.7/v2.8 normative additions are now implemented (not "next"):
 
@@ -99,7 +99,7 @@ Relevant reading: [`AGENTS.md`](./AGENTS.md) (engineering rules + handoff gates)
 
 ---
 
-## 🚀 Quickstart
+## Quickstart
 
 ```bash
 make test            # fast gate: go vet+unit (code/) + qpu pytest
@@ -127,7 +127,7 @@ go run ./cmd/kalshi --qpu-feed ../artifacts/qpu_priors.json --qpu-lane-mode shad
 
 ---
 
-## 📚 The Bible
+## The Bible
 
 - **`BUILD-SPEC-V2.md`** — the v2 ground-up rebuild spec: invariants I1–I11, the pure `Decide()` gate chain, risk ledger, calibration (§8), memory plane (§15), token-budget governor (§12.10), dormant copilot (§17), replay harness (§19.1). v2.6 decisions locked; **v2.7+v2.8 proposed revision** adopts §8.1 / §15.8 / §18.5.1 / §10.4 (web-search seam) / §10.5 (change-gated batching).
 - **`docs/QPU-ENHANCEMENT-SPEC.md`** — the full quantum-prior seam: mandates, invariant matrix, worker isolation.
@@ -135,7 +135,7 @@ go run ./cmd/kalshi --qpu-feed ../artifacts/qpu_priors.json --qpu-lane-mode shad
 
 ---
 
-## ⚠️ Responsible-operator note
+## Responsible-operator note
 
 This is a **prediction-market betting engine**, not a savings account. It is **paper-first by design** (I8), shipping with dry-run as the default and live trading locked behind the three-key gate §18.5.1 + `--allow-real`. The edge is fought for in the calibration lane before it ever reaches a size — that discipline is the whole point. Trade what you can afford to lose; the engine will not protect you from your own limits, and the v1 diary is a constant reminder of why the caps are enforced against the *live account*, not local memory.
 
