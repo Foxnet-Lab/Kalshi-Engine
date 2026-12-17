@@ -22,19 +22,38 @@ go run ./cmd/kalshi replay --verify-golden
 # Offline boot smoke — no credentials, exit 0 required
 go run ./cmd/kalshi --no-net
 
-# Demo credentials + read-only endpoint-cost / V2 endpoint probe
+# Demo credentials + read-only endpoint-cost / order surface / V2 endpoint probe
 export KALSHI_KEY_ID="<demo-key-id>"
 export KALSHI_KEY_FILE="$HOME/.keys/kalshi-demo.pem"   # mode 0600
 go run ./cmd/demo-preflight --json
+# Optional hard fail when Demo is in a maintenance/shard-0 pause:
+#   go run ./cmd/demo-preflight --require-trading-active
 ```
 
 **Pre-flight pass:** replay `verdict: PASS` with golden
 `934739fe764b7db3f01bbf56ca3e980e0bd19aa480a3c0e9ec8a1ca8aaaf3548`;
-`--no-net` exit `0`; `demo-preflight` exit `0` and reports all six V2 endpoints
-present (`/portfolio/events/orders`, `/portfolio/events/orders/{order_id}`,
-`/amend`, `/decrease`, `/with_exit_trigger`,
-`/portfolio/order_groups/create`). Exit `2` = missing env creds; exit `1` =
-auth/API failure or missing V2 endpoint — stop and fix before soak.
+`--no-net` exit `0`; `demo-preflight` exit `0` and reports:
+
+- `default_cost > 0` (expected `10`) from `/account/endpoint_costs`.
+- The non-default V2 sentinel **`DELETE /portfolio/events/orders/{order_id}`**
+  matched by exact method + path (accepts `{order_id}` or `:order_id`) with
+  `cost == 2` and strictly scoped to `/portfolio/events/orders*` (never
+  `/margin/*`, never ignoring the HTTP method).
+- Default-cost (10-token) V2 write endpoints reported as `default_cost (10)`
+  when omitted from `endpoint_costs[]`: `POST /portfolio/events/orders`,
+  `POST /portfolio/events/orders/{order_id}/amend`,
+  `POST /portfolio/events/orders/{order_id}/decrease`,
+  `POST /portfolio/events/orders/with_exit_trigger`,
+  `POST /portfolio/order_groups/create`.
+- Read-only authorized probes `GET /portfolio/order_groups` (`200`) and
+  `GET /portfolio/orders?limit=1` (`200`).
+- `GET /exchange/status` HTTP `503` with a valid ExchangeStatus JSON body is
+  reported as a maintenance/shard-0 pause (default pass; add
+  `--require-trading-active` to exit `1` when `trading_active == false`).
+
+Exit `2` = missing env creds; exit `1` = auth/API/transport failure, missing
+sentinel, failed read probe, or (with `--require-trading-active`)
+`trading_active=false` — stop and fix before soak.
 
 ## 2. 48-hour Demo soak
 
