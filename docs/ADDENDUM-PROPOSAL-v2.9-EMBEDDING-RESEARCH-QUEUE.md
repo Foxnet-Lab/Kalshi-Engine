@@ -40,6 +40,7 @@ Extends §10.5. §10.5's change gate, `--llm-batch-max`, and `--llm-batch-wait-m
 
 ### 10.6.1 Transport batching (normative)
 
+- **Grouping prefers same-series / same-domain markets before packing mixed items.** Packing coherent items improves prompt coherence, keeps the shared context small (one series' rules + shared event facts instead of unrelated bundles), and preserves the §10.5 event-level sharing benefit. Mixed-series packing only fills leftover batch capacity.
 - `Provider` gains an optional interface; providers that do not implement it fall back to per-prompt calls:
 
 ```go
@@ -50,12 +51,15 @@ type BatchProvider interface {
 
 - A batch is sent as **one** chat completion whose user message contains a JSON array of labelled contexts and whose instruction demands `{"results":[{"id":..,"p_raw":..}]}`. Maximum **8** items per request (`--llm-batch-request-size`, range 1–16).
 - **Per-item validation is mandatory.** Any id missing, duplicated, or out of `[0,1]` is retried **individually** through `Complete` before the pass may emit. A batch never degrades a single market's record.
+- **Batch-parse circuit breaker (automatic, per provider).** If a provider fails batch JSON parsing or per-item `id` validation **3 consecutive times**, the runtime automatically degrades `--llm-batch-request-size` to **`1`** for that provider for a cooldown window (default **10 min**), and emits a single `llm.batch.degraded` audit line (`provider`, `consecutive_failures`, `cooldown_s`, effective `batch_request_size`). This stops per-item fallback retries from repeatedly re-sending and double-burning tokens on a provider that cannot honour the batch contract. When the cooldown expires, one probe batch (size 2) tests recovery; a success restores the configured size, a failure re-arms the cooldown. `llm.batch.degraded` is the durable observability record — no per-failure spam.
 - **Provenance stays per-ticker.** `PromptHash` is the individual context hash, not the batch hash; `PassID` is unique per ticker; one `research.read` per ticker (I7). The batch id is recorded on the request event only.
-- **Determinism:** the batch prompt is recorded byte-for-byte in the audit event so replay can reproduce the exact request without re-deriving grouping.
+- **Determinism:** the batch prompt is recorded byte-for-byte on the `llm.batch` audit event so replay can reproduce the exact request without re-deriving grouping (§14, §6 below).
 
 ### 10.6.2 Bounded parallel fan-out (normative)
 
-- Communicator and Verifier calls for the strikes of one series group run **concurrently** under a semaphore of `--llm-fanout` (default **4**, max 8), reusing the existing `--workers` ceiling as the outer bound.
+- **Concurrency is enforced per provider**, via `provider.max_inflight` (config `models.providers.<id>.max_inflight`, default **1**; e.g. **`1` for `freeinference.org`** — one shared free slot — and **`4`** for multi-slot providers). `--llm-fanout` is the outer bound for multi-slot providers (default **4**, max 8), reusing the existing `--workers` ceiling as the outer bound. Effective per-provider concurrency = `min(provider.max_inflight, --llm-fanout)`.
+- On a **1-slot provider (`max_inflight = 1`), `--llm-fanout` provides no wall-clock speedup**: calls still serialize on the provider. §10.6.1 transport batching (8/req) is the primary throughput lever there (~9–13 calls / ~10–13 s per cycle).
+- Communicator and Verifier calls for the strikes of one series group run **concurrently** up to the provider cap.
 - Fan-out is per series group; a group's results are joined before the next group starts, so the researcher's shared read remains the ordering point.
 - Every fanned-out call keeps its own correlation id and emits its own event; a failure in one strike never suppresses another strike's events.
 
@@ -69,9 +73,10 @@ type BatchProvider interface {
 | Path | Calls per 30 s cycle (33 changed markets) | Wall clock @1 s/call |
 |---|---:|---:|
 | Today (serial, per-strike) | 70–100 | 70–100 s |
-| + bounded fan-out (4) | 70–100 | ~18–25 s |
-| + transport batching (8/req) | ~9–13 | ~9–13 s |
-| Both | ~9–13 | **~3–5 s** |
+| + bounded fan-out (4, multi-slot provider only) | 70–100 | ~18–25 s |
+| + transport batching (8/req) | ~9–13 | ~10–13 s |
+| Both, multi-slot provider (`max_inflight ≥ 4`) | ~9–13 | **~3–5 s** |
+| Both, 1-slot provider (`max_inflight = 1`, e.g. `freeinference.org`) | ~9–13 | **~10–13 s** (fan-out gives no wall-clock gain) |
 
 ---
 
@@ -95,6 +100,7 @@ type Embedder interface {
 - **`vector_version` is bound to the embedder, not to the flag.** `bge-m3` writes `2.0`; deterministic writes `1.0`. Index build and `AnalogQuery` filter on exact version (§15.4 already forbids silent mixing); a mismatch is a hard error, never a fallback.
 - **BGE-M3 is not Matryoshka-trained.** Truncating 1024 → 768 is **prohibited**; there is no dimension knob. Any future dimension change is a new `vector_version` + full re-index.
 - **No cross-model retrieval.** BGE document vectors are queried only by BGE query vectors. Dual-index + rank fusion is explicitly out of scope for v2.9.
+- **Variable-dimension audit note (normative):** `internal/embed` and `vector_records` must use dynamic `[]float32` sized by `Embedder.Dim()` — never fixed-size arrays. Before 1024-d `vector_version: "2.0"` lands, audit out every hardcoded `[8]float32` (or other fixed-length) assumption in the embedder, memory store, HNSW index, and serialization path, and add a dimension round-trip test that rejects a length mismatch on write and read.
 
 ### 15.9.2 Text construction
 
@@ -147,13 +153,20 @@ CREATE TABLE embed_jobs (
 - `UNIQUE(ticker, fingerprint, …)` gives idempotent enqueue: a duplicate `book.record` cannot create a second job.
 - A **newer fingerprint for the same ticker supersedes** a still-`pending` job (the old row is marked `done` with `last_error='superseded'`), so the queue never embeds stale context.
 - `status` transitions are the only mutation on this table; it is derived data and may be rebuilt from `market_records` + `research.read`.
+- **Boot crash recovery (normative):** on worker startup, run a recovery sweep resetting any rows stranded by a crash/SIGKILL:
+
+```sql
+UPDATE embed_jobs SET status = 'pending', updated_at = ? WHERE status = 'inflight';
+```
+
+`attempts` is left unchanged by this sweep so a clean restart does not consume retry budget (an interrupted attempt may or may not have reached the provider); if the same row is stranded repeatedly, normal `--embed-max-attempts` handling caps it. A clean `SIGTERM` shutdown must also complete this sweep so a normal restart never permanently strands an `inflight` job.
 
 ### 15.10.2 Worker
 
 - **One worker, one in-flight request** (`--embed-max-inflight 1`). No unbounded concurrency against a free slot.
 - **Token-budgeted batching:** fill until `--embed-batch-tokens 8000` **or** `--embed-batch-max 32` **or** `--embed-flush-ms 250` since the first pending job. Per-text cap 8K; a single oversized text is its own request.
 - **Retry:** `429`/`5xx`/timeout → exponential backoff with jitter (500 ms base, ×2, cap 30 s), honor `Retry-After`, max `--embed-max-attempts 5`, then `failed` and a durable audit event. `4xx` other than 429 → immediate `failed` (no retry storm).
-- **Backpressure:** `--embed-queue-cap 1000` pending rows. On overflow, drop the **oldest superseded-by-fingerprint** job first; never block the audit bus or the sweep.
+- **Backpressure:** `--embed-queue-cap 1000` `pending` rows. On overflow, **evict the oldest `pending` row (FIFO tail-drop)**, mark it `failed` with `last_error = 'queue_overflow'`, and increment `dropped_total`. (Superseded rows are already `done` and are not candidates.) Never block the audit bus or the sweep.
 - **No hot-path blocking:** `AnalogQuery` for a fingerprint whose vector is not `done` returns the documented no-analog path. The research pass never waits on the embedder.
 
 ### 15.10.3 Heartbeat
@@ -161,13 +174,14 @@ CREATE TABLE embed_jobs (
 - Emit `embed.heartbeat` every `--embed-heartbeat-s 15` (lossy bus class) with: `queue_depth`, `oldest_pending_age_s`, `inflight`, `requests_per_min`, `tokens_per_min`, `p50_ms`, `p95_ms`, `last_success_ts`, `error_count_24h`, `dropped_total`.
 - Heartbeat is **observability only** — never a decision input.
 
-### 15.10.4 Shared-slot arbitration
+### 15.10.4 Shared-slot arbitration — research first, bounded fairness
 
 When chat and embeddings share one provider slot:
 
-- A single provider-wide semaphore (1) is authoritative; the router and the embedder both acquire it.
-- **Embedding requests go first** in the FIFO. They are short and bounded (≤ 8K tokens, ~0.3–1.5 s), so prioritising them costs a research pass at most ~1 s; the reverse would delay every vector behind a multi-second LLM call.
-- The heartbeat exposes queue delay so slot contention is visible, not inferred.
+- A single provider-wide semaphore (`provider.max_inflight`, **1** for `freeinference.org`) is authoritative; the router and the embedder both acquire it.
+- **Live LLM research/exit passes acquire the slot ahead of background `embed_jobs` batches.** A delayed research pass misses live mispricings; a delayed embedding only degrades `AnalogQuery` gracefully to the documented no-analog path — so research-first is the correct priority.
+- **Bounded fairness (no starvation):** under sustained research bursts, guarantee embed progress with a reservation — at most **1 embed batch every N research calls** (N default 5) **or** whenever the research queue is idle — so `oldest_pending_age_s` stays bounded without delaying live cycles.
+- The heartbeat exposes queue delay and embed wait time so slot contention is visible, not inferred.
 
 ### 15.10.5 Replay
 
@@ -200,7 +214,7 @@ When chat and embeddings share one provider slot:
 | `--embed-queue-cap` | `1000` | pending-row backpressure cap |
 | `--embed-heartbeat-s` | `15` | heartbeat cadence |
 | `--llm-batch-request-size` | `8` | items per batched LLM request (1 disables transport batching) |
-| `--llm-fanout` | `4` | concurrent per-strike calls (max 8) |
+| `--llm-fanout` | `4` | concurrent per-strike calls, outer bound (max 8); effective = `min(provider.max_inflight, --llm-fanout)` |
 
 ### §18.4 config
 
@@ -214,7 +228,13 @@ When chat and embeddings share one provider slot:
     "flush_ms": 250,
     "max_inflight": 1
   },
-  "models": { "batch_request_size": 8, "fanout": 4 }
+  "models": {
+    "batch_request_size": 8,
+    "fanout": 4,
+    "providers": {
+      "freeinference": { "max_inflight": 1 }
+    }
+  }
 }
 ```
 
@@ -224,10 +244,11 @@ When chat and embeddings share one provider slot:
 EvEmbedJob       EventType = "embed.job"        // enqueue|supersede|done|failed (durable)
 EvEmbedRequest   EventType = "embed.request"    // batch sent: ids, token count, model, vector_version
 EvEmbedHeartbeat EventType = "embed.heartbeat"  // lossy, 15s
-EvLLMBatch       EventType = "llm.batch"        // batch sent: ids, prompt hash, model (durable)
+EvLLMBatch       EventType = "llm.batch"        // batch sent: ids, prompt bytes, model (durable)
+EvBatchDegraded  EventType = "llm.batch.degraded" // batch-parse breaker tripped (§10.6.1, durable)
 ```
 
-Payloads are versioned independently; `embed.request` carries the full prompt bytes for replay (I7).
+Payloads are versioned independently. **JSONL hygiene:** `embed.request` logs `job_ids`, `text_hashes`, `token_count`, `model`, and `vector_version` — **not** duplicated full raw prompt bytes (the text lives once in `embed_jobs`, avoiding ~75–100 MB/day of redundant JSONL bloat). Verbatim prompt bytes are recorded **only** on `llm.batch` (needed for I7 replay of the batched LLM request).
 
 ---
 
@@ -260,12 +281,14 @@ Payloads are versioned independently; `embed.request` carries the full prompt by
 |---|---|
 | `TestBatchProviderPerItemFallback` | a batch with one malformed item retries that item alone; every ticker still gets exactly one `research.read` |
 | `TestFanoutIsolation` | one failing strike does not suppress another strike's `communicator.estimate` / `verifier.verdict` |
+| `TestBatchParseCircuitBreaker` | 3 consecutive malformed batch responses degrade that provider to `batch_request_size = 1` for the cooldown, emit one `llm.batch.degraded`, and never enter an infinite retry storm |
 | `TestBatchPromptRecordedVerbatim` | replay reconstructs the batch request from the audit line without re-deriving grouping |
 | `TestEmbedDedupeByFingerprint` | duplicate `book.record` creates one job; newer fingerprint supersedes a pending job |
 | `TestEmbedNoMixedVersions` | `AnalogQuery` never returns a vector whose `vector_version` differs from the probe's |
 | `TestEmbedReplayNoNetwork` | replay with the provider stubbed to panic completes from stored vectors |
-| `TestEmbedBackpressure` | queue at cap drops superseded rows, never blocks the bus |
-| `TestSharedSlotPriority` | with concurrency 1, an embed request issued during a chat call starts first after the current call and adds < 2 s |
+| `TestEmbedBackpressure` | queue at `--embed-queue-cap` evicts the oldest `pending` row (FIFO tail-drop) as `failed`/`queue_overflow`, increments `dropped_total`, and never blocks the bus |
+| `TestEmbedInflightCrashRecovery` | `inflight` rows left in `embed_jobs` at boot reset to `pending` and drain cleanly without consuming retry budget |
+| `TestSharedSlotResearchPriority` | with concurrency `1`, a queued LLM research call acquires the slot ahead of a pending embed batch, while bounded fairness (1 embed per N research calls / idle) still drains embeds without starvation |
 | `TestEmbedFallbackOnMissingKey` | absent key boots deterministic `1.0`, no error spam, no mixed index |
 
 ---
