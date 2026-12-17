@@ -7,7 +7,7 @@
 - **OpenCode (Builder):** Implements approved specs on feature branches, runs verification checks, and opens diffs/PRs.
 
 ## Normative Sources
-- `BUILD-SPEC-V2.md` (v2.6) is the source of truth for the four-plane architecture (Read, Decision, Write, Memory), invariants I1–I11, pure `Decide()` gate chain, token-budget governor (§12.10), and replay harness (§19.1).
+- `BUILD-SPEC-V2.md` (v2.7 proposed revision — adopts §8.6, §15.8, §18.5.1; v2.6 decisions remain locked) is the source of truth for the four-plane architecture (Read, Decision, Write, Memory), invariants I1–I11, pure `Decide()` gate chain, token-budget governor (§12.10), and replay harness (§19.1).
 - `docs/CODE-M0.md` tracks scaffold status and remaining M0/M1 tasks.
 - `contracts/qpu_priors.schema.json` + `docs/QPU-ENHANCEMENT-SPEC.md` govern the offline QPU artifact-drop seam. Never couple runtime trading logic directly to Python/Qiskit; `code/` must fall back 100% classically if `artifacts/` is missing or stale.
 

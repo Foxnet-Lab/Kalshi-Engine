@@ -1,7 +1,7 @@
 # Kalshi Engine v2 — Ground-Up Rebuild Specification
 
 **Date:** 2026-12-14
-**Status:** v2.6 — decisions locked (Go single binary · spec lives here · paper-first sequencing). **v1.9 review pass** applied 2026-12-14 (per `docs/BUILD-SPEC-V2-CRITIQUE.md`): §6.1 ExitChain (`DecideExit` E1–E5), correlated event/series caps + I6 extension (B5), risk-file ownership table (B1), underwriter budget = approved placements only (B2), immutable cap floor (G7), replay positive-control fixtures (B4), vector/analog append-only carve-out (G1), seeded-calibration weights + shrinkage (G2), unified demo/live gating (G3), fee boot-validation (G4), demo-parity + prod read-only scale validation (G5/G6), §18.6 hardening. **v2.0 correctness pass** applied 2026-12-14 (live-exchange-docs alignment + internal-consistency review): fee model corrected to per-fill `ceil(M·0.07·C·P·(1−P))` to $0.0001 with per-series multiplier and maker-pays (no maker rebate) (F1); V2 order semantics — side = YES leg only, required `time_in_force`/`self_trade_prevention_type`, `reduce_only`=IOC-only, outcome-unknown no-blind-resubmit protocol (F2); book-hub applier seq-based gap detection, no clock-discard, no new-level resnapshot churn, subscription-fixed `update_interval_ms`, conflated-cross tolerance in gate 4 (F3); balance dedicated bucket (F4); recommended `external-api.*` hosts + user-ws fill/order hosts (F5); MLB season example fixed (F6); anti-martingale unified to adverse-move only with `--reentry-min-age` (F7); `--exit-strategy` — no mode disables exits (F8); DecideExit E3 discretionary-only + `--ack-exit-loss` escape (F9); copilot reads P4 (F10); batch split rule + cancel=2/item (F11); v1 `proxySchemaReload` removed (F12); `Book.Seq` is int64 (F13); ledger example made consistent + `--max-daily-exposure` vs `--max-daily-loss` realized-stop split (F14/F15); CONSOLE reachable via `=`/`+` (F16); book-event downsample + audit-volume math (F17). Normative exchange contract (§12, re-checked 2026-12-14 against live docs: API Keys, Rate Limits, API Environments, Orderbook Updates, Create Order V2, Order Errors, Fee Rounding, kalshi.com/fee-schedule), configuration contract (§18), replay harness (§19.1), sports entity/facts schema (§15.7), resilience & degraded modes (§18.7).
+**Status:** v2.6 — decisions locked (Go single binary · spec lives here · paper-first sequencing). **v2.7 proposed revision** (2026-12-16): three adopted-but-unimplemented normative additions preserving I1–I11 + four-plane boundaries — **§15.8** Falsifiable Hypothesis & Settlement Reflection Loop (M2b/M5), **§8.6** Forward-Only Edge Policy & Sample-Floor Gate (M3/M5), **§18.5.1** Three-Key Live Arming, Kill-Switch File & Graduation Ladder (M3). Neither adds a new plane nor mutates an invariant; both extend the existing Read/Decision/Memory seams (see the sections themselves). **v1.9 review pass** applied 2026-12-14 (per `docs/BUILD-SPEC-V2-CRITIQUE.md`): §6.1 ExitChain (`DecideExit` E1–E5), correlated event/series caps + I6 extension (B5), risk-file ownership table (B1), underwriter budget = approved placements only (B2), immutable cap floor (G7), replay positive-control fixtures (B4), vector/analog append-only carve-out (G1), seeded-calibration weights + shrinkage (G2), unified demo/live gating (G3), fee boot-validation (G4), demo-parity + prod read-only scale validation (G5/G6), §18.6 hardening. **v2.0 correctness pass** applied 2026-12-14 (live-exchange-docs alignment + internal-consistency review): fee model corrected to per-fill `ceil(M·0.07·C·P·(1−P))` to $0.0001 with per-series multiplier and maker-pays (no maker rebate) (F1); V2 order semantics — side = YES leg only, required `time_in_force`/`self_trade_prevention_type`, `reduce_only`=IOC-only, outcome-unknown no-blind-resubmit protocol (F2); book-hub applier seq-based gap detection, no clock-discard, no new-level resnapshot churn, subscription-fixed `update_interval_ms`, conflated-cross tolerance in gate 4 (F3); balance dedicated bucket (F4); recommended `external-api.*` hosts + user-ws fill/order hosts (F5); MLB season example fixed (F6); anti-martingale unified to adverse-move only with `--reentry-min-age` (F7); `--exit-strategy` — no mode disables exits (F8); DecideExit E3 discretionary-only + `--ack-exit-loss` escape (F9); copilot reads P4 (F10); batch split rule + cancel=2/item (F11); v1 `proxySchemaReload` removed (F12); `Book.Seq` is int64 (F13); ledger example made consistent + `--max-daily-exposure` vs `--max-daily-loss` realized-stop split (F14/F15); CONSOLE reachable via `=`/`+` (F16); book-event downsample + audit-volume math (F17). Normative exchange contract (§12, re-checked 2026-12-14 against live docs: API Keys, Rate Limits, API Environments, Orderbook Updates, Create Order V2, Order Errors, Fee Rounding, kalshi.com/fee-schedule), configuration contract (§18), replay harness (§19.1), sports entity/facts schema (§15.7), resilience & degraded modes (§18.7).
 
 **v2.1 fix round** (2026-12-14, follow-up review): maker fee corrected — maker multiplier **defaults to 0** on most series; 0.0175/0.035 only on the documented maker-fee list (takers always 0.07) (R1); user-ws serves `fill`/`user_orders` **only** (error 8 otherwise), `market_positions` stays on the market-data connection (R2); M1 walk cost hedged until `/account/endpoint_costs` resolves flat-vs-per-item billing (≈52 min vs ≈86 h) and the broken M1 table cell repaired (R3); stale per-contract fee formula removed from §9 (R4); gate 3 aligned to ECE/baseline with a defined net-Brier domain baseline (R5); anti-martingale unified to **AND** (`pass_ts − last_fill_at ≥ --reentry-min-age` + changed context fingerprint) across gate 7, the flag, and replay a2 (R6); replay a3 now checks `--max-daily-exposure` and `--max-daily-loss` (R7); `--base` default = `external-api.kalshi.com` (R8); §18.4 config example keys updated (R9); §12.9 diagram is seq-ordered (R10); memory + audit share one book sample → I7 book-path rebuild is exact (R11); `directive.propose`/`directive.affirm` bus events + pending-proposal store (5-min TTL) in `copilot_actions` (R12); balance class = P2, REST+**FIX** bucket note + §12.6 boot-verify list extended (R13); `realized_loss_today` = gross losses only, wins never offset (R14).
 
@@ -225,6 +225,18 @@ Gates E1–E4 are pure; E5 is a request-routing rule. `DecideExit` is included i
 - **Seeded samples count toward `--min-calibration-n` at a stated weight** (default 5 analog seeds ≈ 1 self-settle, per-domain configurable) — otherwise the memory prior is decorative until 20 self-settles. The gate's `n` = self-settles + weighted seeds, reported per lane on the CALIBRATION tab.
 - **Shrinkage:** bins use add-β smoothing (per-domain default) so a 2-sample bin never reads 0-or-1 — with 20 samples across 10 bins raw positive-rates are noise; β keeps early `p_cal` honest and keeps the ECE-based freeze from flapping.
 - Kills I2: the p=0.95 claim maps through a bucket whose positive-rate is far lower — the edge dies before sizing.
+
+### 8.6 Forward-Only Edge Policy & Sample-Floor Gate (Adopted for `M3` / `M5`)
+
+- **Purpose:** Prevent premature live sizing or lane freezing on noisy small samples by gating on strictly forward-settled outcomes.
+- **Forward-only accounting (`I9`):**
+  - Edge Policy metrics count **only** trades settled strictly after placement (`settle_ts > placed_at`). Backtests and historical backfills seed priors (`PriorFor`) only and never waive Edge Policy floors.
+- **Strict sample floors:**
+  - `< 5` forward-settled trades in a `(domain, series, side, edge_bucket)` slice: emit **no** Edge Policy rule (`policy_state = "insufficient_sample"`).
+  - `< 10` forward-settled trades overall for a strategy/lane: emit **no** positive edge verdict and cap allocation at paper/probation tier.
+- **Gate integration (`Decide()`):**
+  - Once `n >= 5` in a slice with negative realized ROI or worse Brier score than entry price, mark slice `frozen` until a re-qualification review passes or new forward samples restore positive edge.
+  - Track `flat_bet_roi` (capital-weighted `sum(pnl)/sum(capital)`) and Brier delta vs. entry price per slice, surfaced in the `MEMORY` and calibration views.
 
 ## 9. Sizing & economics
 
@@ -720,6 +732,19 @@ Kalshi's board spans far more than sports. The memory plane and calibration lane
 
 Each domain's embed feature schema and label tie-out are defined in the registry; `sports.*` additionally stores player/team entities per §15.7 so injuries, benches, trades and venue weather are queryable per entity over time.
 
+### 15.8 Falsifiable Hypothesis & Settlement Reflection Loop (Adopted for `M2b` / `M5`)
+
+- **Purpose:** Turn every executed trade and thematic claim into a point-in-time, auditable learning record without introducing lookahead or unverified prompt drift.
+- **Storage (append-only in `memory.db`, `I9`):**
+  - `hypotheses(hyp_id PK, ticker, series, domain, claim_text, predicted_prob, entry_price, created_at, resolve_by, outcome NULL, resolved_at NULL, source_fact_ids_json)`
+  - `reflections(refl_id PK, hyp_id, series, domain, created_at, lesson_text, brier_delta, tied_out)`
+- **Lifecycle:**
+  - Every filled directional entry auto-files a `hypotheses` row linked to the `ResearchPassID` and `ContextFingerprint` (operators may also file thematic claims via Copilot `inject` with `source_tier = "operator"`).
+  - On `EvSettle` (or authoritative post-close tie-out), auto-resolve matching `hypotheses` rows with `outcome` (`0|1`) and `resolved_at = settle_ts`, compute `brier_delta`, and generate a terse 1–3 sentence `reflections` lesson.
+- **Point-in-time injection (`I9`):**
+  - `ContextBundle` may retrieve at most `3` prior `reflections` for the same `series`/`domain` strictly where `resolved_at <= asOf` and `tied_out == true`.
+  - Reflections are rendered inside `Context.Prompt` (covered by `PromptHash`) and appended to `Context.Fingerprint` per `AGENTS.md` Shared Feature & Prompt Parity.
+
 ## 17. Operator copilot — the dormant watcher (`copilot/copilot.go`)
 
 The copilot is the operator's direct line into the whole program: it watches everything, infers on demand, and can inform, inject, or steer — **but it is frozen until an operator requests it** (I10). It never runs on a timer, never acts on its own, and never bypasses a gate.
@@ -935,6 +960,20 @@ Everything domain-shaped lives in the config file, not code (§16). Shape (abrid
 4. Exchange contract validation (§12.6) + endpoint-cost fetch (§12.3).
 5. Risk ledger loads; boot reconcile succeeds — else **trading locked, engine still serves read planes + copilot** (fail-safe, I1).
 6. Memory DB opens WAL; index rebuilds; audit dir writable.
+
+### 18.5.1 Three-Key Live Arming, Kill-Switch File & Graduation Ladder (Adopted for `M3`)
+
+- **Three-Key Live Arming (all 3 required for real orders):**
+  1. Environment variable: `KALSHI_LIVE=true`
+  2. Config field: `execution.live: true` in `~/.kalshi/config.json`
+  3. Per-order flag: `dry_run == false` (plus existing CLI `--allow-real` check)
+  - Missing any key forces dry-run/paper interception at the single `ExecutionGateway` boundary. Zero implicit bypasses; resting two-sided market-making quotes or exit orders must declare explicit tested execution contracts.
+- **File-based Emergency Kill Switch:**
+  - Check for `KILL_SWITCH` file in repo root or working directory on every decision cycle and immediately before order dispatch.
+  - Presence of `KILL_SWITCH` halts all new entries immediately, logs a durable `system.kill_switch` audit event, and cancels pending non-exit intents while allowing risk-reducing exits per operator policy.
+- **Strategy Graduation Ladder:**
+  - Every strategy/domain lane starts at `paper`.
+  - Promotion to `probation` (capped live sizing) and `live` (full configured limits) requires clearing forward-only sample floors (`§8.6`), positive Brier skill vs. entry price, and passing replay/fault-injection checks—recorded as an append-only row in `copilot_actions` / audit JSONL.
 
 ### 18.6 Runtime safety
 
