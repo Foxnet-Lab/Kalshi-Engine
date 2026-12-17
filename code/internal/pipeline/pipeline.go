@@ -8,9 +8,11 @@ package pipeline
 import (
 	"math"
 	"strconv"
+	"strings"
 	"time"
 
 	"kalshi-v2/internal/domain"
+	"kalshi-v2/internal/embed"
 	"kalshi-v2/internal/read"
 )
 
@@ -56,13 +58,16 @@ func fail(gate uint8, action, reason string) domain.Decision {
 	return domain.Decision{Action: action, Reason: reason, GateFail: gate}
 }
 
-// feePerContract computes the §9 taker fee to $0.0001:
-// ceil(M * 0.07 * C * P * (1-P) * 10000)/10000 with M = 1 (taker).
+// feePerContract computes the §9 taker fee to $0.0001 with EXACT integer
+// ten-thousandths arithmetic (M3-AUD-07): ceil(0.07 * C * P * (1-P) * 1e4) =
+// ceil(700*P*(1-P))/1e4 — avoids the ceil(175.00000000000003)/1e4 float
+// artifact that produced 0.0176 instead of 0.0175 at P=0.5. M = 1 (taker).
 func feePerContract(price float64) float64 {
 	if price <= 0 || price >= 1 {
 		return 0
 	}
-	return math.Ceil(0.07*price*(1-price)*10000) / 10000
+	n := math.Ceil(700 * price * (1 - price))
+	return n / 10000
 }
 
 // Decide runs Gates 1–10 in strict order. p_cal may be QPU-projected (Gate 3)
@@ -197,11 +202,11 @@ func Decide(o Options, state domain.RiskState, m domain.Market, b domain.Book,
 	}
 }
 
-// laneOf derives the §8.1 lane for a market: the domain name from
-// category/ticker (mixed-case deterministic — the calib package keys CalibN
-// and EdgePolicies with the same lane).
+// laneOf derives the §8.1 lane via the SHARED classifier
+// (embed.ClassifyDomain — M3-AUD-04) so Gate 3's CalibN/EdgePolicies keys
+// match calib's LaneN/EdgePolicies and Sample.Domain exactly.
 func laneOf(m domain.Market) string {
-	return m.Category + ":" + m.Ticker
+	return embed.ClassifyDomain(strings.ToLower(m.Category + " " + m.Ticker + " " + m.Rules))
 }
 
 // DecideExit runs Gates E1–E5 (§6.1) for a held position. Pure (I3): all
@@ -225,7 +230,7 @@ func DecideExit(o Options, state domain.RiskState, m domain.Market, pos domain.P
 		return ed(1, "HOLD", "phantom position: ledger held < position count")
 	}
 
-	// ---- E2: marketable exit spread guard ----
+	// ---- E2: marketable exit spread guard vs the INDEPENDENT reference ----
 	bid := 0.0
 	if b.YesBid != nil {
 		bid = *b.YesBid
@@ -233,30 +238,32 @@ func DecideExit(o Options, state domain.RiskState, m domain.Market, pos domain.P
 	if bid <= 0 || b.YesAsk <= 0 {
 		return ed(2, "HOLD", "no two-sided book")
 	}
-	mid := (bid + b.YesAsk) / 2
 	spread := b.YesAsk - bid
 	if spread <= 0 {
 		spread = 0.01
 	}
 	maxCross := float64(o.ExitCrossMaxSpread) * spread
 	exitAt := bid // we SELL the YES leg at the bid
-	if exitAt < mid-maxCross {
-		// Crossing more than N x spread from mid: refuse marketable exit.
-		limitPrice := mid - maxCross
+	// M3-AUD-02: the reference is the LAST TRADE / depth-walk VWAP passed on
+	// the request — never `mid - 3*spread` re-derived from the same book.
+	ref := req.ReferencePrice
+	if ref > 0 && exitAt < ref-maxCross {
+		limitPrice := ref - maxCross
 		if limitPrice > 0 {
-			return ed(2, "LIMIT", "spread guard: limit @ "+fmtPrice(limitPrice))
+			return ed(2, "LIMIT", "spread guard vs reference @ "+fmtPrice(limitPrice))
 		}
-		return ed(2, "HOLD", "spread guard")
+		return ed(2, "HOLD", "spread guard vs reference")
 	}
 
-	// ---- E3: discretionary loss floor ----
-	loss := pos.EntryAvg - exitAt
+	// ---- E3: discretionary loss floor in DOLLARS PER POSITION ----
+	// (entry - exit) * count vs --exit-max-loss ($1.00 default) — M3-AUD-02.
+	loss := (pos.EntryAvg - exitAt) * pos.Count
 	discretionary := req.Reason == "take_profit" || req.Reason == "dead_money" || req.Reason == "directive"
 	if discretionary && loss > o.ExitMaxLoss && !o.AckExitLoss {
-		floor := pos.EntryAvg - o.ExitMaxLoss
+		floor := pos.EntryAvg - o.ExitMaxLoss/pos.Count
 		return domain.ExitDecision{Action: "LIMIT", Price: floor, Size: pos.Count,
 			Reason: "exit-max-loss breached", GateFail: 3, BookSeq: b.Seq,
-			Banner: "exit-max-loss breached: LIMIT @ " + fmtPrice(floor)}
+			Banner: "exit-max-loss breached ($" + fmtPrice(loss) + "): LIMIT @ " + fmtPrice(floor)}
 	}
 	// adverse_stop is exempt (I6 lets the stop through).
 

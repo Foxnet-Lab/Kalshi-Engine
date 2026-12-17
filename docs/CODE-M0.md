@@ -55,6 +55,25 @@ Code lives under `code/` (module `kalshi-v2`) per §4. **v2.7+v2.8 spec** (v2.6 
   (orders `2`, cfbenchmarks `50`); static overrides for `/events` and
   `/markets/trades` = 50; balance charges its own 1/s zero-burst bucket.
 
+## M3 wiring status (2026-12-16, after M3-SPEC + M3-HOTFIX-1)
+
+The M3 decision-plane packages are **standalone-tested with their own acceptance
+suites**; wiring into the live read/write loop is an **M4 item**. What is wired
+today vs. what is test-only:
+
+| Package | Standalone tests | Wired in `cmd/kalshi` production path? |
+|---|---|---|
+| `internal/pipeline` (`Decide` Gates 1–10, `DecideExit` E1–E5) | yes (pure, deterministic, QPU shadow/active/frozen, exact fee) | **no** — pure functions, called nowhere at runtime yet |
+| `internal/risk` (ledger `risk_state.json` v2, arming, KILL_SWITCH, graduation, §18.7 breakers) | yes (restart drill, three-key, kill-switch, graduation, fault injection, concurrent `-race -count=20`) | **partial** — `Open`/`Reconcile`/`Run` boot wiring + flags present; no live fills/settles feed it yet |
+| `internal/exchange/p0getters.go` (`Inventory` → `risk.Inventory`) | yes (verbatim fixtures, signed positions, cursor paging, int64 `ts`) | **partial** — consumed by the boot reconcile only |
+| `internal/calib` (§8.1 forward-only edge policy) | yes (5/10 floors, frozen, forward-only) | **no** — `EdgePolicies` populate `RiskState` via `SetLaneCalibration`, not yet driven by a live sample stream |
+| `internal/memory/hypotheses.go` (§15.8) | yes (append-only, open/resolve, ≤3 reflection injection) | **no** — `RecordHypothesis`/`ResolveHypothesis` call sites land with the M4 research loop |
+| `internal/embed` (`resolveHypotheses` on `EvSettle`) | yes | **no** — event-driven, fires when a settle event flows |
+| `internal/research` (web seam §10.4 + batching §10.5) | yes (routing, TTL cache, change gate, event-level Researcher sharing) | **no** — `PlaneOptions.Web` populated from env keys, `BatchRead` unused at runtime |
+
+**Exact M4 wiring points** (single-writer boundary for each):
+`pipeline.Decide` + `pipeline.DecideExit` → the execution gateway; `calib.EdgePolicy.Record` on fills → `Ledger.SetLaneCalibration`; `Ledger.Graduate` on lane floors; `Ledger.RecordFill`/`RecordSettle` from the sweeper/WS fill stream (dedup via `seen_settlements`); `memory.Store.RecordHypothesis`/`ResolveHypothesis` from the research loop + `EvSettle`; `research.Pipeline.BatchRead` from a change-gated market watcher.
+
 ## How to run
 
 ```

@@ -2,7 +2,8 @@ package risk
 
 // §18.5.1: three-key live arming, file-based KILL_SWITCH, and the
 // paper -> probation -> live graduation ladder. All state is engine-side and
-// every transition is audited (append-only audit events).
+// every transition is audited (append-only audit events). Lock discipline:
+// mutations + persistLocked live in ONE l.mu critical section (M3-AUD-03).
 
 import (
 	"os"
@@ -21,10 +22,7 @@ const KillSwitchFile = "KILL_SWITCH"
 //
 // Missing ANY key forces dry-run/paper interception. Zero implicit bypasses.
 func Armed(envLive, cfgLive, dryRun, allowReal bool) bool {
-	if !envLive {
-		return false
-	}
-	if !cfgLive {
+	if !envLive || !cfgLive {
 		return false
 	}
 	if dryRun {
@@ -50,24 +48,18 @@ func IsKillSwitchPresent(dirs ...string) bool {
 // CheckKillSwitch scans for KILL_SWITCH (every decision cycle + pre-dispatch):
 // on transition it halts entries (KillSwitchActive), emits the durable
 // system.kill_switch event once, and clears when the file is removed. Risk-
-// reducing exits remain permitted (they are risk-reducing).
+// reducing exits remain permitted.
 func (l *Ledger) CheckKillSwitch(dirs ...string) bool {
 	found := IsKillSwitchPresent(dirs...)
 	l.mu.Lock()
 	prev := l.st.KillSwitchActive
 	l.st.KillSwitchActive = found
 	emit := found && !prev
+	_ = l.persistLocked()
 	l.mu.Unlock()
 	if emit && l.bus != nil {
 		_ = l.bus.Publish(domain.Event{V: 1, Type: domain.EvKillSwitch, Agent: "risk",
 			Payload: domain.BannerPayload{Text: "KILL_SWITCH present: new entries halted; risk-reducing exits permitted"}})
-		if err := l.persist(); err != nil {
-			_ = err
-		}
-	}
-	if !found && prev {
-		// cleared -> allow entries again (persist the cleared flag)
-		_ = l.persist()
 	}
 	return found
 }
@@ -76,14 +68,12 @@ func (l *Ledger) CheckKillSwitch(dirs ...string) bool {
 func (l *Ledger) SetKillSwitchActive(active bool) {
 	l.mu.Lock()
 	l.st.KillSwitchActive = active
+	_ = l.persistLocked()
 	l.mu.Unlock()
-	_ = l.persist()
 }
 
-// Graduate promotes/derives a lane tier on the §18.5.1 ladder. Promotion takes
-// forward-only proof (§8.1: lane n >= 10) + positive Brier skill vs entry;
-// the audit row is append-only (EvGraduation; the ledger's LaneTiers snapshot
-// is the durable projection). Returns the new tier.
+// Graduate promotes a lane tier on the §18.5.1 ladder from forward-only proof
+// (§8.1: lane n >= 10) + Brier skill; the transition is audited (EvGraduation).
 func (l *Ledger) Graduate(lane, from string, laneN int, brierSkillOK bool) string {
 	next := from
 	switch from {
@@ -96,19 +86,21 @@ func (l *Ledger) Graduate(lane, from string, laneN int, brierSkillOK bool) strin
 			next = "live"
 		}
 	}
-	if next != from {
-		l.mu.Lock()
-		cur := l.st.LaneTiers[lane]
-		if cur == "" {
-			cur = "paper"
-		}
-		l.st.LaneTiers[lane] = next
-		l.mu.Unlock()
-		_ = l.persist()
-		if l.bus != nil {
-			_ = l.bus.Publish(domain.Event{V: 1, Type: domain.EvGraduation, Agent: "risk",
-				Payload: domain.GraduationPayload{Lane: lane, From: cur, To: next, Reason: "forward-settled floors + Brier skill"}})
-		}
+	if next == from {
+		return from
+	}
+	var cur string
+	l.mu.Lock()
+	cur = l.st.LaneTiers[lane]
+	if cur == "" {
+		cur = "paper"
+	}
+	l.st.LaneTiers[lane] = next
+	_ = l.persistLocked()
+	l.mu.Unlock()
+	if l.bus != nil {
+		_ = l.bus.Publish(domain.Event{V: 1, Type: domain.EvGraduation, Agent: "risk",
+			Payload: domain.GraduationPayload{Lane: lane, From: cur, To: next, Reason: "forward-settled floors + Brier skill"}})
 	}
 	return next
 }
@@ -119,4 +111,11 @@ func (l *Ledger) KillSwitchAllowed() bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return !l.st.KillSwitchActive && len(l.st.HardLocks) == 0 && !l.st.RiskLocked
+}
+
+// SetKillSwitchDirs registers the kill-switch search directories (tests).
+func (l *Ledger) SetKillSwitchDirs(dirs ...string) {
+	l.mu.Lock()
+	l.dir = dirs
+	l.mu.Unlock()
 }

@@ -98,6 +98,43 @@ func TestExaAdapterParityAndTTLCache(t *testing.T) {
 	}
 }
 
+func TestExaAdapterHTTPErrorTripsBreaker(t *testing.T) {
+	// A 4xx must come back as an ERROR (never empty observations) so the
+	// per-provider §18.7 circuit breaker trips — silent empties would look
+	// like a healthy "no results" feed (M3-AUD-05).
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/search" {
+			t.Fatalf("exa path = %q, want /search (never /query)", r.URL.Path)
+		}
+		http.Error(w, `{"error":"rate limited"}`, http.StatusTooManyRequests)
+	}))
+	t.Cleanup(srv.Close)
+	adapter := NewExaAdapter("key-123", srv.URL, nil, 5)
+	_, err := adapter.Fetch(context.Background(), FeedSpec{ID: "web.x", Kind: "web.exa"}, "q")
+	if err == nil {
+		t.Fatal("4xx must propagate an error")
+	}
+	if !strings.Contains(err.Error(), "web.exa: HTTP 429") {
+		t.Fatalf("error = %v, want HTTP 429 surfaced", err)
+	}
+}
+
+func TestExaAdapterNoKeyDisabled(t *testing.T) {
+	call := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		call++
+		_, _ = w.Write([]byte(`{"results":[]}`))
+	}))
+	t.Cleanup(srv.Close)
+	adapter := NewExaAdapter("", srv.URL, nil, 5)
+	if _, err := adapter.Fetch(context.Background(), FeedSpec{ID: "web.x", Kind: "web.exa"}, "q"); err != ErrNoTarget {
+		t.Fatalf("key-absent fetch err = %v, want ErrNoTarget (zero provider calls)", err)
+	}
+	if call != 0 {
+		t.Fatalf("provider called %d times with no key", call)
+	}
+}
+
 func TestChangeGateSkipsUnchangedPasses(t *testing.T) {
 	g := NewChangeGate()
 	if !g.Changed("KXA", "fp-1", 0.50, 0.52, 2) {

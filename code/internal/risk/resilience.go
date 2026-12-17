@@ -2,11 +2,9 @@ package risk
 
 // §18.7 resilience: per-dependency circuit breakers (5/60s -> open, 30s
 // half-open probe, NEVER auto-unlocks trading), uniform backoff, and the
-// hard-lock coordinator. ReconcileSource is the P0 portfolio read the boot
-// reconcile consumes.
+// hard-lock coordinator.
 
 import (
-	"context"
 	"math/rand"
 	"sync"
 	"time"
@@ -14,12 +12,6 @@ import (
 	"kalshi-v2/internal/audit"
 	"kalshi-v2/internal/domain"
 )
-
-// ReconcileSource is the P0-governed portfolio view the ledger reconciles at
-// boot (exchange implementation in internal/exchange).
-type ReconcileSource interface {
-	ReconcileInventory(ctx context.Context) error
-}
 
 // Breaker is one per-dependency circuit breaker (§18.7).
 type Breaker struct {

@@ -24,7 +24,7 @@ func state() domain.RiskState {
 		UWHourlyBudget: 5,
 		PerTicker:      map[string]domain.TickerRisk{},
 		PerSeries:      map[string]domain.SeriesRisk{},
-		CalibN:         map[string]int{"Sports-NFL:KXA": 20},
+		CalibN:         map[string]int{"sports.nfl": 20},
 		EdgePolicies:   map[string]domain.EdgeSlicePolicy{},
 	}
 }
@@ -65,8 +65,8 @@ func TestDecideGateOrderAndApproval(t *testing.T) {
 		if d.GateFail != 0 || d.Action != "BUY" {
 			t.Fatalf("ask=%v p=%v: gatefail=%d action=%s reason=%s", ask, p, d.GateFail, d.Action, d.Reason)
 		}
-		// exact fee: ceil(0.07*ask*(1-ask)*1e4)/1e4
-		wantFee := math.Ceil(0.07*ask*(1-ask)*10000) / 10000
+		// exact fee: ceil(700*P*(1-P))/1e4 (integer ten-thousandths — M3-AUD-07)
+		wantFee := math.Ceil(700*ask*(1-ask)) / 10000
 		if got := feePerContract(ask); got != wantFee {
 			t.Fatalf("fee(%.2f)=%v want %v", ask, got, wantFee)
 		}
@@ -99,7 +99,7 @@ func TestDecideGateFailures(t *testing.T) {
 	}
 	// Gate 3: under-calibrated lane.
 	st2 := state()
-	st2.CalibN["Sports-NFL:KXA"] = 3
+	st2.CalibN["sports.nfl"] = 3
 	if d := Decide(opts, st2, m, book(0.5, 0.58, now), sig(0.7, "p"), plan()); d.GateFail != 3 {
 		t.Fatalf("calibration gate = %d (%s)", d.GateFail, d.Reason)
 	}
@@ -187,6 +187,16 @@ func TestDecideQPUProjection(t *testing.T) {
 	}
 }
 
+func TestFeeExactAtHalf(t *testing.T) {
+	// M3-AUD-07: ceil(175.00000000000003)/1e4 artifact -> exact 0.0175.
+	if got := feePerContract(0.5); got != 0.0175 {
+		t.Fatalf("fee(0.5)=%v, want exactly 0.0175", got)
+	}
+	if got := feePerContract(0.97); got != 0.0021 {
+		t.Fatalf("fee(0.97)=%v, want 0.0021", got)
+	}
+}
+
 func TestDecideDeterminism(t *testing.T) {
 	opts := o()
 	st := state()
@@ -228,6 +238,8 @@ func TestDecideExitGates(t *testing.T) {
 	}
 	// Loss floor breach: entry 0.50, bid 0.20 -> loss 0.30 < 1.00 still fine; use a
 	// tighter floor to prove the cap.
+	// M3-AUD-02: discretionary loss floor is DOLLARS PER POSITION:
+	// (entry - exit) * count. count=5, entry 0.50, bid 0.30 -> loss $1.00.
 	opts2 := o()
 	opts2.ExitMaxLoss = 0.10
 	bd2 := book(0.30, 0.34, now)
@@ -235,8 +247,9 @@ func TestDecideExitGates(t *testing.T) {
 	if d2.GateFail != 3 || d2.Action != "LIMIT" {
 		t.Fatalf("loss floor E3 = %d/%s", d2.GateFail, d2.Action)
 	}
-	if math.Abs(d2.Price-(0.50-0.10)) > 1e-9 {
-		t.Fatalf("floor price = %v, want 0.40", d2.Price)
+	// floor = entry - exitMaxLoss/count = 0.50 - 0.10/5 = 0.48.
+	if math.Abs(d2.Price-(0.50-0.02)) > 1e-9 {
+		t.Fatalf("floor price = %v, want 0.48 (per-position dollar floor)", d2.Price)
 	}
 	// adverse_stop exempt + BookSeq link.
 	d3 := DecideExit(opts2, st, market(), pos, bd2, domain.ExitRequest{Reason: "adverse_stop"})
@@ -248,6 +261,14 @@ func TestDecideExitGates(t *testing.T) {
 	opts3.AckExitLoss = true
 	if d4 := DecideExit(opts3, st, market(), pos, bd2, domain.ExitRequest{Reason: "take_profit"}); d4.GateFail == 3 {
 		t.Fatalf("ack-exit-loss should escape E3")
+	}
+	// E2: independent reference (last trade) — wide book vs reference blocks.
+	ref := 0.70
+	wide := book(0.20, 0.24, now) // bid far below the reference
+	d5 := DecideExit(opts, st, market(), pos, wide,
+		domain.ExitRequest{Reason: "take_profit", ReferencePrice: ref})
+	if d5.GateFail != 2 || d5.Action != "LIMIT" {
+		t.Fatalf("E2 reference guard = %d/%s (ref 0.70 vs bid 0.20)", d5.GateFail, d5.Action)
 	}
 	// E4: unknown reason.
 	if d5 := DecideExit(opts, st, market(), pos, book(0.55, 0.60, now),

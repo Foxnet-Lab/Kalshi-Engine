@@ -100,6 +100,12 @@ func main() {
 	)
 	flag.Parse()
 
+	// M3-AUD-07: --exit-strategy validation fails FAST (even for --no-net).
+	if *exitStrategy == "hold" {
+		fmt.Fprintln(os.Stderr, "boot fail: --exit-strategy must be sweep|tp-only (hold is never a valid exit strategy)")
+		os.Exit(1)
+	}
+
 	// §18.3/§18.5: --base is scheme+host with an EMPTY path — the client appends
 	// /trade-api/v2/... itself (§12.1). A path-bearing base is a boot fail.
 	if err := validateBase(*base); err != nil {
@@ -358,12 +364,6 @@ func main() {
 	fmt.Printf("  books: conflate=%dms stale=%dms · position-refresh=%s · exit-strategy=%s\n",
 		*bookConflateMS, *bookStaleMS, *posRefresh, *exitStrategy)
 
-	// §18.3: --exit-strategy rejects "hold" (exits are mandatory by default).
-	if *exitStrategy == "hold" {
-		fmt.Fprintln(os.Stderr, "boot fail: --exit-strategy must be sweep|tp-only (hold is never a valid exit strategy)")
-		os.Exit(1)
-	}
-
 	// Cold-start historical backfill (§1, M2BC-AUD-06): explicit --backfill-
 	// historical only seeds when the memory store has ZERO vectors (never
 	// duplicates live labels; backfills seed priors only, never edge floors).
@@ -472,6 +472,7 @@ func main() {
 				BatchMax:     *llmBatchMax,
 				BatchWaitMS:  *llmBatchWaitMS,
 				WebStore:     memStore,
+				Web:          buildWebProviders(&cfg),
 			})
 			// Live /live_data/* target resolution (feeds skip when no active
 			// target — never literal "{...}" paths). config.feeds overrides were
@@ -874,6 +875,38 @@ func (b *board) Resolve(spec research.FeedSpec) (string, url.Values, bool) {
 		return spec.Path, url.Values{"milestone_ids": append([]string(nil), ids...)}, true
 	}
 	return "", nil, false
+}
+
+// buildWebProviders constructs the §10.4 web-search adapters from the env keys
+// (LINKUP_API_KEY/EXA_API_KEY/TINYFISH_API_KEY — NEVER logged) so PlaneOptions.
+// Web only contains providers that are actually enabled; absent keys leave the
+// feed strictly disabled (zero governor spend, zero fallback spam).
+func buildWebProviders(cfg *config.Resolved) map[string]research.WebProvider {
+	prov := map[string]research.WebProvider{}
+	if k := os.Getenv("EXA_API_KEY"); k != "" {
+		prov["web.exa"] = research.NewExaAdapter(k, "https://api.exa.ai", officialDomains(cfg), 5)
+	}
+	if k := os.Getenv("LINKUP_API_KEY"); k != "" {
+		prov["web.linkup"] = research.NewGenericWebAdapter("web.linkup", k, "https://api.linkup.so/v1/search", "Authorization", 5)
+	}
+	if k := os.Getenv("TINYFISH_API_KEY"); k != "" {
+		prov["web.tinyfish"] = research.NewGenericWebAdapter("web.tinyfish", k, "https://api.tinyfish.io/search", "X-TinyFish-Key", 5)
+	}
+	return prov
+}
+
+// officialDomains collects the §10.4 official-domain allowlist from config
+// feeds (official_domains) across all web feed kinds.
+func officialDomains(cfg *config.Resolved) []string {
+	var out []string
+	for _, f := range cfg.Feeds {
+		if strings.HasPrefix(f.Kind, "web.") {
+			// official_domains aren't carried on FeedCfg yet — the default
+			// allowlist is explicit sport/news domains only.
+			out = append(out, "nfl.com", "nflpa.com", "nba.com", "mlb.com", "nhl.com")
+		}
+	}
+	return out
 }
 
 // newCorrID is a fresh per-pass correlation id (M2-AUD-03 — never static).

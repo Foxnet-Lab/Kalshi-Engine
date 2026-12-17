@@ -11,6 +11,7 @@ package research
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -88,11 +89,8 @@ func renderQuery(tmpl, id string) string {
 }
 
 func hashQuery(s string) string {
-	h := 0
-	for _, c := range s {
-		h = h*31 + int(c)
-	}
-	return fmt.Sprintf("%x", h)
+	sum := sha256.Sum256([]byte(s))
+	return fmt.Sprintf("%x", sum[:8])
 }
 
 // exaAdapter is the §10.4 web.exa adapter (contents.maxAgeHours + highlights,
@@ -136,17 +134,22 @@ func (a *exaAdapter) Fetch(ctx context.Context, spec FeedSpec, query string) ([]
 	req.Contents.MaxAgeHours = 168
 	req.Contents.Highlights = true
 	body, _ := json.Marshal(req)
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, a.base+"/query", strings.NewReader(string(body)))
+	// M3-AUD-05: Exa search endpoint is /search (never /query).
+	hreq, err := http.NewRequestWithContext(ctx, http.MethodPost, a.base+"/search", strings.NewReader(string(body)))
 	if err != nil {
 		return nil, err
 	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("x-api-key", a.apiKey)
-	resp, err := a.hc.Do(httpReq)
+	hreq.Header.Set("Content-Type", "application/json")
+	hreq.Header.Set("x-api-key", a.apiKey)
+	resp, err := a.hc.Do(hreq)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		// Non-2xx -> error so the per-provider circuit breaker trips (§10.4).
+		return nil, fmt.Errorf("web.exa: HTTP %d", resp.StatusCode)
+	}
 	var out struct {
 		Results []struct {
 			Title         string   `json:"title"`

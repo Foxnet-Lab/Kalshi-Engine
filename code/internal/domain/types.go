@@ -171,11 +171,14 @@ type TickerRisk struct {
 	LastFillPassFingerprint string // gate 7 anti-martingale change-detection
 }
 
-// ExitRequest is the pure DecideExit input (§6.1/E1-E5).
+// ExitRequest is the pure DecideExit input (§6.1/E1-E5). ReferencePrice is an
+// INDEPENDENT exit reference (last trade / depth-walk VWAP) the spread guard
+// compares against — never derived from the very book being priced (M3-AUD-02).
 type ExitRequest struct {
-	Reason    string  // take_profit|adverse_stop|dead_money|settle|directive
-	Threshold float64 // take-profit / stop level (dead_money: 0)
-	Directive Directive
+	Reason         string  // take_profit|adverse_stop|dead_money|settle|directive
+	Threshold      float64 // take-profit / stop level (dead_money: 0)
+	ReferencePrice float64
+	Directive      Directive
 }
 
 // ExitDecision is the pure DecideExit output.

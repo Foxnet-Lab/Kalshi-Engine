@@ -1,8 +1,9 @@
 package exchange
 
-// P0-governed typed portfolio getters (§12.10: survival class) with live-wire
-// *_fp / *_dollars parity (AGENTS.md) — consumed by the risk ledger boot
-// reconcile.
+// P0-governed typed portfolio getters (§12.10: survival class) with exact
+// openapi.yaml wire fields + cursor paging (M3-AUD-01): positions carry signed
+// position_fp + market_exposure_dollars + total_traded_dollars; orders carry
+// remaining_count_fp + yes/no_price_dollars; fills carry int64 ts + created_time.
 
 import (
 	"context"
@@ -15,44 +16,47 @@ import (
 	"kalshi-v2/internal/risk"
 )
 
-// PositionRow is one /portfolio/positions entry (YES-leg held).
+// PositionRow is one /portfolio/positions entry (exact wire fields).
 type PositionRow struct {
-	Ticker    string `json:"ticker"`
-	Side      string `json:"side"`
-	CountFP   string `json:"count_fp"`
-	EntryCost string `json:"entry_cost"` // total cost doll*ars string
-	BuyBack   string `json:"buyback_cost"`
+	Ticker                  string `json:"ticker"`
+	Side                    string `json:"side"`
+	PositionFP              string `json:"position_fp"` // SIGNED (negative = short/NO side exposure)
+	MarketExposureDollars   string `json:"market_exposure_dollars"`
+	TotalTradedDollars      string `json:"total_traded_dollars"`
+	EntryCost               string `json:"entry_cost"`
+	EntryCostDollars        string `json:"entry_cost_dollars"`
+	ChangeInPositionDollars string `json:"change_in_position_dollars"`
 }
 
 // OrderRow is one /portfolio/orders entry.
 type OrderRow struct {
-	OrderID string `json:"order_id"`
-	Ticker  string `json:"ticker"`
-	Status  string `json:"status"`
-	CountFP string `json:"count_fp"` // remaining (unfilled) count
-	Side    string `json:"side"`
-	Price   string `json:"price"`
+	OrderID          string `json:"order_id"`
+	Ticker           string `json:"ticker"`
+	Status           string `json:"status"`
+	Side             string `json:"side"`
+	CountFP          string `json:"count_fp"`
+	RemainingCountFP string `json:"remaining_count_fp"`
+	YesPriceDollars  string `json:"yes_price_dollars"`
+	NoPriceDollars   string `json:"no_price_dollars"`
 }
 
-// FillRow is one /portfolio/fills entry.
+// FillRow is one /portfolio/fills entry — ts is an int64 unix millis.
 type FillRow struct {
-	TradeID string `json:"trade_id"`
-	Ticker  string `json:"ticker"`
-	Side    string `json:"side"`
-	CountFP string `json:"count_fp"`
-	Price   string `json:"price"`
-	TS      string `json:"ts"`
+	TradeID         string `json:"trade_id"`
+	OrderID         string `json:"order_id"`
+	Ticker          string `json:"ticker"`
+	Side            string `json:"side"`
+	Count           string `json:"count"`
+	CountFP         string `json:"count_fp"`
+	YesPriceDollars string `json:"yes_price_dollars"`
+	NoPriceDollars  string `json:"no_price_dollars"`
+	TS              int64  `json:"ts"`
+	CreatedTime     int64  `json:"created_time"`
+	IsTaker         bool   `json:"is_taker"`
 }
 
-// Inventory is the reconciled portfolio view.
-type Inventory struct {
-	Positions []PositionRow
-	Orders    []OrderRow
-	Fills     []FillRow
-}
-
-// Inventory implements the risk.InventorySource seam (P0 class); the
-// *_fp/_dollars rows are mapped into the risk DTO.
+// Inventory implements the risk.InventorySource seam (P0 class); the wire rows
+// are mapped into the risk DTO.
 func (c *Client) Inventory(ctx context.Context) (risk.Inventory, error) {
 	var inv risk.Inventory
 	positions, err := c.fetchPositions(ctx)
@@ -61,7 +65,8 @@ func (c *Client) Inventory(ctx context.Context) (risk.Inventory, error) {
 	}
 	for _, p := range positions {
 		inv.Positions = append(inv.Positions, risk.Position{
-			Ticker: p.Ticker, Side: p.Side, Count: p.Count(), EntryCost: p.EntryCostF(),
+			Ticker: p.Ticker, Side: p.Side, Count: p.Position(),
+			EntryCost: p.LiquidatedCost(), ExposureDollars: p.Exposure(),
 		})
 	}
 	orders, err := c.fetchOrders(ctx)
@@ -70,7 +75,8 @@ func (c *Client) Inventory(ctx context.Context) (risk.Inventory, error) {
 	}
 	for _, o := range orders {
 		inv.Orders = append(inv.Orders, risk.Order{
-			OrderID: o.OrderID, Ticker: o.Ticker, Side: o.Side, Status: o.Status, Remaining: o.Remaining(),
+			OrderID: o.OrderID, Ticker: o.Ticker, Side: o.Side, Status: o.Status,
+			Remaining: o.Remaining(), RestingPrice: o.RestingPrice(),
 		})
 	}
 	fills, err := c.fetchFills(ctx)
@@ -79,73 +85,127 @@ func (c *Client) Inventory(ctx context.Context) (risk.Inventory, error) {
 	}
 	for _, f := range fills {
 		inv.Fills = append(inv.Fills, risk.Fill{
-			Ticker: f.Ticker, Side: f.Side, Count: f.Count(), Price: f.FillPrice(), TS: f.FillTS(),
+			Ticker: f.Ticker, Side: f.Side, Count: f.CountF(), Price: f.Price(),
+			TS: f.TSUTC(),
 		})
 	}
 	return inv, nil
 }
 
 func (c *Client) fetchPositions(ctx context.Context) ([]PositionRow, error) {
-	body, err := c.AuthedGetClass(ctx, P0, "/trade-api/v2/portfolio/positions", url.Values{"limit": {"200"}})
-	if err != nil {
-		return nil, err
+	var out []PositionRow
+	cursor := ""
+	for {
+		params := url.Values{"limit": {"200"}}
+		if cursor != "" {
+			params.Set("cursor", cursor)
+		}
+		body, err := c.AuthedGetClass(ctx, P0, "/trade-api/v2/portfolio/positions", params)
+		if err != nil {
+			return out, err
+		}
+		var resp struct {
+			MarketPositions []PositionRow `json:"market_positions"`
+			Cursor          string        `json:"cursor"`
+		}
+		if err := json.Unmarshal(body, &resp); err != nil {
+			return out, err
+		}
+		out = append(out, resp.MarketPositions...)
+		if resp.Cursor == "" || len(resp.MarketPositions) == 0 {
+			break
+		}
+		cursor = resp.Cursor
 	}
-	var resp struct {
-		MarketPositions []PositionRow `json:"market_positions"`
-	}
-	if err := json.Unmarshal(body, &resp); err != nil {
-		return nil, err
-	}
-	return resp.MarketPositions, nil
+	return out, nil
 }
 
 func (c *Client) fetchOrders(ctx context.Context) ([]OrderRow, error) {
-	body, err := c.AuthedGetClass(ctx, P0, "/trade-api/v2/portfolio/orders", url.Values{"limit": {"200"}})
-	if err != nil {
-		return nil, err
+	var out []OrderRow
+	cursor := ""
+	for {
+		params := url.Values{"limit": {"200"}}
+		if cursor != "" {
+			params.Set("cursor", cursor)
+		}
+		body, err := c.AuthedGetClass(ctx, P0, "/trade-api/v2/portfolio/orders", params)
+		if err != nil {
+			return out, err
+		}
+		var resp struct {
+			Orders []OrderRow `json:"orders"`
+			Cursor string     `json:"cursor"`
+		}
+		if err := json.Unmarshal(body, &resp); err != nil {
+			return out, err
+		}
+		out = append(out, resp.Orders...)
+		if resp.Cursor == "" || len(resp.Orders) == 0 {
+			break
+		}
+		cursor = resp.Cursor
 	}
-	var resp struct {
-		Orders []OrderRow `json:"orders"`
-	}
-	if err := json.Unmarshal(body, &resp); err != nil {
-		return nil, err
-	}
-	return resp.Orders, nil
+	return out, nil
 }
 
 func (c *Client) fetchFills(ctx context.Context) ([]FillRow, error) {
-	body, err := c.AuthedGetClass(ctx, P0, "/trade-api/v2/portfolio/fills", url.Values{"limit": {"200"}})
-	if err != nil {
-		return nil, err
+	var out []FillRow
+	cursor := ""
+	for {
+		params := url.Values{"limit": {"200"}}
+		if cursor != "" {
+			params.Set("cursor", cursor)
+		}
+		body, err := c.AuthedGetClass(ctx, P0, "/trade-api/v2/portfolio/fills", params)
+		if err != nil {
+			return out, err
+		}
+		var resp struct {
+			Fills  []FillRow `json:"fills"`
+			Cursor string    `json:"cursor"`
+		}
+		if err := json.Unmarshal(body, &resp); err != nil {
+			return out, err
+		}
+		out = append(out, resp.Fills...)
+		if resp.Cursor == "" || len(resp.Fills) == 0 {
+			break
+		}
+		cursor = resp.Cursor
 	}
-	var resp struct {
-		Fills []FillRow `json:"fills"`
-	}
-	if err := json.Unmarshal(body, &resp); err != nil {
-		return nil, err
-	}
-	return resp.Fills, nil
+	return out, nil
 }
 
-// Row helpers (fixed-point-string parity).
-func (r PositionRow) Count() float64      { return fp(r.CountFP) }
-func (r PositionRow) EntryCostF() float64 { return fpD(r.EntryCost) }
-func (r OrderRow) Remaining() float64     { return fp(r.CountFP) }
-func (r OrderRow) Resting() bool          { return r.Status == "resting" && fp(r.CountFP) > 0 }
-func (r FillRow) Count() float64          { return fp(r.CountFP) }
-func (r FillRow) FillPrice() float64      { return fpD(r.Price) }
-func (r FillRow) FillTS() time.Time {
-	if t, err := time.Parse(time.RFC3339, r.TS); err == nil {
-		return t
+// Row helpers (fixed-point-string parity; position_fp is SIGNED).
+func (r PositionRow) Position() float64       { return fpSigned(r.PositionFP) }
+func (r PositionRow) Exposure() float64       { return fpD(r.MarketExposureDollars) }
+func (r PositionRow) LiquidatedCost() float64 { return fpD(r.TotalTradedDollars) }
+func (o OrderRow) Remaining() float64         { return fpSigned(o.RemainingCountFP) }
+func (o OrderRow) RestingPrice() float64 {
+	if p := fpD(o.YesPriceDollars); p > 0 {
+		return p
+	}
+	return 1 - fpD(o.NoPriceDollars)
+}
+func (f FillRow) CountF() float64 { return fpSigned(f.CountFP) }
+func (f FillRow) Price() float64 {
+	if p := fpD(f.YesPriceDollars); p > 0 {
+		return p
+	}
+	return 1 - fpD(f.NoPriceDollars)
+}
+func (f FillRow) TSUTC() time.Time {
+	if f.TS > 0 {
+		return time.UnixMilli(f.TS).UTC()
+	}
+	if f.CreatedTime > 0 {
+		return time.UnixMilli(f.CreatedTime).UTC()
 	}
 	return time.Time{}
 }
 
-func fp(s string) float64 {
+func fpSigned(s string) float64 {
 	f, _ := strconv.ParseFloat(strings.TrimSpace(s), 64)
-	if f < 0 {
-		return 0
-	}
 	return f
 }
 
