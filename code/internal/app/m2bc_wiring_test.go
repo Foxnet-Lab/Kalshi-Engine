@@ -33,7 +33,8 @@ func TestCopilotInjectVisibleToNextContextBundle(t *testing.T) {
 	}
 	defer func() { _ = bus.Close() }()
 
-	cop := copilot.New(copilot.Config{Bus: bus, Store: s, Gov: fakeZeroGate{}})
+	cop := copilot.New(copilot.Config{Bus: bus, Store: s, Gov: fakeZeroGate{},
+		Policy: copilot.Policy{AllowSocket: true, AllowInject: true, AllowDirectives: true}})
 	if _, err := cop.Inject(context.Background(), "sports.nfl", "team", "saints",
 		"lineup", map[string]any{"text": "kamara active"}, "lineup"); err != nil {
 		t.Fatal(err)
@@ -113,7 +114,8 @@ func TestStartMemoryAndCopilotWiring(t *testing.T) {
 	}
 
 	// Copilot socket serves (memory plane wired).
-	cop := copilot.New(copilot.Config{Bus: bus, Store: s, Gov: fakeZeroGate{}})
+	cop := copilot.New(copilot.Config{Bus: bus, Store: s, Gov: fakeZeroGate{},
+		Policy: copilot.Policy{AllowSocket: true, AllowInject: true, AllowDirectives: true}})
 	sock := dir + "/copilot.sock"
 	rt, err := StartCopilot(ctx, cop, sock)
 	if err != nil {

@@ -36,31 +36,36 @@ import (
 
 func main() {
 	var (
-		base         = flag.String("base", "https://external-api.demo.kalshi.co", "REST base — scheme+host only, empty path (§12.1/§18.3); the client owns the /trade-api/v2 prefix")
-		keyID        = flag.String("key-id", os.Getenv("KALSHI_KEY_ID"), "API key id (KALSHI-ACCESS-KEY)")
-		keyFile      = flag.String("key-file", os.Getenv("KALSHI_KEY_FILE"), "private-key PEM path (Ed25519 PKCS#8 or RSA)")
-		dryRun       = flag.Bool("dry-run", true, "I8: paper default; live requires --dry-run=false + --allow-real")
-		allowReal    = flag.Bool("allow-real", false, "required (with --dry-run=false) for live")
-		allowDemo    = flag.Bool("allow-demo", os.Getenv("KALSHI_ALLOW_DEMO") == "1", "permit the demo base in live mode (§18.5 gating table; KALSHI_ALLOW_DEMO=1 sets the default)")
-		auditDir     = flag.String("audit-dir", defaultHome()+"/.kalshi/logs/audit", "JSONL audit stream dir (§14)")
-		skipNet      = flag.Bool("no-net", false, "skip network boot checks (CI/offline): contract + costs are skipped, credentials not required")
-		qpuFeed      = flag.String("qpu-feed", "", "path to qpu_priors.json artifact (empty = QPU seam disabled; missing/invalid/expired logs a warning and runs 100% classically)")
-		qpuPoll      = flag.Duration("qpu-poll-interval", 30*time.Second, "QPU file poll interval (mtime/SHA-256 dedup)")
-		qpuLane      = flag.String("qpu-lane-mode", "shadow", "QPU lane mode: shadow (score in §8 calibration only) or active (participates in Decide if §8-unfrozen)")
-		tierFlag     = flag.String("tier", "basic", "fallback account tier (§18.6; live discovery wins when available)")
-		m1On         = flag.Bool("m1", false, "enable M1 runtime: book hub + persistent WS + sweeper + governor levers (needs --ws-url or a derivable base)")
-		m2On         = flag.Bool("m2", false, "enable M2 research plane: context assembler + /live_data feeds + LLM pipeline + underwriter + AGENTS tab")
-		configPath   = flag.String("config", config.DefaultPath(), "config file path (§18.1: ~/.kalshi/config.json by default)")
-		uwBudget     = flag.Int("uw-hourly-budget", 5, "approved placements per rolling hour, persisted (I4, §18.3)")
-		uwTimeout    = flag.Duration("uw-timeout", 10*time.Second, "underwriter advisory timeout -> fail-open to static caps + banner (I4, §18.3)")
-		bookUpdateMS = flag.Int("book-update-ms", 100, "WS orderbook_delta update_interval_ms (0/100/1000; M1-AUD-06)")
-		wsProbe      = flag.Bool("ws-probe", true, "boot WS + user-ws handshake/subscribe probe (§12.1); WARN-only when offline/M1")
-		wsURL        = flag.String("ws-url", "", "override market-data WS URL (default: derived from --base per §12.1)")
-		userWSURL    = flag.String("user-ws-url", "", "override user-ws URL (default: wss://user-ws.kalshi.com/...)")
-		memoryDB     = flag.String("memory-db", defaultHome()+"/.kalshi/data/memory.db", "pure-Go SQLite memory.db (WAL mode, M2b §15)")
-		rebuildIndex = flag.Bool("rebuild-index", false, "re-derive vector_records/analog index from the append-only market_records (I7)")
-		askStr       = flag.String("ask", "", "one-shot operator copilot query: 'inform:<q>' | 'inject:dom:type:id:kind:note' | 'directive:scope:action' (needs memory)")
-		copilotSock  = flag.String("copilot-sock", defaultHome()+"/.kalshi/copilot.sock", "operator copilot Unix domain socket (§17)")
+		base            = flag.String("base", "https://external-api.demo.kalshi.co", "REST base — scheme+host only, empty path (§12.1/§18.3); the client owns the /trade-api/v2 prefix")
+		keyID           = flag.String("key-id", os.Getenv("KALSHI_KEY_ID"), "API key id (KALSHI-ACCESS-KEY)")
+		keyFile         = flag.String("key-file", os.Getenv("KALSHI_KEY_FILE"), "private-key PEM path (Ed25519 PKCS#8 or RSA)")
+		dryRun          = flag.Bool("dry-run", true, "I8: paper default; live requires --dry-run=false + --allow-real")
+		allowReal       = flag.Bool("allow-real", false, "required (with --dry-run=false) for live")
+		allowDemo       = flag.Bool("allow-demo", os.Getenv("KALSHI_ALLOW_DEMO") == "1", "permit the demo base in live mode (§18.5 gating table; KALSHI_ALLOW_DEMO=1 sets the default)")
+		auditDir        = flag.String("audit-dir", defaultHome()+"/.kalshi/logs/audit", "JSONL audit stream dir (§14)")
+		skipNet         = flag.Bool("no-net", false, "skip network boot checks (CI/offline): contract + costs are skipped, credentials not required")
+		qpuFeed         = flag.String("qpu-feed", "", "path to qpu_priors.json artifact (empty = QPU seam disabled; missing/invalid/expired logs a warning and runs 100% classically)")
+		qpuPoll         = flag.Duration("qpu-poll-interval", 30*time.Second, "QPU file poll interval (mtime/SHA-256 dedup)")
+		qpuLane         = flag.String("qpu-lane-mode", "shadow", "QPU lane mode: shadow (score in §8 calibration only) or active (participates in Decide if §8-unfrozen)")
+		tierFlag        = flag.String("tier", "basic", "fallback account tier (§18.6; live discovery wins when available)")
+		m1On            = flag.Bool("m1", false, "enable M1 runtime: book hub + persistent WS + sweeper + governor levers (needs --ws-url or a derivable base)")
+		m2On            = flag.Bool("m2", false, "enable M2 research plane: context assembler + /live_data feeds + LLM pipeline + underwriter + AGENTS tab")
+		configPath      = flag.String("config", config.DefaultPath(), "config file path (§18.1: ~/.kalshi/config.json by default)")
+		uwBudget        = flag.Int("uw-hourly-budget", 5, "approved placements per rolling hour, persisted (I4, §18.3)")
+		uwTimeout       = flag.Duration("uw-timeout", 10*time.Second, "underwriter advisory timeout -> fail-open to static caps + banner (I4, §18.3)")
+		bookUpdateMS    = flag.Int("book-update-ms", 100, "WS orderbook_delta update_interval_ms (0/100/1000; M1-AUD-06)")
+		wsProbe         = flag.Bool("ws-probe", true, "boot WS + user-ws handshake/subscribe probe (§12.1); WARN-only when offline/M1")
+		wsURL           = flag.String("ws-url", "", "override market-data WS URL (default: derived from --base per §12.1)")
+		userWSURL       = flag.String("user-ws-url", "", "override user-ws URL (default: wss://user-ws.kalshi.com/...)")
+		memoryDB        = flag.String("memory-db", defaultHome()+"/.kalshi/data/memory.db", "pure-Go SQLite memory.db (WAL mode, M2b §15)")
+		rebuildIndex    = flag.Bool("rebuild-index", false, "re-derive vector_records/analog index from the append-only market_records (I7); offline: re-ingest --audit-dir/*.jsonl first")
+		askStr          = flag.String("ask", "", "one-shot operator copilot query: 'inform:<q>' | 'inject:dom:type:id:kind:note' | 'directive:scope:action' (needs memory)")
+		confirmID       = flag.String("confirm", "", "confirm a pending copilot directive proposal by action_id over the LIVE engine socket (§17.5)")
+		copilotSocket   = flag.String("copilot-socket", "", "operator copilot Unix domain socket path (off by default; implied by --allow-copilot-directives in dry-run, §17)")
+		allowSocket     = flag.Bool("allow-copilot-socket", false, "permit the copilot IPC socket in LIVE mode (M2BC-AUD-02)")
+		allowInject     = flag.Bool("allow-copilot-inject", false, "permit operator fact injection (§17.4)")
+		allowDirectives = flag.Bool("allow-copilot-directives", false, "permit two-phase operator directives (§17.5)")
+		proposeTTL      = flag.Duration("copilot-propose-ttl", 5*time.Minute, "directive proposal TTL, lazily evaluated on affirm (§17.5)")
 	)
 	flag.Parse()
 
@@ -129,14 +134,78 @@ func main() {
 		fmt.Printf("  memory: %s (WAL, %d vectors)\n", *memoryDB, ms.VectorCount())
 	}
 
-	// --ask: one-shot operator copilot (inform | inject | directive) against the
-	// memory plane, then exit — no network required.
+	// M2BC-AUD-04: offline --rebuild-index BEFORE any network checks. If the
+	// append-only store has no market_records, re-ingest --audit-dir/*.jsonl in
+	// timestamp order (replaying research/communicator/settle state), rebuild
+	// vector_records, then exit 0 (or continue serving when --m1).
+	if *rebuildIndex && memStore != nil {
+		emb := embed.NewEmbedder(bus, memStore, nil)
+		ingested, ies := emb.RebuildFromAudit(context.Background(), *auditDir)
+		if ies != nil {
+			fmt.Fprintf(os.Stderr, "  memory: audit re-ingest: %v\n", ies)
+		} else if ingested > 0 {
+			fmt.Printf("  memory: re-ingested %d audit events (I7 recovery)\n", ingested)
+		}
+		if err := emb.RebuildIndex(context.Background()); err != nil {
+			fmt.Fprintf(os.Stderr, "boot fail: index rebuild: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Printf("  memory: index rebuilt offline (%d vectors)\n", memStore.VectorCount())
+		if !*m1On {
+			return // pure offline recovery command
+		}
+	}
+
+	// --confirm <action_id>: two-phase affirmation over the LIVE engine socket;
+	// hard-fails with a named error when the socket is unreachable (M2BC-AUD-02).
+	if *confirmID != "" {
+		if !*m1On {
+			fmt.Fprintln(os.Stderr, "boot fail: --confirm requires the live engine (--m1 with the copilot socket up)")
+			os.Exit(1)
+		}
+		sock := *copilotSocket
+		if sock == "" {
+			sock = defaultHome() + "/.kalshi/copilot.sock"
+		}
+		cl2, derr := copilot.Dial(sock)
+		if derr != nil {
+			fmt.Fprintf(os.Stderr, "confirm: %v\n", copilot.ErrSocketUnreachable)
+			os.Exit(1)
+		}
+		r, aerr := cl2.Send(copilot.Msg{Kind: "affirm", ActionID: *confirmID})
+		_ = cl2.Close()
+		if aerr != nil {
+			fmt.Fprintf(os.Stderr, "confirm: %v\n", aerr)
+			os.Exit(1)
+		}
+		fmt.Println("confirm OK:", r.Text)
+		return
+	}
+
+	// --ask: one-shot operator copilot (inform | inject | directive) — dial the
+	// LIVE engine socket when reachable, else run locally against memory.
 	if *askStr != "" {
 		if memStore == nil {
 			fmt.Fprintln(os.Stderr, "boot fail: --ask requires a working memory plane (--memory-db)")
 			os.Exit(1)
 		}
-		cop := copilot.New(copilot.Config{Bus: bus, Store: memStore})
+		if rs := liveSocketPath(*copilotSocket, *dryRun, *allowDirectives); rs != "" {
+			if cl2, derr := copilot.Dial(rs); derr == nil {
+				kind, m := askToMsg(*askStr)
+				r, aerr := cl2.Send(m)
+				_ = cl2.Close()
+				if aerr != nil {
+					fmt.Fprintf(os.Stderr, "ask (live): %v\n", aerr)
+					os.Exit(1)
+				}
+				_ = kind
+				fmt.Println("live:", r.Text)
+				return
+			}
+		}
+		cop := copilot.New(copilot.Config{Bus: bus, Store: memStore, Policy: copilot.Policy{
+			AllowSocket: true, AllowInject: *allowInject, AllowDirectives: *allowDirectives, ProposeTTL: *proposeTTL,
+		}})
 		askCtx, acancel := context.WithTimeout(context.Background(), 30*time.Second)
 		answer, err := runAsk(askCtx, cop, *askStr)
 		acancel()
@@ -375,11 +444,40 @@ func main() {
 				analogFn := func(dom string, f []float32, t time.Time) (memory.AnalogQueryResult, error) {
 					return memStore.AnalogQuery(context.Background(), dom, f, t, 5)
 				}
-				cop := copilot.New(copilot.Config{Bus: bus, Store: memStore, Gov: cl.Governor(), Hub: rt.Hub, Analog: analogFn})
-				if _, cerr := app.StartCopilot(runCtx, cop, *copilotSock); cerr != nil {
-					fmt.Fprintf(os.Stderr, "  copilot: %v\n", cerr)
+				// §17 socket gating (M2BC-AUD-02): off by default; implied by
+				// --allow-copilot-directives in dry-run; requires
+				// --allow-copilot-socket in live mode; 0600 perms enforced by
+				// the copilot.
+				sockPath := *copilotSocket
+				wantSocket := sockPath != ""
+				if sockPath == "" && *dryRun && *allowDirectives {
+					sockPath = defaultHome() + "/.kalshi/copilot.sock"
+					wantSocket = true
+				}
+				if sockPath == "" && *allowSocket {
+					sockPath = defaultHome() + "/.kalshi/copilot.sock"
+					wantSocket = true
+				}
+				if !*dryRun && !*allowSocket && wantSocket {
+					fmt.Fprintf(os.Stderr, "  copilot: WARN --allow-copilot-socket required to bind the socket in live mode — socket off\n")
+					wantSocket = false
+				}
+				if *allowDirectives && !wantSocket {
+					fmt.Fprintf(os.Stderr, "  copilot: WARN directives armed (--allow-copilot-directives) but the socket is off — no remote affirm path\n")
+				}
+				policy := copilot.Policy{
+					AllowSocket: wantSocket, AllowInject: *allowInject,
+					AllowDirectives: *allowDirectives, ProposeTTL: *proposeTTL,
+				}
+				cop := copilot.New(copilot.Config{Bus: bus, Store: memStore, Gov: cl.Governor(), Hub: rt.Hub, Analog: analogFn, Policy: policy})
+				if wantSocket {
+					if _, cerr := app.StartCopilot(runCtx, cop, sockPath); cerr != nil {
+						fmt.Fprintf(os.Stderr, "  copilot: %v\n", cerr)
+					} else {
+						fmt.Printf("  copilot: socket %s (0600)\n", sockPath)
+					}
 				} else {
-					fmt.Printf("  copilot: socket %s\n", *copilotSock)
+					fmt.Println("  copilot: dormancy (socket off — ask/confirm reach the engine via the socket only when armed)")
 				}
 			}
 		}
@@ -706,6 +804,43 @@ func runAsk(ctx context.Context, cop *copilot.Copilot, ask string) (string, erro
 		return fmt.Sprintf("directive %s/%s recorded (%s)", d.Scope, d.Action, d.Status), nil
 	}
 	return "", fmt.Errorf("--ask must start with inform: | inject: | directive:")
+}
+
+// liveSocketPath resolves the copilot socket to DIAL: the explicit flag, or
+// (dry-run + directives armed) the default path. Empty = not reachable.
+func liveSocketPath(sockFlag string, dryRun, directives bool) string {
+	if sockFlag != "" {
+		return sockFlag
+	}
+	if dryRun && directives {
+		return defaultHome() + "/.kalshi/copilot.sock"
+	}
+	return ""
+}
+
+// askToMsg converts a --ask string to the socket wire message.
+func askToMsg(ask string) (string, copilot.Msg) {
+	ask = strings.TrimSpace(ask)
+	switch {
+	case strings.HasPrefix(ask, "inform:"):
+		return "inform", copilot.Msg{Kind: "inform", Text: strings.TrimSpace(strings.TrimPrefix(ask, "inform:"))}
+	case strings.HasPrefix(ask, "inject:"):
+		parts := strings.Split(strings.TrimPrefix(ask, "inject:"), ":")
+		m := copilot.Msg{Kind: "inject", Domain: parts[0], EntityType: parts[1], EntityID: parts[2], FactKind: parts[3]}
+		if len(parts) > 4 {
+			m.Note = strings.Join(parts[4:], ":")
+			m.Payload = map[string]any{"text": m.Note}
+		}
+		return "inject", m
+	case strings.HasPrefix(ask, "directive:"):
+		parts := strings.Split(strings.TrimPrefix(ask, "directive:"), ":")
+		d := domain.DirectivePayload{Scope: parts[0], Action: parts[1], RequestedBy: "operator.cli", Status: "proposed"}
+		if len(parts) > 2 {
+			d.RequestID = parts[2]
+		}
+		return "directive", copilot.Msg{Kind: "directive", Directive: d}
+	}
+	return "inform", copilot.Msg{Kind: "inform", Text: ask}
 }
 
 // environMap flattens os.Environ() into a map for config resolution (§18.1).

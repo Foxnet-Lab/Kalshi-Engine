@@ -244,6 +244,70 @@ func TestRegistrySpecDeterministicMatcherTightened(t *testing.T) {
 	}
 }
 
+// M2BC-AUD-01: the researcher prompt renders memory grounding deterministically
+// (injected facts, settled analogs, base_rate) — everything in the fingerprint
+// appears in the prompt (PromptHash parity).
+func TestPromptRendersMemoryGrounding(t *testing.T) {
+	bus := mustBus(t)
+	var seen []string
+	var smu sync.Mutex
+	router := NewModelRouter(RouterConfig{Primary: "m1", Cooldown: time.Hour}, bus)
+	router.Register(&mockLLM{name: "m1", f: func(prompt string) (string, error) {
+		smu.Lock()
+		if strings.Contains(prompt, "role=researcher") {
+			seen = append(seen, prompt)
+		}
+		smu.Unlock()
+		switch {
+		case strings.Contains(prompt, "role=researcher"):
+			return `{"p_raw":0.55}`, nil
+		case strings.Contains(prompt, "role=communicator"):
+			return `{"probability":0.58,"confidence":0.9,"note":"ok"}`, nil
+		case strings.Contains(prompt, "role=verifier"):
+			return `{"level":0.57,"confidence":0.85}`, nil
+		}
+		return "", errors.New("unknown role")
+	}})
+	fixed := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	mp := &fakeMemProvider{facts: []*FactView{
+		{Kind: "injury", Entity: "sports.nfl:player:kamara", Text: "ankle", Tier: "official", At: fixed.Add(-time.Hour)},
+	}, baseRate: 0.62, hits: []AnalogHitView{{Ticker: "KXNFL-X", Label: 0.7, Score: 0.9, LabelTS: fixed.Add(-2 * time.Hour)}}}
+	p := NewPipeline(PipeOptions{Bus: bus, Router: router, Mem: mp}).WithClock(func() time.Time { return fixed })
+
+	bid := 0.60
+	_, _, err := p.Research(context.Background(),
+		activeMarket("KXNFL-NOAKAMARA-1", "Sports-NFL"), domain.Book{YesBid: &bid, YesAsk: 0.65}, "c-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	smu.Lock()
+	defer smu.Unlock()
+	if len(seen) == 0 {
+		t.Fatal("researcher prompt never reached the model")
+	}
+	prompt := seen[0]
+	for _, want := range []string{"fact injury ankle", "tier=official", "analog KXNFL-X=0.70", "analog_base_rate 0.62"} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("prompt missing %q (M2BC-AUD-01):\n%s", want, prompt)
+		}
+	}
+}
+
+// fakeMemProvider is a deterministic research.MemoryProvider.
+type fakeMemProvider struct {
+	facts    []*FactView
+	hits     []AnalogHitView
+	baseRate float64
+}
+
+func (f *fakeMemProvider) ContextBundle(_ context.Context, _ string, _ time.Time) []*FactView {
+	return f.facts
+}
+
+func (f *fakeMemProvider) AnalogQuery(_ context.Context, _ string, _ []float32, _ time.Time) (AnalogView, error) {
+	return AnalogView{BaseRate: f.baseRate, Hits: f.hits}, nil
+}
+
 // §18.7: primary fails -> llm.error -> ladder succeeds (failover), and the
 // breaker trips after FailureN failures then half-opens for a probe.
 func TestLadderFailoverAndCircuitBreaker(t *testing.T) {

@@ -10,10 +10,13 @@ package embed
 import (
 	"context"
 	"encoding/json"
-	"hash/fnv"
-	"math"
+	"os"
+	"path/filepath"
+	"sort"
 	"strconv"
+	"strings"
 	"sync"
+	"time"
 
 	"kalshi-v2/internal/audit"
 	"kalshi-v2/internal/domain"
@@ -22,10 +25,6 @@ import (
 
 // VectorVersion is the current feature schema ("1.0"). Version upgrades
 // re-embed or exclude old vectors — never silently mix.
-const VectorVersion = "1.0"
-
-// VectorDim = 4 channels x 2 dims: identity, context, market state, research.
-const VectorDim = 8
 
 // Embedder is the durable memory consumer.
 type Embedder struct {
@@ -85,6 +84,14 @@ func (e *Embedder) OnEvent(ev domain.Event) {
 	case domain.EvSettle:
 		e.persistVerbatim(ev, "settle")
 		e.labelSettle(ev)
+	case domain.EvMemoryLabel:
+		// Tie-out hook (§15.6): an external label/tie-out flips the vector flag
+		// (tied_out=false -> queryable analog, excluded from calibration seeds).
+		if p, ok := ev.Payload.(domain.MemoryLabelPayload); ok {
+			if p.LabelSource != "exchange settle" {
+				_ = e.store.SetTiedOut(p.Ticker, p.TiedOut)
+			}
+		}
 	}
 }
 
@@ -127,50 +134,8 @@ func (e *Embedder) stateFP(ticker string) string {
 	return ""
 }
 
-// buildVector computes the deterministic 8-dim vector (vector_version 1.0):
-// identity, context, market state, research state.
-func buildVector(ticker, domain, category, series string, book domain.Book, st *tickerState) []float32 {
-	v := make([]float32, VectorDim)
-	v[0] = float32(hashF(domain + ":" + category))
-	v[1] = float32(hashF(series))
-	fp := ""
-	if st != nil {
-		fp = st.fp
-	}
-	v[2] = float32(hashF(fp))
-	v[3] = float32(len(fp)%997) / 997
-	bid := 0.0
-	if book.YesBid != nil {
-		bid = *book.YesBid
-	}
-	v[4] = float32(clamp01(bid))
-	v[5] = float32(clamp01(math.Log10(book.YesSize+1) / 4))
-	pr, cf := 0.5, 0.5
-	if st != nil && st.hasResearch {
-		pr, cf = st.pRaw, st.conf
-	}
-	v[6] = float32(clamp01(pr))
-	v[7] = float32(clamp01(cf))
-	return v
-}
-
-func hashF(s string) float32 {
-	h := fnv.New64a()
-	_, _ = h.Write([]byte(s))
-	return float32(h.Sum64()) / float32(math.MaxUint64)
-}
-
-func clamp01(f float64) float64 {
-	if f < 0 {
-		return 0
-	}
-	if f > 1 {
-		return 1
-	}
-	return f
-}
-
-// embedFromBook builds/updates the market vector from a book record.
+// embedFromBook builds/updates the market vector from a book record (shared
+// encoder — M2BC-AUD-01: index-time encoding is exactly the query-time probe).
 func (e *Embedder) embedFromBook(ev domain.Event) {
 	p, ok := ev.Payload.(domain.BookRecordPayload)
 	if !ok {
@@ -183,8 +148,11 @@ func (e *Embedder) embedFromBook(ev domain.Event) {
 	e.mu.Lock()
 	st := e.states[ev.Ticker]
 	e.mu.Unlock()
-	vec := buildVector(ev.Ticker, dm, cat, series,
-		domain.Book{YesBid: p.YesBid, YesAsk: p.YesAsk, YesSize: p.Depth, NoSize: p.Depth}, st)
+	in := VectorInput{Domain: dm, Category: cat, Series: series, Book: domain.Book{YesBid: p.YesBid, YesAsk: p.YesAsk, YesSize: p.Depth, NoSize: p.Depth}}
+	if st != nil {
+		in.Fingerprint, in.PRaw, in.Conf, in.HasResearch = st.fp, st.pRaw, st.conf, st.hasResearch
+	}
+	vec := EncodeVector(in, VectorVersion)
 	_ = e.store.UpsertVector(memory.LabeledVector{
 		Ticker: ev.Ticker, VectorVersion: VectorVersion, Vec: vec,
 		Domain: dm, Category: cat, Series: series,
@@ -223,8 +191,9 @@ func outcomeToFloat(o string) float64 {
 }
 
 // RebuildIndex re-derives vector_records from the append-only market_records
-// (derived stores are rebuildable — I7): re-embed from book rows, re-apply
-// settle labels from settle rows, and drop the old derived vectors.
+// (derived stores are rebuildable — I7): re-embed from book rows (using the
+// research/context cache when RebuildFromAudit replayed one), re-apply settle
+// labels from settle rows, and drop the old derived vectors.
 func (e *Embedder) RebuildIndex(ctx context.Context) error {
 	if err := e.store.ClearVectors(); err != nil {
 		return err
@@ -249,9 +218,19 @@ func (e *Embedder) RebuildIndex(ctx context.Context) error {
 		if e.meta != nil {
 			dm, cat, series = e.meta(r.Ticker)
 		}
-		// Rebuild with an empty research cache (deterministic from the log).
-		vec := buildVector(r.Ticker, dm, cat, series,
-			domain.Book{YesBid: p.YesBid, YesAsk: p.YesAsk, YesSize: p.Depth, NoSize: p.Depth}, nil)
+		// Rebuild WITH the replayed research/context cache (deterministic when
+		// RebuildFromAudit replayed events in timestamp order — M2BC-AUD-04).
+		e.mu.Lock()
+		st := e.states[r.Ticker]
+		e.mu.Unlock()
+		in := VectorInput{
+			Domain: dm, Category: cat, Series: series,
+			Book: domain.Book{YesBid: p.YesBid, YesAsk: p.YesAsk, YesSize: p.Depth, NoSize: p.Depth},
+		}
+		if st != nil {
+			in.Fingerprint, in.PRaw, in.Conf, in.HasResearch = st.fp, st.pRaw, st.conf, st.hasResearch
+		}
+		vec := EncodeVector(in, VectorVersion)
 		if err := e.store.UpsertVector(memory.LabeledVector{
 			Ticker: r.Ticker, VectorVersion: VectorVersion, Vec: vec,
 			Domain: dm, Category: cat, Series: series,
@@ -263,7 +242,6 @@ func (e *Embedder) RebuildIndex(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	labeled := 0
 	for _, r := range settles {
 		var ev domain.Event
 		if err := json.Unmarshal([]byte(r.PayloadJSON), &ev); err != nil {
@@ -274,10 +252,51 @@ func (e *Embedder) RebuildIndex(ctx context.Context) error {
 		if err := json.Unmarshal(raw, &p); err != nil {
 			continue
 		}
-		if _, err := e.store.SetSettleLabel(r.Ticker, outcomeToFloat(p.Outcome), r.TS, "exchange settle", true); err == nil {
-			labeled++
+		if _, err := e.store.SetSettleLabel(r.Ticker, outcomeToFloat(p.Outcome), r.TS, "exchange settle", true); err != nil {
+			return err
 		}
 	}
-	_ = labeled
 	return nil
+}
+
+// RebuildFromAudit re-ingests audit JSONL (--audit-dir/*.jsonl) into the
+// append-only store, replaying research.read / communicator.estimate /
+// verifier.verdict / book / settle / memory.label state in TIMESTAMP order —
+// the deterministic cache RebuildIndex needs for offline recovery (I7,
+// M2BC-AUD-04). Returns the number of events ingested.
+func (e *Embedder) RebuildFromAudit(ctx context.Context, auditDir string) (int, error) {
+	files, err := filepath.Glob(filepath.Join(auditDir, "*.jsonl"))
+	if err != nil {
+		return 0, err
+	}
+	sort.Strings(files)
+	var events []domain.Event
+	for _, f := range files {
+		data, rerr := os.ReadFile(f)
+		if rerr != nil {
+			continue
+		}
+		for _, line := range strings.Split(string(data), "\n") {
+			line = strings.TrimSpace(line)
+			if line == "" {
+				continue
+			}
+			var ev domain.Event
+			if jerr := json.Unmarshal([]byte(line), &ev); jerr != nil {
+				continue
+			}
+			if ev.TS.IsZero() {
+				ev.TS = time.Now().UTC()
+			}
+			events = append(events, ev)
+		}
+	}
+	sort.SliceStable(events, func(i, j int) bool { return events[i].TS.Before(events[j].TS) })
+	for _, ev := range events {
+		if ctx.Err() != nil {
+			break
+		}
+		e.OnEvent(ev)
+	}
+	return len(events), nil
 }

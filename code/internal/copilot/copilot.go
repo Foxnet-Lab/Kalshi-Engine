@@ -32,11 +32,37 @@ type p4gate interface {
 	Acquire(ctx context.Context, class exchange.GovClass, write bool, cost int) (time.Duration, error)
 }
 
+// Named copilot errors (M2BC-AUD-02): --confirm over the live socket hard-fails
+// with ErrSocketUnreachable when the engine socket is not dialable.
+var (
+	ErrGateClosed        = fmt.Errorf("copilot: action gated by policy")
+	ErrSocketUnreachable = fmt.Errorf("copilot: engine socket unreachable")
+	ErrUnknownDirective  = fmt.Errorf("copilot: no pending directive with that id")
+	ErrDirectiveExpired  = fmt.Errorf("copilot: directive proposal expired")
+)
+
+// Policy is the §17.3/§17.5 copilot gate. All checks are ENGINE-WIDE (the TUI
+// and socket share them) — M2BC-AUD-02.
+type Policy struct {
+	AllowSocket     bool          // bind the IPC socket (0600)
+	AllowInject     bool          // §17.4 operator fact injection
+	AllowDirectives bool          // §17.5 directives (two-phase propose/affirm)
+	ProposeTTL      time.Duration // lazy TTL on affirm (zero timers inside copilot)
+}
+
+func (p Policy) withDefaults() Policy {
+	if p.ProposeTTL <= 0 {
+		p.ProposeTTL = 5 * time.Minute
+	}
+	return p
+}
+
 // Config wires the copilot.
 type Config struct {
 	Bus    *audit.Bus
 	Store  *memory.Store
 	Gov    p4gate
+	Policy Policy
 	Hub    *read.BookHub // optional (nil = memory-only answers)
 	Analog func(domain string, features []float32, t time.Time) (memory.AnalogQueryResult, error)
 }
@@ -47,12 +73,13 @@ type Copilot struct {
 }
 
 func New(cfg Config) *Copilot {
+	cfg.Policy = cfg.Policy.withDefaults()
 	return &Copilot{cfg: cfg}
 }
 
 // Msg is the socket wire protocol (newline-delimited JSON).
 type Msg struct {
-	Kind       string                  `json:"kind"` // inform|inject|directive
+	Kind       string                  `json:"kind"` // inform|inject|directive|affirm
 	Text       string                  `json:"text,omitempty"`
 	Domain     string                  `json:"domain,omitempty"`
 	EntityType string                  `json:"entity_type,omitempty"`
@@ -60,6 +87,7 @@ type Msg struct {
 	FactKind   string                  `json:"fact_kind,omitempty"`
 	Payload    map[string]any          `json:"payload,omitempty"`
 	Note       string                  `json:"note,omitempty"`
+	ActionID   string                  `json:"action_id,omitempty"`
 	Directive  domain.DirectivePayload `json:"directive,omitempty"`
 	SessionID  string                  `json:"session_id,omitempty"`
 }
@@ -180,6 +208,10 @@ func (c *Copilot) Inform(ctx context.Context, text, channel string) (string, err
 // Inject appends an operator fact (source_tier = "operator", §17.4) that is
 // immediately visible to point-in-time ContextBundle queries.
 func (c *Copilot) Inject(ctx context.Context, dom, entityType, entityID, kind string, payload map[string]any, note string) (string, error) {
+	if !c.cfg.Policy.AllowInject {
+		c.gateRejected(ctx, "inject", entityID)
+		return "", ErrGateClosed
+	}
 	sid := sessionID("")
 	c.request(ctx, sid, "inject", strings.TrimSpace(note))
 	if c.cfg.Store == nil {
@@ -209,40 +241,104 @@ func (c *Copilot) Inject(ctx context.Context, dom, entityType, entityID, kind st
 	return msg, nil
 }
 
-// Directive records an explicit operator directive and its append-only
-// proposal_status transitions in copilot_actions (§17.5: proposed ->
-// affirmed | expired, no mutation).
+// Directive records a directive PROPOSAL (two-phase §17.3/§17.5): status
+// "proposed", Effective=false, with a lazy TTL evaluated only at affirm time
+// (zero timers inside copilot — M2BC-AUD-02).
 func (c *Copilot) Directive(ctx context.Context, d domain.DirectivePayload) error {
-	sid := d.RequestID
-	if sid == "" {
-		sid = "dir-" + fmt.Sprintf("%d", time.Now().UnixNano())
+	if !c.cfg.Policy.AllowDirectives {
+		c.gateRejected(ctx, "directive", d.Scope+"/"+d.Action)
+		return ErrGateClosed
 	}
 	if d.Status == "" {
 		d.Status = "proposed"
 	}
-	c.request(ctx, sid, "directive", d.Scope+"/"+d.Action)
+	d.Effective = false
+	rid := d.RequestID
+	if rid == "" {
+		rid = "dir-" + fmt.Sprintf("%d", time.Now().UnixNano())
+		d.RequestID = rid
+	}
 	b, _ := json.Marshal(d)
 	if c.cfg.Store != nil {
-		_ = c.cfg.Store.RecordCopilotAction(time.Now().UTC(), sid, "directive."+d.Status, d.Scope+"/"+d.Action, d.RequestedBy, string(b))
+		_ = c.cfg.Store.RecordCopilotAction(time.Now().UTC(), rid, "directive.proposed", d.Scope+"/"+d.Action, "proposed", string(b))
 	}
 	if c.cfg.Bus != nil {
+		_ = c.cfg.Bus.Publish(domain.Event{V: 1, Type: domain.EvDirectivePropose, Agent: "copilot",
+			CorrelationID: rid, Ticker: d.Scope + "/" + d.Action, Payload: d})
 		_ = c.cfg.Bus.Publish(domain.Event{V: 1, Type: domain.EvCopilotAction, Agent: "copilot",
-			CorrelationID: sid,
-			Payload:       domain.CopilotActionPayload{SessionID: sid, Kind: "directive." + d.Status, Target: d.Scope + "/" + d.Action, Detail: d.Status}})
+			CorrelationID: rid,
+			Payload:       domain.CopilotActionPayload{SessionID: rid, Kind: "directive.proposed", Target: d.Scope + "/" + d.Action, Detail: d.Status}})
 	}
 	return nil
 }
 
-// directiveTransition advances a directive through its append-only literal
-// status ladder (proposed -> affirmed | expired). There is no mutation: each
-// transition is a NEW copilot_actions row (§17.5).
-func (c *Copilot) DirectiveTransition(ctx context.Context, requestID, next string) error {
-	if next != "affirmed" && next != "expired" {
-		return fmt.Errorf("copilot: invalid directive transition %q (want affirmed|expired)", next)
+// Affirm confirms a pending directive proposal (two-phase §17.5): the lazy TTL
+// is checked against the proposal's recorded time — no timers inside copilot.
+// Confirmed directives become Effective=true (EvDirectiveAffirm + EvDirective).
+func (c *Copilot) Affirm(ctx context.Context, actionID string) (domain.DirectivePayload, error) {
+	if !c.cfg.Policy.AllowDirectives {
+		c.gateRejected(ctx, "affirm", actionID)
+		return domain.DirectivePayload{}, ErrGateClosed
 	}
-	return c.Directive(ctx, domain.DirectivePayload{
-		RequestID: requestID, Status: next, RequestedBy: "socket", Scope: "", Action: "transition",
-	})
+	if c.cfg.Store == nil {
+		return domain.DirectivePayload{}, ErrUnknownDirective
+	}
+	var (
+		ts      time.Time
+		payload string
+	)
+	rows, err := c.cfg.Store.CopilotActionsByKind("directive.proposed", 200)
+	if err != nil {
+		return domain.DirectivePayload{}, err
+	}
+	var pending *memory.CopilotActionRow
+	for i := range rows {
+		if rows[i].SessionID == actionID {
+			pending = &rows[i]
+			break
+		}
+	}
+	if pending == nil {
+		return domain.DirectivePayload{}, ErrUnknownDirective
+	}
+	ts, payload = pending.TS, pending.Payload
+	_ = payload
+	// Lazy TTL: proposed rows older than ProposeTTL are expired at affirm time.
+	if time.Since(ts) > c.cfg.Policy.ProposeTTL {
+		b, _ := json.Marshal(map[string]string{"status": "expired", "request_id": actionID})
+		_ = c.cfg.Store.RecordCopilotAction(time.Now().UTC(), actionID, "directive.expired", actionID, "expired", string(b))
+		if c.cfg.Bus != nil {
+			_ = c.cfg.Bus.Publish(domain.Event{V: 1, Type: domain.EvDirective, Agent: "copilot",
+				CorrelationID: actionID, Payload: domain.DirectivePayload{RequestID: actionID, Status: "expired"}})
+		}
+		return domain.DirectivePayload{}, ErrDirectiveExpired
+	}
+	d := domain.DirectivePayload{RequestID: actionID, Status: "affirmed", Effective: true, RequestedBy: "operator.affirm"}
+	db, _ := json.Marshal(d)
+	_ = c.cfg.Store.RecordCopilotAction(time.Now().UTC(), actionID, "directive.affirmed", actionID, "affirmed", string(db))
+	if c.cfg.Bus != nil {
+		_ = c.cfg.Bus.Publish(domain.Event{V: 1, Type: domain.EvDirectiveAffirm, Agent: "copilot",
+			CorrelationID: actionID, Payload: d})
+		_ = c.cfg.Bus.Publish(domain.Event{V: 1, Type: domain.EvDirective, Agent: "copilot",
+			CorrelationID: actionID, Payload: d})
+		_ = c.cfg.Bus.Publish(domain.Event{V: 1, Type: domain.EvCopilotAction, Agent: "copilot",
+			CorrelationID: actionID,
+			Payload:       domain.CopilotActionPayload{SessionID: actionID, Kind: "directive.affirmed", Target: actionID, Detail: "affirmed"}})
+	}
+	return d, nil
+}
+
+// gateRejected records a gated action (audit + copilot_actions) — §17.7
+// gate-integrity: even rejections are observable.
+func (c *Copilot) gateRejected(ctx context.Context, kind, target string) {
+	if c.cfg.Store != nil {
+		_ = c.cfg.Store.RecordCopilotAction(time.Now().UTC(), "gate", "gated."+kind, target, "rejected by policy", "{}")
+	}
+	if c.cfg.Bus != nil {
+		_ = c.cfg.Bus.Publish(domain.Event{V: 1, Type: domain.EvCopilotAction, Agent: "copilot",
+			Payload: domain.CopilotActionPayload{Kind: "gated." + kind, Target: target, Detail: "rejected by policy"}})
+	}
+	_ = ctx
 }
 
 func domainHint(text string) string {
@@ -286,8 +382,12 @@ func orDash(s string) string {
 	return s
 }
 
-// Listen opens (and cleans) the Unix domain socket. Serve runs the accept loop.
+// Listen opens (and cleans) the Unix domain socket, chmod 0600 (M2BC-AUD-02).
+// Dormancy (§17.7): with AllowSocket=false the copilot never binds.
 func (c *Copilot) Listen(path string) (net.Listener, error) {
+	if !c.cfg.Policy.AllowSocket {
+		return nil, ErrGateClosed
+	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, err
 	}
@@ -296,6 +396,7 @@ func (c *Copilot) Listen(path string) (net.Listener, error) {
 	if err != nil {
 		return nil, err
 	}
+	_ = os.Chmod(path, 0o600)
 	return ln, nil
 }
 
@@ -347,10 +448,14 @@ func (c *Copilot) handle(conn net.Conn) {
 			text, err = c.Inject(context.Background(), m.Domain, m.EntityType, m.EntityID, m.FactKind, m.Payload, m.Note)
 		case "directive":
 			err = c.Directive(context.Background(), m.Directive)
-			text = "directive " + m.Directive.Status
+			text = "directive proposed"
 			if m.Directive.RequestID != "" {
-				text = m.Directive.RequestID + " " + m.Directive.Status
+				text = m.Directive.RequestID + " proposed"
 			}
+		case "affirm":
+			var d domain.DirectivePayload
+			d, err = c.Affirm(context.Background(), m.ActionID)
+			text = d.RequestID + " " + d.Status
 		default:
 			err = fmt.Errorf("unknown kind %q", m.Kind)
 		}

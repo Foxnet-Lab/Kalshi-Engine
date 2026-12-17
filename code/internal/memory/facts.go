@@ -18,7 +18,7 @@ type Fact struct {
 	FactID      string
 	Domain      string
 	EntityType  string // player|team|venue|league|official|fixture
-	EntityID    string // canonical {domain}:{type}:{slug}
+	EntityID    string // canonical {domain}:{type}:{slug} at ingest time
 	Kind        string // injury|availability|...|odds (unknown kinds stored raw)
 	At          time.Time
 	EffectiveAt time.Time
@@ -27,6 +27,8 @@ type Fact struct {
 	Confidence  float64
 	Supersedes  string
 	Payload     map[string]any // payload_json ("k" holds the kind)
+	Effective   bool           // effective_at <= query t (M2BC-AUD-03 §15.7.2)
+	Superseded  bool           // a visible supersedes row referenced this fact
 }
 
 // Entity is a canonical entity (§15.7.4) + its aliases.
@@ -55,9 +57,8 @@ func newID(prefix string) string {
 // research.read, verifier.verdict, communicator.estimate, book, decision,
 // trade, settle).
 func (s *Store) RecordMarket(ticker, kind string, payloadJSON []byte, ts time.Time, seq int64) error {
-	_, err := s.db.Exec(`INSERT INTO market_records(ticker, seq, ts, kind, payload_json) VALUES(?,?,?,?,?)`,
+	return s.exec(`INSERT INTO market_records(ticker, seq, ts, kind, payload_json) VALUES(?,?,?,?,?)`,
 		ticker, seq, fmtTS(ts), kind, string(payloadJSON))
-	return err
 }
 
 // MarketRecords returns rows for a ticker at/before t (telemetry/rebuild).
@@ -131,7 +132,7 @@ func (s *Store) RecordFact(f Fact) (string, error) {
 	if f.EffectiveAt.IsZero() {
 		f.EffectiveAt = f.At
 	}
-	_, err := s.db.Exec(`INSERT INTO facts(fact_id, domain, entity_type, entity_id, kind, at, effective_at,
+	err := s.exec(`INSERT INTO facts(fact_id, domain, entity_type, entity_id, kind, at, effective_at,
 		source, source_tier, confidence, supersedes, payload_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
 		f.FactID, f.Domain, f.EntityType, f.EntityID, f.Kind, fmtTS(f.At), fmtTS(f.EffectiveAt),
 		f.Source, string(orTier(f.SourceTier)), f.Confidence, f.Supersedes, payloadJSON)
@@ -186,51 +187,141 @@ func (s *Store) Facts(domain string, t time.Time, limit int) ([]Fact, error) {
 
 // GetOrCreateEntity returns the canonical id for {domain}:{type}:{slug},
 // creating a provisional entity + canonical alias when unknown (§15.7.4).
-// An alias input is resolved through entity_aliases first.
+// The RAW input id (and its canonical form) are checked in entity_aliases
+// BEFORE any provisional creation (M2BC-AUD-03).
 func (s *Store) GetOrCreateEntity(domain, entityType, id, source string) (string, error) {
 	if id == "" {
-		// assume id IS the slug already
 		id = domain + ":" + entityType + ":" + id
 	}
+	raw := id
 	id = strings.TrimPrefix(id, domain+":"+entityType+":")
 	canonical := CanonicalID(domain, entityType, id)
-	// Is `id` (pre-canonicalized input) an alias?
-	var base string
-	err := s.db.QueryRow(`SELECT entity_id FROM entity_aliases WHERE alias=? AND domain=?`,
-		canonical, domain).Scan(&base)
-	if err == nil && base != "" {
-		return base, nil // alias -> canonical
-	}
-	// Existing entity?
-	var merged string
-	err = s.db.QueryRow(`SELECT merged_into FROM entities WHERE entity_id=?`, canonical).Scan(&merged)
-	if err == nil {
-		if merged != "" {
-			return merged, nil // merged -> forward to the surviving id
+	// Raw alias first (e.g. "kamara", "neworleans"), then the canonical form.
+	for _, probe := range []string{raw, canonical} {
+		var base string
+		err := s.db.QueryRow(`SELECT entity_id FROM entity_aliases WHERE alias=? AND domain=? ORDER BY rowid DESC`,
+			probe, domain).Scan(&base)
+		if err == nil && base != "" {
+			return base, nil // alias -> canonical
 		}
-		return canonical, nil
+	}
+	// Existing entity (with transitive merge forwarding)?
+	canon2 := s.followMerges(canonical)
+	if canon2 != "" {
+		return canon2, nil
 	}
 	// Provisional create (append-only).
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_, err = s.db.Exec(`INSERT INTO entities(entity_id, domain, type, canonical_name, created_at) VALUES(?,?,?,?,?)`,
-		canonical, domain, entityType, canonical, fmtTS(time.Now().UTC()))
-	if err != nil {
+	if _, err := s.db.Exec(`INSERT INTO entities(entity_id, domain, type, canonical_name, created_at) VALUES(?,?,?,?,?)`,
+		canonical, domain, entityType, canonical, fmtTS(time.Now().UTC())); err != nil {
 		return "", err
 	}
-	_, err = s.db.Exec(`INSERT INTO entity_aliases(alias, domain, entity_id, source) VALUES(?,?,?,?)`,
-		canonical, domain, canonical, source)
-	return canonical, err
+	if _, err := s.db.Exec(`INSERT INTO entity_aliases(alias, domain, entity_id, source) VALUES(?,?,?,?)`,
+		canonical, domain, canonical, source); err != nil {
+		return "", err
+	}
+	return canonical, nil
+}
+
+// followMerges walks merged_into forward to the surviving canonical id.
+// Returns "" when the entity does not exist at all.
+func (s *Store) followMerges(entityID string) string {
+	cur := entityID
+	saw := false
+	for {
+		var merged string
+		err := s.db.QueryRow(`SELECT merged_into FROM entities WHERE entity_id=?`, cur).Scan(&merged)
+		if err != nil {
+			if saw {
+				return cur // mid-chain row vanished — the known entity survives
+			}
+			return "" // entity does not exist
+		}
+		saw = true
+		if merged == "" {
+			return cur
+		}
+		cur = merged
+	}
+}
+
+// entityMergeSet returns the transitive merged set for a queried entity: the
+// forward chain (entityID -> merged_into -> ...) PLUS every junior entity that
+// merges (transitively) into that set, so pre-merge facts ingested under
+// junior ids are included when querying the canonical id (M2BC-AUD-03).
+func (s *Store) entityMergeSet(entityID string) []string {
+	set := map[string]bool{}
+	cur := entityID
+	seen := map[string]bool{}
+	for cur != "" && !seen[cur] {
+		set[cur] = true
+		seen[cur] = true
+		m := s.followMerges(cur)
+		if m == "" || m == cur {
+			break
+		}
+		cur = m
+	}
+	changed := true
+	for changed {
+		changed = false
+		rows, err := s.db.Query(`SELECT entity_id, merged_into FROM entities WHERE merged_into != ''`)
+		if err != nil {
+			break
+		}
+		var edges [][2]string
+		for rows.Next() {
+			var e, m string
+			if err := rows.Scan(&e, &m); err != nil {
+				rows.Close()
+				break
+			}
+			edges = append(edges, [2]string{e, m})
+		}
+		rows.Close()
+		for _, ed := range edges {
+			if set[ed[0]] {
+				continue
+			}
+			if s.mergeReaches(ed[0], set) {
+				set[ed[0]] = true
+				changed = true
+			}
+		}
+	}
+	out := make([]string, 0, len(set))
+	for e := range set {
+		out = append(out, e)
+	}
+	return out
+}
+
+// mergeReaches reports whether entityID (or its merge chain) lands in set.
+func (s *Store) mergeReaches(entityID string, set map[string]bool) bool {
+	cur := entityID
+	seen := map[string]bool{}
+	for cur != "" && !seen[cur] {
+		seen[cur] = true
+		m := s.followMerges(cur)
+		if m == "" {
+			return false
+		}
+		if set[m] {
+			return true
+		}
+		cur = m
+	}
+	return false
 }
 
 // AddAlias re-points an alias to a canonical entity (append-only: rows are
 // never deleted — adding an alias inserts, or updates the pointer if the
 // (alias, domain) key already exists).
 func (s *Store) AddAlias(alias, domain, entityID, source string) error {
-	_, err := s.db.Exec(`INSERT INTO entity_aliases(alias, domain, entity_id, source) VALUES(?,?,?,?)
+	return s.exec(`INSERT INTO entity_aliases(alias, domain, entity_id, source) VALUES(?,?,?,?)
 		ON CONFLICT(alias, domain) DO UPDATE SET entity_id=excluded.entity_id, source=excluded.source`,
 		alias, domain, entityID, source)
-	return err
 }
 
 // MergeEntities forwards from -> into: sets entities.merged_into and re-points
@@ -248,20 +339,60 @@ func (s *Store) MergeEntities(from, into, domain string) error {
 	return nil
 }
 
-// EntityStateAt returns the point-in-time facts for an entity (alias-resolved
-// through merged_into; I9: at <= t AND effective_at <= t). kinds empty = all
-// kinds (unknown kinds stored raw are returned as-is).
+// EntityStateAt returns the point-in-time facts for an entity (transitive
+// merged set, §15.7.4; I9: at <= t). M2BC-AUD-03:
+//   - supersession: a fact referenced by a visible supersedes row (superseding
+//     row's at <= t) is excluded (Effective-chain semantics);
+//   - announced vs effective (§15.7.2): rows with at <= t but effective_at > t
+//     are RETURNED with Effective=false (announced), while the old roster holds
+//     until effective_at <= t;
+//   - kinds empty = all kinds (unknown kinds stored raw are returned as-is).
 func (s *Store) EntityStateAt(ctx context.Context, domain, entityID string, kinds []string, at time.Time) ([]Fact, error) {
-	base := entityID
-	var merged string
-	_ = s.db.QueryRow(`SELECT merged_into FROM entities WHERE entity_id=?`, base).Scan(&merged)
-	if merged != "" {
-		base = merged
+	ids := s.entityMergeSet(entityID)
+	rows, err := s.queryFacts(ctx, ids, at)
+	if err != nil {
+		return nil, err
+	}
+	suppressed := map[string]bool{}
+	for _, f := range rows {
+		// §15.7.2: a superseding row only suppresses its target once it is
+		// EFFECTIVE (effective_at <= t) — an announced correction holds the old
+		// roster state until then (M2BC-AUD-03).
+		if f.Supersedes != "" && f.Effective {
+			suppressed[f.Supersedes] = true
+		}
+	}
+	var out []Fact
+	for _, f := range rows {
+		if f.EntityID == "" || suppressed[f.FactID] {
+			continue // superseded by a visible correction
+		}
+		if len(kinds) == 0 || containsStr(kinds, f.Kind) {
+			out = append(out, f)
+		}
+	}
+	return out, nil
+}
+
+// EntityHistory returns the RAW supersession chain for an entity (including
+// superseded rows, linked by Supersedes) ordered oldest-first — append-only
+// provenance for auditor/tie-out inspection. queryFacts already orders ASC.
+func (s *Store) EntityHistory(ctx context.Context, domain, entityID string, at time.Time) ([]Fact, error) {
+	ids := s.entityMergeSet(entityID)
+	return s.queryFacts(ctx, ids, at)
+}
+
+// DomainStateAt returns the domain-wide point-in-time facts (supersession +
+// announced/effective semantics, §15.7.2) — the research ContextBundle scope
+// when no ticker->entity map exists (M2BC-AUD-03: relevant domain context,
+// not every fact in the store).
+func (s *Store) DomainStateAt(ctx context.Context, domain string, at time.Time, limit int) ([]Fact, error) {
+	if limit <= 0 {
+		limit = 20
 	}
 	rows, err := s.db.QueryContext(ctx, `SELECT fact_id, domain, entity_type, entity_id, kind, at, effective_at,
 		source, source_tier, confidence, supersedes, payload_json FROM facts
-		WHERE domain=? AND entity_id=? AND at<=? AND effective_at<=? ORDER BY at DESC, id DESC LIMIT 200`,
-		domain, base, fmtTS(at), fmtTS(at))
+		WHERE domain=? AND at<=? ORDER BY at DESC, id DESC LIMIT ?`, domain, fmtTS(at), limit)
 	if err != nil {
 		return nil, err
 	}
@@ -276,10 +407,62 @@ func (s *Store) EntityStateAt(ctx context.Context, domain, entityID string, kind
 		}
 		f.At, f.EffectiveAt = parseTS(ats), parseTS(eff)
 		f.SourceTier = SourceTier(tier)
+		f.Effective = !f.EffectiveAt.After(at)
 		_ = json.Unmarshal([]byte(payload), &f.Payload)
-		if len(kinds) == 0 || containsStr(kinds, f.Kind) {
-			out = append(out, f)
+		out = append(out, f)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	suppressed := map[string]bool{}
+	for _, f := range out {
+		if f.Supersedes != "" && f.Effective {
+			suppressed[f.Supersedes] = true
 		}
+	}
+	filtered := out[:0]
+	for _, f := range out {
+		if !suppressed[f.FactID] {
+			filtered = append(filtered, f)
+		}
+	}
+	return filtered, nil
+}
+
+// queryFacts loads facts for a set of entity ids with at <= t, marking
+// Effective (effective_at <= t) and Superseded (a visible supersedes ref).
+func (s *Store) queryFacts(ctx context.Context, ids []string, at time.Time) ([]Fact, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	placeholders := strings.Repeat("?,", len(ids))
+	placeholders = placeholders[:len(placeholders)-1]
+	args := make([]any, 0, len(ids)+1)
+	for _, id := range ids {
+		args = append(args, id)
+	}
+	args = append(args, fmtTS(at))
+	q := `SELECT fact_id, domain, entity_type, entity_id, kind, at, effective_at,
+		source, source_tier, confidence, supersedes, payload_json FROM facts
+		WHERE entity_id IN (` + placeholders + `) AND at<=? ORDER BY at ASC, id ASC`
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Fact
+	for rows.Next() {
+		var f Fact
+		var ats, eff, tier, payload string
+		if err := rows.Scan(&f.FactID, &f.Domain, &f.EntityType, &f.EntityID, &f.Kind, &ats, &eff,
+			&f.Source, &tier, &f.Confidence, &f.Supersedes, &payload); err != nil {
+			return nil, err
+		}
+		f.At, f.EffectiveAt = parseTS(ats), parseTS(eff)
+		f.SourceTier = SourceTier(tier)
+		f.Effective = !f.EffectiveAt.After(at)
+		_ = json.Unmarshal([]byte(payload), &f.Payload)
+		out = append(out, f)
 	}
 	return out, rows.Err()
 }
@@ -341,10 +524,28 @@ type CopilotActionRow struct {
 }
 
 func (s *Store) CopilotActions(limit int) ([]CopilotActionRow, error) {
+	return s.copilotActions("", limit)
+}
+
+// CopilotActionsByKind returns recent copilot_actions rows of one kind
+// (directive lifecycle lookups — M2BC-AUD-02).
+func (s *Store) CopilotActionsByKind(kind string, limit int) ([]CopilotActionRow, error) {
+	return s.copilotActions(kind, limit)
+}
+
+func (s *Store) copilotActions(kind string, limit int) ([]CopilotActionRow, error) {
 	if limit <= 0 {
 		limit = 50
 	}
-	rows, err := s.db.Query(`SELECT ts, session_id, kind, target, detail, payload_json FROM copilot_actions ORDER BY id DESC LIMIT ?`, limit)
+	q := `SELECT ts, session_id, kind, target, detail, payload_json FROM copilot_actions`
+	args := []any{}
+	if kind != "" {
+		q += ` WHERE kind=?`
+		args = append(args, kind)
+	}
+	q += ` ORDER BY id DESC LIMIT ?`
+	args = append(args, limit)
+	rows, err := s.db.Query(q, args...)
 	if err != nil {
 		return nil, err
 	}

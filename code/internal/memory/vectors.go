@@ -60,12 +60,22 @@ type PriorBucket struct {
 // vecRow is the in-process analog row.
 type vecRow struct {
 	ticker                   string
+	version                  string
 	domain, category, series string
 	vec                      []float32
 	label                    *float64
 	labelTS                  time.Time
 	labelSource              string
 	tiedOut                  bool
+}
+
+// pendingLabel keeps a settle label that arrived BEFORE the first book.record
+// for its ticker (M2BC-AUD-04) — applied when the vector is next upserted.
+type pendingLabel struct {
+	label  float64
+	ts     time.Time
+	source string
+	tied   bool
 }
 
 // VectorIndex is the in-process brute-force analog index (rebuilt at boot).
@@ -116,7 +126,7 @@ func (ix *VectorIndex) RebuildFromDB(s *Store) error {
 
 // reload loads all vector_records into the in-process index.
 func (ix *VectorIndex) reload(s *Store) error {
-	rows, err := s.db.Query(`SELECT ticker, vec_blob, domain, category, series,
+	rows, err := s.db.Query(`SELECT ticker, vector_version, vec_blob, domain, category, series,
 		label, label_ts, label_source, tied_out FROM vector_records`)
 	if err != nil {
 		return err
@@ -132,7 +142,7 @@ func (ix *VectorIndex) reload(s *Store) error {
 			labelSrc string
 			tied     int
 		)
-		if err := rows.Scan(&r.ticker, &blob, &r.domain, &r.category, &r.series,
+		if err := rows.Scan(&r.ticker, &r.version, &blob, &r.domain, &r.category, &r.series,
 			&label, &labelTS, &labelSrc, &tied); err != nil {
 			return err
 		}
@@ -151,6 +161,8 @@ func (ix *VectorIndex) reload(s *Store) error {
 
 // UpsertVector writes/updates one vector_record and the in-process index
 // (derived — the row may be replaced on re-embed, vector_version tracked).
+// A pending settle label (EvSettle before the first book.record — M2BC-AUD-04)
+// is applied to the vector here.
 func (s *Store) UpsertVector(lv LabeledVector) error {
 	if len(lv.Vec) == 0 {
 		return nil
@@ -167,6 +179,13 @@ func (s *Store) UpsertVector(lv LabeledVector) error {
 		tied = 1
 	}
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	if pl, ok := s.pending[lv.Ticker]; ok {
+		v := pl.label
+		label, labelTS = &v, ptr(fmtTS(pl.ts))
+		tied = boolInt(pl.tied)
+		delete(s.pending, lv.Ticker)
+	}
 	_, err := s.db.Exec(`INSERT INTO vector_records(ticker, vector_version, vec_blob, domain, category, series,
 		close_at, label, label_ts, label_source, tied_out) VALUES(?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(ticker) DO UPDATE SET vector_version=excluded.vector_version, vec_blob=excluded.vec_blob,
@@ -174,16 +193,31 @@ func (s *Store) UpsertVector(lv LabeledVector) error {
 		label=COALESCE(excluded.label, vector_records.label),
 		label_ts=COALESCE(excluded.label_ts, vector_records.label_ts),
 		label_source=CASE WHEN excluded.label IS NULL THEN vector_records.label_source ELSE excluded.label_source END,
-		tied_out=excluded.tied_out`,
+		tied_out=CASE WHEN excluded.label IS NULL THEN vector_records.tied_out ELSE excluded.tied_out END`,
 		lv.Ticker, lv.VectorVersion, blobFromVec(lv.Vec), lv.Domain, lv.Category, lv.Series,
-		fmtTS(lv.CloseAt), label, labelTS, lv.LabelSource, tied)
-	s.mu.Unlock()
+		fmtTS(lv.CloseAt), label, labelTS, labelSourceIf(label, lv.LabelSource), tied)
 	if err != nil {
 		return err
 	}
-	s.idx.set(&vecRow{ticker: lv.Ticker, domain: lv.Domain, category: lv.Category, series: lv.Series,
-		vec: lv.Vec, label: label, labelTS: parseTS(tsOf(labelTS)), labelSource: lv.LabelSource, tiedOut: tied != 0})
+	s.idx.set(&vecRow{ticker: lv.Ticker, version: lv.VectorVersion, domain: lv.Domain, category: lv.Category, series: lv.Series,
+		vec: lv.Vec, label: label, labelTS: parseTS(tsOf(labelTS)), labelSource: labelSourceIf(label, lv.LabelSource), tiedOut: tied != 0})
 	return nil
+}
+
+func labelSourceIf(label *float64, fallback string) string {
+	if label != nil {
+		return fallback
+	}
+	return ""
+}
+
+func ptr(s string) *string { return &s }
+
+func boolInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }
 
 func tsOf(p *string) string {
@@ -211,23 +245,22 @@ func (s *Store) ClearVectors() error {
 }
 
 // SetSettleLabel stamps a settled outcome label (I9: labels ONLY from settled
-// outcomes / tie-outs), returning (labelWasNew bool).
+// outcomes / tie-outs). If the vector has not arrived yet (EvSettle before the
+// first book.record — M2BC-AUD-04) the label is PENDING and applied by the
+// next UpsertVector, so it is never lost.
 func (s *Store) SetSettleLabel(ticker string, outcome float64, labelTS time.Time, source string, tiedOut bool) (bool, error) {
 	t := fmtTS(labelTS)
-	tied := 0
-	if tiedOut {
-		tied = 1
-	}
-	var prev *float64
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pending[ticker] = pendingLabel{label: outcome, ts: labelTS, source: source, tied: tiedOut}
+	var prev *float64
 	err := s.db.QueryRow(`SELECT label FROM vector_records WHERE ticker=?`, ticker).Scan(&prev)
 	if err != nil {
-		s.mu.Unlock()
-		return false, nil // no vector yet — label applied on next embed (UpsertVector coalesces)
+		// No vector row yet — the pending label rides the next UpsertVector.
+		return false, nil
 	}
-	s.mu.Unlock()
 	_, err = s.db.Exec(`UPDATE vector_records SET label=?, label_ts=?, label_source=?, tied_out=? WHERE ticker=?`,
-		outcome, t, source, tied, ticker)
+		outcome, t, source, boolInt(tiedOut), ticker)
 	if err != nil {
 		return false, err
 	}
@@ -243,11 +276,14 @@ func (s *Store) SetSettleLabel(ticker string, outcome float64, labelTS time.Time
 // SetTiedOut flips the tie-out flag (false = flagged in MEMORY, excluded from
 // calibration seeds, still queryable as an analog).
 func (s *Store) SetTiedOut(ticker string, tiedOut bool) error {
-	tied := 0
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if tiedOut {
-		tied = 1
+		delete(s.pending, ticker)
+	} else {
+		s.pending[ticker] = pendingLabel{ts: time.Now().UTC(), tied: false}
 	}
-	if err := s.exec(`UPDATE vector_records SET tied_out=? WHERE ticker=?`, tied, ticker); err != nil {
+	if _, err := s.db.Exec(`UPDATE vector_records SET tied_out=? WHERE ticker=?`, boolInt(tiedOut), ticker); err != nil {
 		return err
 	}
 	s.idx.mu.Lock()
@@ -308,9 +344,13 @@ func (s *Store) AnalogQuery(ctx context.Context, domain string, features []float
 		k = 5
 	}
 	res := AnalogQueryResult{Domain: domain, At: at}
+	ver := s.VectorVersion()
 	s.idx.mu.Lock()
 	var sameDomain, rest []scoredAnalog
 	for _, r := range s.idx.byTicker {
+		if r.version != ver {
+			continue // §15.4: never mix vector versions
+		}
 		if r.label == nil || (r.labelTS.After(at)) {
 			continue // I9: only settled, label_ts <= t
 		}
@@ -436,7 +476,11 @@ func (s *Store) PriorFor(domain string, width float64) ([]PriorBucket, error) {
 	counts := map[int]int{}
 	sums := map[int]float64{}
 	excluded := 0
+	ver := s.VectorVersion()
 	for _, r := range s.idx.byTicker {
+		if r.version != ver {
+			continue // §15.4: never mix vector versions in calibration seeds
+		}
 		if r.label == nil || r.labelTS.IsZero() {
 			continue // not settled — never a seed
 		}

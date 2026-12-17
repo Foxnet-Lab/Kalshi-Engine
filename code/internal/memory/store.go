@@ -51,10 +51,15 @@ type Store struct {
 	db   *sql.DB
 	path string
 
-	idx *VectorIndex // in-process analog index (rebuilt at Open)
+	idx     *VectorIndex            // in-process analog index (rebuilt at Open)
+	pending map[string]pendingLabel // settle labels awaiting a vector (M2BC-AUD-04)
+	version string                  // active vector_version for index queries (§15.4)
 
 	mu sync.Mutex // serializes writes (SQLite single-writer)
 }
+
+// VectorVersionDefault is the store's default active vector version.
+const VectorVersionDefault = "1.0"
 
 // Open opens (or creates) the WAL memory.db and rebuilds the in-process index.
 func Open(path string) (*Store, error) {
@@ -71,7 +76,7 @@ func Open(path string) (*Store, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1) // single-writer SQLite; WAL handles multi-consumer reads
-	s := &Store{db: db, path: path, idx: newVectorIndex()}
+	s := &Store{db: db, path: path, idx: newVectorIndex(), pending: map[string]pendingLabel{}, version: VectorVersionDefault}
 	if err := s.init(); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -81,6 +86,21 @@ func Open(path string) (*Store, error) {
 		return nil, fmt.Errorf("memory: index rebuild: %w", err)
 	}
 	return s, nil
+}
+
+// SetVectorVersion switches the active vector version for index queries —
+// AnalogQuery/PriorFor never mix versions (§15.4, M2BC-AUD-01).
+func (s *Store) SetVectorVersion(v string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.version = v
+}
+
+// VectorVersion returns the active index version.
+func (s *Store) VectorVersion() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.version
 }
 
 func (s *Store) init() error {

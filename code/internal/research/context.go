@@ -17,6 +17,7 @@ import (
 
 	"kalshi-v2/internal/config"
 	"kalshi-v2/internal/domain"
+	"kalshi-v2/internal/embed"
 )
 
 // DomainSpec is one §16 registry entry (config.domains overrides merge in).
@@ -153,14 +154,18 @@ type MemoryProvider interface {
 	AnalogQuery(ctx context.Context, domain string, features []float32, now time.Time) (AnalogView, error)
 }
 
-// FactView is the research-side view of a stored fact.
+// FactView is the research-side view of a stored fact. Announced marks a
+// §15.7.2 announced-but-future-effective transaction (at <= now, effective_at
+// > now) — visible to research while the old roster state still applies.
 type FactView struct {
-	Kind   string
-	Entity string
-	Source string
-	Tier   string
-	Text   string
-	At     time.Time
+	Kind        string
+	Entity      string
+	Source      string
+	Tier        string
+	Text        string
+	At          time.Time
+	EffectiveAt time.Time
+	Announced   bool
 }
 
 // AnalogView is the research-side view of an analog query result.
@@ -179,40 +184,29 @@ type AnalogHitView struct {
 }
 
 // analogFeatures mirrors embed's 4-channel probe (identity, context, market
-// state, research state) so research can query the analog index (M2BC §3).
+// state, research state) via the SHARED encoder — M2BC-AUD-01: query-time
+// encoding is exactly index-time encoding (embed.EncodeVector), so cosine
+// similarity across planes is meaningful.
 func analogFeatures(dom DomainSpec, fp string, book domain.Book) []float32 {
-	v := make([]float32, 8)
-	v[0] = hashF32(dom.Name) // identity: domain
-	v[1] = hashF32(fp)       // identity: context fingerprint
-	bid := 0.0
-	if book.YesBid != nil {
-		bid = *book.YesBid
-	}
-	v[2] = float32(clamp01(bid))                 // market state: bid
-	v[3] = float32(clamp01(book.YesSize / 1000)) // market state: depth
-	v[4] = 0.5                                   // research state: raw (pre-pass)
-	v[5] = 0.5                                   // research state: conf
-	v[6] = float32(len(fp)%997) / 997            // context: fingerprint length
-	v[7] = hashF32(dom.Name + ":" + fp)          // context: combined tag
-	return v
-}
-
-func hashF32(s string) float32 {
-	h := sha256.Sum256([]byte(s))
-	u := uint64(h[0])<<56 | uint64(h[1])<<48 | uint64(h[2])<<40 | uint64(h[3])<<32 |
-		uint64(h[4])<<24 | uint64(h[5])<<16 | uint64(h[6])<<8 | uint64(h[7])
-	return float32(u) / float32(math.MaxUint64)
+	return embed.EncodeVector(embed.VectorInput{
+		Domain: dom.Name, Fingerprint: fp, Book: book, PRaw: 0.5, Conf: 0.5,
+	}, embed.VectorVersion)
 }
 
 // Context is one assembled, point-in-time-readable context bundle (§16/§10).
 // Fingerprint is the pipe-joined "key:value" tag string (§14 example:
 // "weather:WPB|injury:kamara-out"); PromptHash is the stable SHA-256 of the
-// exact prompt text sent to the model (I7).
+// exact prompt text sent to the model (I7). Facts/Analogs carry the retrieved
+// memory rows so renderPrompt can render them deterministically (M2BC-AUD-01:
+// everything in the fingerprint is rendered in the prompt).
 type Context struct {
 	Domain      DomainSpec
 	Market      domain.Market
 	Book        domain.Book
 	Obs         []domain.FeedObservationPayload
+	Facts       []*FactView
+	Analogs     []AnalogHitView
+	AnalogBase  float64
 	Parts       []string
 	Fingerprint string
 	Prompt      string
@@ -256,11 +250,14 @@ func buildContext(market domain.Market, book domain.Book, dom DomainSpec, feeds 
 	baseFP := strings.Join(parts, "|")
 
 	// Memory grounds (nil-safe): point-in-time facts (incl. copilot operator
-	// injections — §17.4) and up to 5 settled analogs at `now` (I9).
+	// injections — §17.4, announced-but-future-effective transactions §15.7.2)
+	// and up to 5 settled analogs at `now` (I9). Retrieved rows are stored on
+	// the Context so renderPrompt renders them deterministically (M2BC-AUD-01).
 	if mem != nil {
 		ctx := context.Background()
 		if facts := mem.ContextBundle(ctx, market.Ticker, now); len(facts) > 0 {
-			for _, f := range facts {
+			c.Facts = append(c.Facts, facts...)
+			for _, f := range c.Facts {
 				text := strings.TrimSpace(f.Text)
 				if text == "" {
 					text = f.Source
@@ -269,7 +266,9 @@ func buildContext(market domain.Market, book domain.Book, dom DomainSpec, feeds 
 			}
 		}
 		if res, err := mem.AnalogQuery(ctx, dom.Name, analogFeatures(dom, baseFP, book), now); err == nil && len(res.Hits) > 0 {
-			for _, h := range res.Hits {
+			c.Analogs = append(c.Analogs, res.Hits...)
+			c.AnalogBase = res.BaseRate
+			for _, h := range c.Analogs {
 				parts = append(parts, fmt.Sprintf("analog:%s=%.2f", h.Ticker, h.Label))
 			}
 			parts = append(parts, fmt.Sprintf("analog_base:%.2f", res.BaseRate))
@@ -286,6 +285,8 @@ func buildContext(market domain.Market, book domain.Book, dom DomainSpec, feeds 
 
 // renderPrompt renders the researcher prompt from the context bundle (stable —
 // the same bundle always renders the same prompt, so PromptHash is deterministic).
+// M2BC-AUD-01: everything in the fingerprint (feeds, memory facts, settled
+// analogs) is rendered here — fingerprint additions must have prompt parity.
 func renderPrompt(c Context) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Market %s (domain=%s)\ntitle=%s\nstatus=%s close=%s rules=%s\n",
@@ -298,6 +299,23 @@ func renderPrompt(c Context) string {
 	}
 	for _, o := range c.Obs {
 		fmt.Fprintf(&b, "feed %s %s=%.4f %s\n", o.FeedID, o.Key, o.Value, o.Text)
+	}
+	for _, f := range c.Facts {
+		tier := f.Tier
+		if tier == "" {
+			tier = "operator"
+		}
+		eff := ""
+		if f.Announced {
+			eff = " [announced,effective=" + f.EffectiveAt.UTC().Format(time.RFC3339) + "]"
+		}
+		fmt.Fprintf(&b, "fact %s %s (tier=%s)@%s%s\n", f.Kind, f.Text, tier, f.At.UTC().Format(time.RFC3339), eff)
+	}
+	for _, h := range c.Analogs {
+		fmt.Fprintf(&b, "analog %s=%.2f (score=%.3f)\n", h.Ticker, h.Label, h.Score)
+	}
+	if len(c.Analogs) > 0 {
+		fmt.Fprintf(&b, "analog_base_rate %.2f\n", c.AnalogBase)
 	}
 	return b.String()
 }

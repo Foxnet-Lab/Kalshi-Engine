@@ -6,6 +6,14 @@ package embed
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,6 +22,7 @@ import (
 
 	"kalshi-v2/internal/audit"
 	"kalshi-v2/internal/domain"
+	"kalshi-v2/internal/exchange"
 	"kalshi-v2/internal/memory"
 )
 
@@ -146,4 +155,141 @@ func TestRebuildIndexFromLog(t *testing.T) {
 	if count != 1 { // only KXA settled
 		t.Fatalf("rebuilt seed count = %d, want 1 (settle label re-applied)", count)
 	}
+}
+
+// M2BC-AUD-04: offline --rebuild-index — an EMPTY store recovers from the
+// audit JSONL (replaying research/communicator/settle in timestamp order),
+// then RebuildIndex reproduces vectors + settle labels.
+func TestRebuildFromAuditJSONLRecovery(t *testing.T) {
+	dir := t.TempDir()
+	auditDir := filepath.Join(dir, "audit")
+	if err := os.MkdirAll(auditDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Build an audit JSONL with book + settle + research events (out of order:
+	// settle BEFORE the book is intentional — label must survive).
+	bid := 0.6
+	book := domain.Event{V: 1, TS: time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC), RunID: "r", Agent: "x",
+		Type: domain.EvBookRecord, Ticker: "KXA",
+		Payload: domain.BookRecordPayload{BookUpdatePayload: domain.BookUpdatePayload{Seq: 1, YesBid: &bid, YesAsk: 0.62, Depth: 5}}}
+	settle := domain.Event{V: 1, TS: time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC), RunID: "r", Agent: "x",
+		Type: domain.EvSettle, Ticker: "KXA", Payload: domain.SettlePayload{Outcome: "yes"}}
+	var lines []string
+	for _, ev := range []domain.Event{settle, book} { // deliberately shuffled
+		b, _ := json.Marshal(ev)
+		lines = append(lines, string(b))
+	}
+	// Book 2 with a research.read so the replay cache feeds the rebuild.
+	book2 := book
+	book2.Ticker = "KXB"
+	bb, _ := json.Marshal(book2)
+	lines = append(lines, string(bb))
+	rr := domain.Event{V: 1, TS: time.Date(2026, 12, 1, 9, 50, 0, 0, time.UTC), RunID: "r", Agent: "r",
+		Type: domain.EvResearchRead, Ticker: "KXB",
+		Payload: domain.ResearchReadPayload{PRaw: 0.7, ContextFingerprint: "sports:inj"}}
+	rb, _ := json.Marshal(rr)
+	lines = append(lines, string(rb))
+	if err := os.WriteFile(filepath.Join(auditDir, "2026-12-01.jsonl"), []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	s, err := memory.Open(dir + "/memory.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	bus, _ := audit.NewBus(dir, "r")
+	defer func() { _ = bus.Close() }()
+	emb := NewEmbedder(bus, s, nil)
+
+	ingested, err := emb.RebuildFromAudit(context.Background(), auditDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ingested != 4 {
+		t.Fatalf("ingested %d events, want 4", ingested)
+	}
+	if err := emb.RebuildIndex(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.VectorCount(); got != 2 {
+		t.Fatalf("vectors after offline rebuild = %d, want 2", got)
+	}
+	// The settle label (which arrived BEFORE the book in the log) survived: KXA
+	// is a prior seed.
+	priors, _ := s.PriorFor("", 0.5)
+	count := 0
+	for _, b := range priors {
+		count += b.Count
+	}
+	if count != 1 {
+		t.Fatalf("offline rebuild seeds = %d, want 1 (KXA settled — label retained even though settle preceded book)", count)
+	}
+}
+
+// M2BC-AUD-05: cold-start /historical/* backfill labels settled markets with
+// kalshi.historical + settlement_ts (I9 no-lookahead preserved).
+func TestBackfillHistoricalSeeds(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/historical/cutoff"):
+			_, _ = fmt.Fprint(w, `{"cutoff":"2025-01-01T00:00:00Z"}`)
+		case strings.HasSuffix(r.URL.Path, "/historical/markets"):
+			_, _ = fmt.Fprint(w, `{"markets":[
+				{"ticker":"KXH-1","status":"settled","result":"yes","close_time":"2026-01-02T02:00:00Z",
+				 "settlement_ts":"1767376800"},
+				{"ticker":"KXH-2","status":"settled","result":"no","close_time":"2026-01-02T03:00:00Z",
+				 "settlement_ts":"1767380400"},
+				{"ticker":"KXH-3","status":"open","result":"","settlement_ts":""}
+			],"cursor":""}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	s := mustStore(t)
+	cl := feedTestClient(t, srv.URL)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n, err := BackfillHistorical(ctx, cl, s, VectorVersion, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 2 {
+		t.Fatalf("backfill seeded %d, want 2 (open market skipped)", n)
+	}
+	if s.VectorCount() != 2 {
+		t.Fatalf("vectors = %d, want 2", s.VectorCount())
+	}
+	// Label source + label_ts drive no-lookahead: a query BEFORE settlement
+	// sees nothing; after settlement it sees the analog.
+	settledAt := time.Unix(1767376800, 0).UTC()
+	early := settledAt.Add(-time.Hour)
+	if res, _ := s.AnalogQuery(ctx, "", []float32{0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5}, early, 5); len(res.Hits) != 0 {
+		t.Fatalf("lookahead: analog served before settlement_ts (I9)")
+	}
+	after := settledAt.Add(time.Hour)
+	res, _ := s.AnalogQuery(ctx, "", []float32{0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5}, after, 5)
+	if len(res.Hits) == 0 {
+		t.Fatal("historical analog not queryable after settlement")
+	}
+}
+
+func feedTestClient(t *testing.T, base string) *exchange.Client {
+	t.Helper()
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, _ := x509.MarshalPKCS8PrivateKey(priv)
+	p := filepath.Join(t.TempDir(), "k.pem")
+	if err := os.WriteFile(p, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cl, err := exchange.New(exchange.Config{BaseURL: base, KeyID: "k", KeyFile: p})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cl
 }
