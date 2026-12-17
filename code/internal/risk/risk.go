@@ -462,21 +462,26 @@ func cloneRisk(r domain.RiskState) domain.RiskState {
 	r.PerSeries = cloneSeries(r.PerSeries)
 	r.SeenSettlements = append([]string(nil), r.SeenSettlements...)
 	r.HardLocks = append([]string(nil), r.HardLocks...)
-	r.LaneTiers = map[string]string{}
-	for k, v := range r.LaneTiers {
-		r.LaneTiers[k] = v
+	if len(r.LaneTiers) > 0 {
+		cp := make(map[string]string, len(r.LaneTiers))
+		for k, v := range r.LaneTiers {
+			cp[k] = v
+		}
+		r.LaneTiers = cp
 	}
-	if r.CalibN != nil {
-		r.CalibN = map[string]int{}
+	if len(r.CalibN) > 0 {
+		cp := make(map[string]int, len(r.CalibN))
 		for k, v := range r.CalibN {
-			r.CalibN[k] = v
+			cp[k] = v
 		}
+		r.CalibN = cp
 	}
-	if r.EdgePolicies != nil {
-		r.EdgePolicies = map[string]domain.EdgeSlicePolicy{}
+	if len(r.EdgePolicies) > 0 {
+		cp := make(map[string]domain.EdgeSlicePolicy, len(r.EdgePolicies))
 		for k, v := range r.EdgePolicies {
-			r.EdgePolicies[k] = v
+			cp[k] = v
 		}
+		r.EdgePolicies = cp
 	}
 	return r
 }

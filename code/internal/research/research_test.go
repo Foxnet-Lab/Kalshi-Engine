@@ -320,7 +320,7 @@ func TestLadderFailoverAndCircuitBreaker(t *testing.T) {
 	router := NewModelRouter(RouterConfig{
 		Primary: "primary", Ladder: []string{"ladder"},
 		Cooldown: 0, FailureN: 2, FailureWindow: time.Minute,
-		HalfOpenEvery: 5 * time.Millisecond, BaseBackoff: 1 * time.Millisecond, MaxBackoff: 2 * time.Millisecond,
+		HalfOpenEvery: 50 * time.Millisecond, BaseBackoff: 1 * time.Millisecond, MaxBackoff: 2 * time.Millisecond,
 	}, bus)
 	router.Register(&mockLLM{name: "primary", f: func(string) (string, error) { return "", errors.New("boom") }})
 	router.Register(&mockLLM{name: "ladder", f: func(string) (string, error) { return `{"p_raw":0.55}`, nil }})
@@ -356,7 +356,7 @@ func TestLadderFailoverAndCircuitBreaker(t *testing.T) {
 	// RouterConfig default does not substitute 300s.)
 	only := NewModelRouter(RouterConfig{
 		Primary: "ladder", Cooldown: time.Nanosecond, FailureN: 2, FailureWindow: time.Minute,
-		HalfOpenEvery: 5 * time.Millisecond, BaseBackoff: 1 * time.Millisecond, MaxBackoff: 1 * time.Millisecond,
+		HalfOpenEvery: 50 * time.Millisecond, BaseBackoff: 1 * time.Millisecond, MaxBackoff: 1 * time.Millisecond,
 	}, bus)
 	only.Register(&mockLLM{name: "ladder", f: func(string) (string, error) { return "", errors.New("still down") }})
 	_, _, _ = only.Complete(context.Background(), "a") // failure 1
@@ -368,7 +368,7 @@ func TestLadderFailoverAndCircuitBreaker(t *testing.T) {
 	if only.Available() {
 		t.Fatal("breaker-open model reported available (before half-open probe window)")
 	}
-	time.Sleep(30 * time.Millisecond) // past half-open + cooldown-0
+	time.Sleep(75 * time.Millisecond) // past half-open (50ms) + cooldown-0
 	if !only.Available() {
 		t.Fatal("half-open probe window did not become available")
 	}

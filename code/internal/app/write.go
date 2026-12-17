@@ -1,0 +1,419 @@
+package app
+
+// M4 write plane wiring: the 6 M3 single-writer boundaries, all driven through
+// ONE write.Gateway + ONE risk.Ledger:
+//
+//	1. pipeline.Decide + pipeline.DecideExit -> write.ExecutionGateway
+//	2. calib.EdgePolicy.Record on fills/settles -> Ledger.SetLaneCalibration
+//	3. Ledger.Graduate on lane floor checks (n >= 10 + Brier skill)
+//	4. Ledger.RecordFill / RecordSettle from the fill/settle stream (settles
+//	   deduped via the ledger's seen_settlements — I7)
+//	5. memory.Store.RecordHypothesis on entry fills + ResolveHypothesis on the
+//	   settle event (the embedder also auto-resolves EvSettle)
+//	6. research.Pipeline.BatchRead from a change-gated market watcher (§10.5)
+
+import (
+	"context"
+	"math"
+	"strconv"
+	"sync"
+	"time"
+
+	"kalshi-v2/internal/audit"
+	"kalshi-v2/internal/calib"
+	"kalshi-v2/internal/domain"
+	"kalshi-v2/internal/exchange"
+	"kalshi-v2/internal/memory"
+	"kalshi-v2/internal/pipeline"
+	"kalshi-v2/internal/research"
+	"kalshi-v2/internal/risk"
+	"kalshi-v2/internal/write"
+)
+
+// M4Options carries everything the M4 runtime needs to wire the 6 boundaries.
+type M4Options struct {
+	Bus           *audit.Bus
+	Client        *exchange.Client
+	Ledger        *risk.Ledger
+	Memory        *memory.Store
+	ResearchPl    *research.Plane
+	Pipeline      pipeline.Options
+	Edge          *calib.EdgePolicy // §8.1 forward-only edge policy (constructed by the caller)
+	Armed         bool
+	Simulate      bool
+	KillDirs      []string
+	OrderIDPrefix string
+	// DomainOf maps a market to its §16/§8.1 lane name (shared classifier).
+	DomainOf     func(m domain.Market) string
+	BatchMax     int           // §10.5 micro-batch max (default 8)
+	BatchWait    time.Duration // §10.5 flush window (default 1s)
+	MinMoveCents float64       // §10.5 change-gate skip threshold (default 2)
+}
+
+// M4Runtime is the wired write plane. All mutations flow through the single
+// gateway + ledger; the runtime is the driver the orchestrator calls.
+type M4Runtime struct {
+	bus  *audit.Bus
+	gw   *write.Gateway
+	led  *risk.Ledger
+	edge *calib.EdgePolicy
+	mem  *memory.Store
+	pl   *research.Plane
+
+	opts M4Options
+	gate *research.ChangeGate
+
+	mu            sync.Mutex
+	fills         map[string]*fillMemo              // ticker -> last ENTRY fill memo (forward-only §8.1)
+	calibPolicies map[string]domain.EdgeSlicePolicy // last-pushed calibration map (throttle)
+
+	batchMax  int
+	batchWait time.Duration
+	queue     chan research.BatchItem
+	done      chan struct{}
+	once      sync.Once
+}
+
+// fillMemo is the app-level fill record feeding §8.1 samples at settle time
+// (the ledger keeps bookkeeping; the memo carries the research model prob).
+type fillMemo struct {
+	domainName string
+	side       string
+	modelProb  float64
+	entry      float64
+	placedAt   time.Time
+	capital    float64
+}
+
+// WireM4 builds the gateway + runtime and starts the change-gated batcher.
+func WireM4(ctx context.Context, o M4Options) *M4Runtime {
+	if o.BatchMax <= 0 {
+		o.BatchMax = 8
+	}
+	if o.BatchWait <= 0 {
+		o.BatchWait = time.Second
+	}
+	if o.MinMoveCents <= 0 {
+		o.MinMoveCents = 2
+	}
+	if o.DomainOf == nil {
+		o.DomainOf = func(m domain.Market) string { return research.DefaultRegistry().Spec(m).Name }
+	}
+	gw := write.NewGateway(write.Options{
+		Bus: o.Bus, Ledger: o.Ledger, Client: o.Client, Pipeline: o.Pipeline,
+		Armed: o.Armed, Simulate: o.Simulate, KillDirs: o.KillDirs,
+		OrderIDPrefix: o.OrderIDPrefix,
+	})
+	if o.Edge == nil {
+		o.Edge = calib.NewEdgePolicy(5, 10)
+	}
+	rt := &M4Runtime{
+		bus: o.Bus, gw: gw, led: o.Ledger, edge: o.Edge, mem: o.Memory, pl: o.ResearchPl,
+		opts: o, gate: research.NewChangeGate(),
+		fills: map[string]*fillMemo{}, calibPolicies: map[string]domain.EdgeSlicePolicy{},
+		batchMax: o.BatchMax, batchWait: o.BatchWait,
+		queue: make(chan research.BatchItem, 256), done: make(chan struct{}),
+	}
+	go rt.batcher(ctx)
+	return rt
+}
+
+// Gateway exposes the single write boundary (§2) for direct dispatch.
+func (rt *M4Runtime) Gateway() *write.Gateway { return rt.gw }
+
+// Close stops the batcher (idempotent).
+func (rt *M4Runtime) Close() { rt.once.Do(func() { close(rt.done) }) }
+
+// EvaluateAndDispatch is boundary 1 (entry): run pipeline.Decide (Gates 1–10)
+// on the fresh (market, book, signal, plan) tuple, then send the approved
+// decision through the gateway. On a live/paper ENTRY the runtime records the
+// §15.8 hypothesis (boundary 5).
+func (rt *M4Runtime) EvaluateAndDispatch(ctx context.Context, m domain.Market, b domain.Book,
+	sig domain.Signal, plan domain.UnderwritePlan, corr string) (domain.Decision, write.Result, error) {
+	dd := pipeline.Decide(rt.opts.Pipeline, rt.state(), m, b, sig, plan)
+	if rt.bus != nil {
+		_ = rt.bus.Publish(domain.Event{V: 1, Type: domain.EvDecision, Agent: "m4",
+			Ticker: m.Ticker, CorrelationID: corr,
+			Payload: domain.DecisionPayload{Action: dd.Action, Side: dd.Side, Size: dd.Size,
+				MaxPrice: dd.MaxPrice, EdgeNet: dd.EdgeNet, GateFail: dd.GateFail,
+				Reason: dd.Reason, BookSeq: dd.BookSeq}})
+	}
+	if dd.GateFail != 0 {
+		return dd, write.Result{Blocked: true, BlockReason: "gate_" + itoa(int(dd.GateFail))}, nil
+	}
+	res, err := rt.gw.DispatchEntry(ctx, m, b, dd, sig, plan, corr)
+	if err == nil && !res.Blocked {
+		rt.recordHypothesis(m, sig, dd.MaxPrice, corr) // boundary 5 (entry)
+	}
+	return dd, res, err
+}
+
+// EvaluateExit is boundary 1 (exit): exclusively through
+// gateway.DispatchExit (which runs pipeline.DecideExit E1–E5).
+func (rt *M4Runtime) EvaluateExit(ctx context.Context, m domain.Market, pos domain.Position,
+	b domain.Book, req domain.ExitRequest, corr string) (write.Result, error) {
+	return rt.gw.DispatchExit(ctx, m, pos, b, req, corr)
+}
+
+// OnFill intakes a WS/fill-stream fill (boundaries 2, 4, 5): the ledger is the
+// single writer; the app memo feeds the §8.1 sample at settle time.
+func (rt *M4Runtime) OnFill(m domain.Market, price, size float64, corr, passFP string,
+	passTS time.Time, modelProb float64, side string) {
+	rt.gw.OnFill(m, price, size, corr, passFP)
+	if size <= 0 {
+		return // exits shrink the position; only ENTRY fills seed edge/hypotheses
+	}
+	rt.recordHypothesis(m, domain.Signal{ResearchPassID: passFP, ContextFingerprint: passFP,
+		PassTS: passTS, PYesCal: modelProb}, price, corr)
+	if rt.edge != nil && rt.opts.DomainOf != nil {
+		rt.mu.Lock()
+		rt.fills[m.Ticker] = &fillMemo{
+			domainName: rt.opts.DomainOf(m), side: side, modelProb: modelProb,
+			entry: price, placedAt: passTS, capital: price * size,
+		}
+		rt.mu.Unlock()
+	}
+}
+
+// OnSettle intakes a settle (boundaries 2, 3, 4, 5): the ledger dedups via
+// seen_settlements (I7); a NEW settle completes the §8.1 sample, pushes the
+// lane calibration, runs the graduation check, and resolves §15.8 hypotheses.
+func (rt *M4Runtime) OnSettle(m domain.Market, outcome float64, settleTS time.Time) bool {
+	if !rt.gw.OnSettle(m.Ticker, outcome, settleTS, rt.entryOf(m), rt.heldOf(m)) {
+		return false // replayed settle — seen_settlements dedup (I7)
+	}
+	// boundary 5: resolve the ticker's open hypotheses at the settle (the
+	// embedder auto-resolves EvSettle too — this is the explicit call).
+	if rt.mem != nil {
+		if open, err := rt.mem.OpenHypotheses(m.Ticker); err == nil {
+			for _, h := range open {
+				d := h.PredictedProb - outcome
+				_, _ = rt.mem.ResolveHypothesis(h.HypID, outcome, settleTS, "m4.settle", d*d <= 0.25)
+			}
+		}
+	}
+	rt.onSettledRegistration(m, outcome, settleTS)
+	return true
+}
+
+func (rt *M4Runtime) state() domain.RiskState {
+	if rt.led == nil {
+		return domain.RiskState{}
+	}
+	return rt.led.Snapshot()
+}
+
+func (rt *M4Runtime) entryOf(m domain.Market) float64 {
+	tr := rt.state().PerTicker[m.Ticker]
+	return tr.EntryAvg
+}
+
+func (rt *M4Runtime) heldOf(m domain.Market) float64 {
+	tr := rt.state().PerTicker[m.Ticker]
+	return tr.Held
+}
+
+// recordHypothesis is boundary 5 (entry): every research-driven entry fill
+// becomes an append-only hypothesis for the §15.8 loop.
+func (rt *M4Runtime) recordHypothesis(m domain.Market, sig domain.Signal, price float64, corr string) {
+	if rt.mem == nil || sig.ResearchPassID == "" {
+		return
+	}
+	name := ""
+	if rt.opts.DomainOf != nil {
+		name = rt.opts.DomainOf(m)
+	}
+	_, _ = rt.mem.RecordHypothesis(domain.Hypothesis{
+		Ticker: m.Ticker, Series: m.Series, Domain: name,
+		ClaimText:     "entry " + m.Ticker + " @ " + fmtPrice(price),
+		PredictedProb: sig.PYesCal, EntryPrice: price, CreatedAt: time.Now().UTC(),
+		ResearchPassID: sig.ResearchPassID, ContextFingerprint: sig.ContextFingerprint,
+		SourceTier: "engine",
+	})
+	_ = corr
+}
+
+// onSettledRegistration wires boundaries 2+3 on the ledger AFTER the settle
+// landed: complete the §8.1 sample, push the calibration map (throttled), and
+// run the graduation ladder.
+func (rt *M4Runtime) onSettledRegistration(m domain.Market, outcome float64, settleTS time.Time) {
+	if rt.edge == nil {
+		return
+	}
+	rt.mu.Lock()
+	memo := rt.fills[m.Ticker]
+	delete(rt.fills, m.Ticker)
+	rt.mu.Unlock()
+	if memo == nil {
+		return // no entry memo (pre-boot position) — §8.1 forward-only: skip
+	}
+	side := memo.side
+	if side == "" {
+		side = "yes"
+	}
+	rt.edge.Record(calib.Sample{
+		Domain: memo.domainName, Series: m.Series, Side: side,
+		EdgeBucket: floorBucket(memo.entry),
+		PlacedAt:   memo.placedAt, SettledAt: settleTS,
+		EntryPrice: memo.entry, ModelProb: memo.modelProb,
+		Outcome: outcome, Pnl: pnlOf(outcome, memo.entry, memo.capital),
+		Capital: memo.capital,
+	})
+	rt.pushCalibration(m)
+	rt.graduationCheck(m, side)
+}
+
+// pushCalibration pushes the current lane counts + edge policies into the
+// ledger (boundary 2), throttled: only when the map actually changed.
+func (rt *M4Runtime) pushCalibration(m domain.Market) {
+	if rt.led == nil {
+		return
+	}
+	policies := rt.edge.EdgePolicies()
+	calibN := map[string]int{}
+	seen := map[string]bool{}
+	for k := range policies {
+		p := policies[k]
+		if !seen[p.Domain] {
+			seen[p.Domain] = true
+			calibN[p.Domain] = rt.edge.LaneN(p.Domain)
+		}
+	}
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	if mapsEqual(rt.calibPolicies, policies) {
+		return
+	}
+	rt.calibPolicies = policies
+	rt.led.SetLaneCalibration(calibN, policies)
+}
+
+// graduationCheck is boundary 3: n >= 10 + Brier skill -> the paper->probation
+// -> live ladder advances for the lane (Ledger.Graduate audits the transition).
+func (rt *M4Runtime) graduationCheck(m domain.Market, side string) {
+	if rt.led == nil || rt.opts.DomainOf == nil {
+		return
+	}
+	domainName := rt.opts.DomainOf(m)
+	n := rt.edge.LaneN(domainName)
+	if n < 10 {
+		return
+	}
+	v := rt.edge.Verdict(domainName, m.Series, side, floorBucket(rt.entryOf(m)))
+	tier := rt.led.LaneTier(domainName)
+	_ = rt.led.Graduate(domainName, tier, n, v.BrierDelta <= 0)
+}
+
+// QueueMarkets feeds the change-gated §10.5 batcher (boundary 6): markets the
+// change gate passed (fingerprint changed / mid moved >= min-move) are queued;
+// the batcher flushes every BatchWait with up to BatchMax items, sharing the
+// Researcher once per event_ticker via research.Pipeline.BatchRead.
+func (rt *M4Runtime) QueueMarkets(items []research.BatchItem) {
+	if rt.pl == nil || rt.pl.P == nil {
+		return
+	}
+	for _, it := range items {
+		fp := researchFingerprint(it)
+		bid, ask := 0.0, it.Book.YesAsk
+		if it.Book.YesBid != nil {
+			bid = *it.Book.YesBid
+		}
+		if !rt.gate.Changed(it.Market.Ticker, fp, bid, ask, rt.opts.MinMoveCents) {
+			continue // unchanged pass — skip (I7 token economy)
+		}
+		select {
+		case rt.queue <- it:
+		default: // queue full: drop (the gate keeps the last state)
+		}
+	}
+}
+
+func (rt *M4Runtime) batcher(ctx context.Context) {
+	tk := time.NewTicker(rt.batchWait)
+	defer tk.Stop()
+	var pending []research.BatchItem
+	flush := func() {
+		if len(pending) == 0 || rt.pl == nil || rt.pl.P == nil {
+			return
+		}
+		if len(pending) > rt.batchMax {
+			pending = pending[:rt.batchMax]
+		}
+		rt.pl.P.BatchRead(ctx, pending)
+		pending = nil
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			flush()
+			return
+		case <-rt.done:
+			flush()
+			return
+		case it := <-rt.queue:
+			pending = append(pending, it)
+			if len(pending) >= rt.batchMax {
+				flush()
+			}
+		case <-tk.C:
+			flush() // flush window elapses (§10.5)
+		}
+	}
+}
+
+// researchFingerprint produces a stable change-gate key for a queued market.
+func researchFingerprint(it research.BatchItem) string {
+	fp := it.Corr
+	if fp == "" {
+		fp = it.Market.Ticker
+	}
+	return fp
+}
+
+func floorBucket(p float64) float64 {
+	if p < 0 {
+		p = 0
+	}
+	if p > 1 {
+		p = 1
+	}
+	return math.Floor(p*10) / 10
+}
+
+func pnlOf(outcome, entry, capital float64) float64 {
+	if outcome >= 0.5 {
+		return capital * (1 - entry) / entry // win: (1-p)/p per $1 at risk
+	}
+	return -capital
+}
+
+func mapsEqual(a, b map[string]domain.EdgeSlicePolicy) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		o, ok := b[k]
+		if !ok || v != o {
+			return false
+		}
+	}
+	return true
+}
+
+func itoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var b [8]byte
+	i := len(b)
+	for n > 0 {
+		i--
+		b[i] = byte('0' + n%10)
+		n /= 10
+	}
+	return string(b[i:])
+}
+
+func fmtPrice(p float64) string {
+	return strconv.FormatFloat(p, 'f', 2, 64)
+}

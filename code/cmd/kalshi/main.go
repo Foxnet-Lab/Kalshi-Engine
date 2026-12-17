@@ -24,6 +24,7 @@ import (
 
 	"kalshi-v2/internal/app"
 	"kalshi-v2/internal/audit"
+	"kalshi-v2/internal/calib"
 	"kalshi-v2/internal/config"
 	"kalshi-v2/internal/copilot"
 	"kalshi-v2/internal/domain"
@@ -483,6 +484,42 @@ func main() {
 			})
 			bd.walk(runCtx) // immediate first board
 		}
+		// M4 write plane: wire the 6 M3 single-writer boundaries into ONE
+		// ExecutionGateway + the risk ledger (BUILDER-A-SPEC §3). Requires a
+		// writable ledger; without one the plane stays offline (read-only).
+		var m4 *app.M4Runtime
+		if ledger != nil {
+			m4 = app.WireM4(runCtx, app.M4Options{
+				Bus:           bus,
+				Client:        cl,
+				Ledger:        ledger,
+				Memory:        memStore,
+				ResearchPl:    researchPl,
+				Pipeline:      pipOpts,
+				Edge:          calib.NewEdgePolicy(5, 10),
+				Armed:         risk.Armed(os.Getenv("KALSHI_LIVE") == "true", cfg.ExecutionLive, *dryRun, *allowReal),
+				Simulate:      !risk.Armed(os.Getenv("KALSHI_LIVE") == "true", cfg.ExecutionLive, *dryRun, *allowReal),
+				KillDirs:      []string{cwdForKillSwitch()},
+				OrderIDPrefix: "kalshi",
+				DomainOf: func(m domain.Market) string {
+					if bd != nil {
+						if mk, ok := bd.LookupMarket(m.Ticker); ok {
+							return research.DefaultRegistry().Spec(mk).Name
+						}
+					}
+					return ""
+				},
+				BatchMax: *llmBatchMax, BatchWait: time.Duration(*llmBatchWaitMS) * time.Millisecond,
+				MinMoveCents: *researchMinMove,
+			})
+			armed := risk.Armed(os.Getenv("KALSHI_LIVE") == "true", cfg.ExecutionLive, *dryRun, *allowReal)
+			mode := "paper-sim"
+			if armed {
+				mode = "LIVE"
+			}
+			fmt.Printf("  m4: write plane online (%s) — Decide/DecideExit -> gateway, §8.1/§15.8/graduation wired\n", mode)
+			_ = m4 // batcher lifecycle is runCtx-bound; Close() at shutdown if needed
+		}
 		if derr != nil && *wsURL == "" {
 			fmt.Printf("  m1: WARN cannot derive WS host: %v (set --ws-url)\n", derr)
 		} else {
@@ -900,6 +937,13 @@ func buildWebProviders() map[string]research.WebProvider {
 }
 
 // newCorrID is a fresh per-pass correlation id (M2-AUD-03 — never static).
+// cwdForKillSwitch returns the process working directory as the KILL_SWITCH
+// search root (repo root / cwd — §18.5.1).
+func cwdForKillSwitch() string {
+	d, _ := os.Getwd()
+	return d
+}
+
 func newCorrID() string {
 	b := make([]byte, 3)
 	_, _ = rand.Read(b)

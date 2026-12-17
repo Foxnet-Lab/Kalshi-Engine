@@ -1,0 +1,8 @@
+{
+  "order_group_name": "kxa-cap-15s",
+  "order_group_type": "rolling",
+  "order_group_status": "active",
+  "max_contracts": 15,
+  "window_seconds": 15,
+  "exchange_index": 3
+}

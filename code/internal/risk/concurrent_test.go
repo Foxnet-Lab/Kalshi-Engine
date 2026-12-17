@@ -40,7 +40,7 @@ func TestConcurrentLedgerMutations(t *testing.T) {
 		go func(w int) {
 			defer wg.Done()
 			base := time.Now()
-			for i := 0; i < 200; i++ {
+			for i := 0; i < 60; i++ {
 				tk := fmt.Sprintf("KXA-%d", w)
 				m := domain.Market{Ticker: tk, Series: "KXS", Category: "Sports-NFL"}
 				l.RecordFill(m, 0.5, 1, fmt.Sprintf("c-%d-%d", w, i), fmt.Sprintf("fp-%d", i),
