@@ -30,8 +30,10 @@ import (
 	"kalshi-v2/internal/embed"
 	"kalshi-v2/internal/exchange"
 	"kalshi-v2/internal/memory"
+	"kalshi-v2/internal/pipeline"
 	"kalshi-v2/internal/read"
 	"kalshi-v2/internal/research"
+	"kalshi-v2/internal/risk"
 )
 
 func main() {
@@ -67,6 +69,34 @@ func main() {
 		allowDirectives = flag.Bool("allow-copilot-directives", false, "permit two-phase operator directives (§17.5)")
 		proposeTTL      = flag.Duration("copilot-propose-ttl", 5*time.Minute, "directive proposal TTL, lazily evaluated on affirm (§17.5)")
 		backfillHist    = flag.Bool("backfill-historical", false, "cold-start backfill: seed vector_records from /historical/* when the memory store has 0 vectors (M2BC-AUD-06)")
+		// ---- M3-SPEC §1.2 / §18.3 risk + pipeline flags ----
+		capOverride     = flag.Bool("cap-override", false, "explicitly raise an invariant cap above its floor (requires --ack-risk)")
+		ackRisk         = flag.Bool("ack-risk", false, "acknowledge the invariant-cap floor waiver (with --cap-override)")
+		ackExitLoss     = flag.Bool("ack-exit-loss", false, "permit discretionary exits beyond --exit-max-loss")
+		readOnlyStores  = flag.Bool("read-only-stores", false, "calibration/risk stores mounted read-only (no ledger writes)")
+		maxDailyExp     = flag.Float64("max-daily-exposure", 5.00, "daily exposure cap $ (Gate 6)")
+		maxDailyLoss    = flag.Float64("max-daily-loss", 3.00, "daily gross-loss cap $ (realized-loss-only stop)")
+		mktCapC         = flag.Float64("market-cap-contracts", 3, "per-market contract cap (Gate 6, floor 3)")
+		mktCapD         = flag.Float64("market-cap-dollars", 3.00, "per-market $ cap")
+		seriesCapD      = flag.Float64("series-cap-dollars", 3.00, "per-series $ cap")
+		equityFrac      = flag.Float64("equity-fraction-cap", 0.15, "Kelly bankroll fraction cap (Gate 8)")
+		maxResting      = flag.Int("max-resting-orders", 10, "max resting orders (Gate 6)")
+		exitMaxLoss     = flag.Float64("exit-max-loss", 1.00, "discretionary exit loss floor $ (E3)")
+		exitCrossMax    = flag.Int("exit-cross-max-spread", 3, "max cross spread x from mid (E2)")
+		riskFile        = flag.String("risk-file", defaultHome()+"/.kalshi/data/risk_state.json", "durable risk ledger path (single-writer atomic, schema v2)")
+		minEdgeCents    = flag.Float64("min-edge-cents", 2, "minimum net edge after fees (Gate 5)")
+		minCalibN       = flag.Int("min-calibration-n", 20, "lane calibration sample floor (Gate 3)")
+		eceFreeze       = flag.Float64("ece-freeze", 0.15, "ECE freeze threshold (Gate 3 calibration)")
+		brierFreeze     = flag.Float64("brier-freeze", 0.25, "Brier freeze threshold (Gate 3 calibration)")
+		antiMart        = flag.Float64("anti-martingale-cents", 5, "adverse-move re-entry block (Gate 7 / I6)")
+		reentryAge      = flag.Duration("reentry-min-age", 10*time.Minute, "minimum time since last fill for re-entry (Gate 7)")
+		exitStrategy    = flag.String("exit-strategy", "sweep", "exit strategy: sweep|tp-only (reject hold)")
+		posRefresh      = flag.Duration("position-refresh", 5*time.Second, "position refresh cadence")
+		bookConflateMS  = flag.Int("book-conflate-ms", 150, "book conflation ms")
+		bookStaleMS     = flag.Int("book-stale-ms", 5000, "book staleness ms (Gate 4)")
+		researchMinMove = flag.Float64("research-min-move-cents", 2, "skip LLM passes when fingerprint unchanged and mid moved < this (Gate/§10.5)")
+		llmBatchMax     = flag.Int("llm-batch-max", 8, "LLM micro-batch max changed markets (§10.5)")
+		llmBatchWaitMS  = flag.Int("llm-batch-wait-ms", 1000, "LLM micro-batch flush window ms (500ms-2s, §10.5)")
 	)
 	flag.Parse()
 
@@ -325,6 +355,14 @@ func main() {
 	}
 
 	fmt.Println("M0 OK: types + audit bus + signed client boot-validate against the API.")
+	fmt.Printf("  books: conflate=%dms stale=%dms · position-refresh=%s · exit-strategy=%s\n",
+		*bookConflateMS, *bookStaleMS, *posRefresh, *exitStrategy)
+
+	// §18.3: --exit-strategy rejects "hold" (exits are mandatory by default).
+	if *exitStrategy == "hold" {
+		fmt.Fprintln(os.Stderr, "boot fail: --exit-strategy must be sweep|tp-only (hold is never a valid exit strategy)")
+		os.Exit(1)
+	}
 
 	// Cold-start historical backfill (§1, M2BC-AUD-06): explicit --backfill-
 	// historical only seeds when the memory store has ZERO vectors (never
@@ -351,6 +389,55 @@ func main() {
 		}
 		runCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
+		// M3-SPEC §3: durable risk ledger (single-writer atomic risk_state.json,
+		// schema v2) + boot reconcile + §18.5.1 arming + KILL_SWITCH.
+		pipOpts := pipeline.DefaultOptions()
+		pipOpts.MinEdgeCents = *minEdgeCents
+		pipOpts.MinCalibrationN = *minCalibN
+		pipOpts.ECEFreeze = *eceFreeze
+		pipOpts.BrierFreeze = *brierFreeze
+		pipOpts.AntiMartingaleCents = *antiMart
+		pipOpts.ReentryMinAge = *reentryAge
+		pipOpts.BookStale = time.Duration(*bookStaleMS) * time.Millisecond
+		pipOpts.MarketCapContracts = *mktCapC
+		pipOpts.MarketCapDollars = *mktCapD
+		pipOpts.SeriesCapDollars = *seriesCapD
+		pipOpts.EquityFractionCap = *equityFrac
+		pipOpts.MaxDailyExposure = *maxDailyExp
+		pipOpts.MaxDailyLoss = *maxDailyLoss
+		pipOpts.MaxRestingOrders = *maxResting
+		pipOpts.UWHourlyBudget = cfg.UWHourlyBudget
+		pipOpts.CapOverride = *capOverride
+		pipOpts.AckRisk = *ackRisk
+		pipOpts.AckExitLoss = *ackExitLoss
+		pipOpts.ExitMaxLoss = *exitMaxLoss
+		pipOpts.ExitCrossMaxSpread = *exitCrossMax
+
+		var ledger *risk.Ledger
+		if !*readOnlyStores {
+			cwd, _ := os.Getwd()
+			var lerr error
+			ledger, lerr = risk.Open(*riskFile, bus, risk.Options{
+				MaxDailyExposure: *maxDailyExp, MaxDailyLoss: *maxDailyLoss,
+				MarketCapDollars: *mktCapD, SeriesCapDollars: *seriesCapD,
+				EquityFractionCap: *equityFrac, MaxRestingOrders: *maxResting,
+				UWHourlyBudget: cfg.UWHourlyBudget, MarketCapContracts: *mktCapC,
+			}, cwd)
+			if lerr != nil {
+				fmt.Fprintf(os.Stderr, "  risk: %v\n", lerr)
+			} else {
+				ledger.Reconcile(runCtx, cl) // P0 reconcile; failure -> RiskLocked (I1)
+				go ledger.Run(runCtx)        // daily rollover + KILL_SWITCH + 5s flush
+				live := risk.Armed(os.Getenv("KALSHI_LIVE") == "true", cfg.ExecutionLive, *dryRun, *allowReal)
+				fmt.Printf("  risk: ledger %s (schema v2, locked=%v, live-armed=%v)\n",
+					*riskFile, ledger.RiskLocked(), live)
+				if !live && !*dryRun {
+					fmt.Println("  risk: WARN not live-armed (KALSHI_LIVE / execution.live / dry-run) — dry-run interception at the ExecutionGateway (§18.5.1)")
+				}
+			}
+		} else {
+			fmt.Println("  risk: read-only stores — ledger writes disabled")
+		}
 		// M2 board: /events?status=open walk (REAL close_time/status/rules) +
 		// live-data target resolver (M2-AUD-01/02). Built BEFORE StartM1 so the
 		// P3 levers can own the research plane cadence.
@@ -376,11 +463,15 @@ func main() {
 				})
 			}
 			researchPl = research.NewPlane(research.PlaneOptions{
-				Bus:        bus,
-				Conf:       cfg,
-				HTTPClient: cl,
-				BudgetFile: "",
-				Mem:        memProv,
+				Bus:          bus,
+				Conf:         cfg,
+				HTTPClient:   cl,
+				BudgetFile:   "",
+				Mem:          memProv,
+				MinMoveCents: *researchMinMove,
+				BatchMax:     *llmBatchMax,
+				BatchWaitMS:  *llmBatchWaitMS,
+				WebStore:     memStore,
 			})
 			// Live /live_data/* target resolution (feeds skip when no active
 			// target — never literal "{...}" paths). config.feeds overrides were

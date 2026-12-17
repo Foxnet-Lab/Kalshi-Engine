@@ -121,6 +121,14 @@ func (s *Store) init() error {
 			return fmt.Errorf("memory trigger: %w", err)
 		}
 	}
+	if _, err := s.db.Exec(hypoSchema); err != nil {
+		return fmt.Errorf("memory §15.8 schema: %w", err)
+	}
+	for _, trg := range hypoTTriggers {
+		if _, err := s.db.Exec(trg); err != nil {
+			return fmt.Errorf("memory §15.8 trigger: %w", err)
+		}
+	}
 	return nil
 }
 

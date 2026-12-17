@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"time"
 
+	"kalshi-v2/internal/domain"
 	"kalshi-v2/internal/memory"
 	"kalshi-v2/internal/research"
 )
@@ -75,6 +76,15 @@ func (a *memAdapter) AnalogQuery(ctx context.Context, domain string, features []
 		})
 	}
 	return av, nil
+}
+
+// ReflectionsFor returns at most 3 prior §15.8 reflections for a
+// series/domain strictly where resolved_at <= now && tied_out == true (I9).
+func (a *memAdapter) ReflectionsFor(ctx context.Context, series, domain string, now time.Time) []domain.Reflection {
+	if a.store == nil {
+		return nil
+	}
+	return a.store.ReflectionsFor(ctx, series, domain, now, 3)
 }
 
 func factTextOf(f memory.Fact) string {

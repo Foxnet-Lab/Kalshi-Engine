@@ -308,6 +308,10 @@ func (f *fakeMemProvider) AnalogQuery(_ context.Context, _ string, _ []float32, 
 	return AnalogView{BaseRate: f.baseRate, Hits: f.hits}, nil
 }
 
+func (f *fakeMemProvider) ReflectionsFor(_ context.Context, _, _ string, _ time.Time) []domain.Reflection {
+	return nil
+}
+
 // §18.7: primary fails -> llm.error -> ladder succeeds (failover), and the
 // breaker trips after FailureN failures then half-opens for a probe.
 func TestLadderFailoverAndCircuitBreaker(t *testing.T) {

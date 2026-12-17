@@ -86,6 +86,7 @@ func (e *Embedder) OnEvent(ev domain.Event) {
 	case domain.EvSettle:
 		e.persistVerbatim(ev, "settle")
 		e.labelSettle(ev)
+		e.resolveHypotheses(ev) // §15.8: auto-resolve open hypotheses for the ticker
 	case domain.EvMemoryLabel:
 		// Tie-out hook (§15.6): external labels (NOT exchange-settle) are
 		// PERSISTED as kind "memory.label" so a populated-db RebuildIndex can
@@ -194,6 +195,31 @@ func outcomeToFloat(o string) float64 {
 		return 0.5
 	}
 	return f
+}
+
+// resolveHypotheses auto-resolves every OPEN §15.8 hypothesis for the settled
+// ticker: outcome from the settle (0|1), appending a hypothesis_resolutions
+// row + a terse reflection, emitted as EvReflection (bus, unless quiet).
+func (e *Embedder) resolveHypotheses(ev domain.Event) {
+	p, ok := ev.Payload.(domain.SettlePayload)
+	if !ok {
+		return
+	}
+	hs, err := e.store.OpenHypotheses(ev.Ticker)
+	if err != nil || len(hs) == 0 {
+		return
+	}
+	outcome := outcomeToFloat(p.Outcome)
+	for _, h := range hs {
+		refl, rerr := e.store.ResolveHypothesis(h.HypID, outcome, ev.TS, "exchange settle", true)
+		if rerr != nil || (e.bus == nil || e.quiet) {
+			continue
+		}
+		_ = refl
+		_ = e.bus.Publish(domain.Event{V: 1, Type: domain.EvReflection, Agent: "embedder",
+			Ticker: ev.Ticker, CorrelationID: h.ResearchPassID,
+			Payload: domain.ReflectionPayload{Reflection: refl}})
+	}
 }
 
 // RebuildIndex re-derives vector_records from the append-only market_records

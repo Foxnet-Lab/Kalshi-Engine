@@ -16,6 +16,7 @@ import (
 	"kalshi-v2/internal/config"
 	"kalshi-v2/internal/domain"
 	"kalshi-v2/internal/exchange"
+	"kalshi-v2/internal/memory"
 )
 
 // Plane is the wired research runtime handle (telemetry + tests).
@@ -30,6 +31,7 @@ type Plane struct {
 	workers     chan struct{}
 	cadence     atomic.Int64 // research cadence nanos (0 = parked/P3 paused)
 	publishOnly atomic.Bool  // P3 publish-only: research passes skipped (§18.7)
+	changeGate  *ChangeGate  // §10.5 change-gating (mid-move threshold)
 }
 
 // PlaneOptions wires the plane. Fetcher nil + no HTTPClient => feeds are
@@ -49,6 +51,12 @@ type PlaneOptions struct {
 	StaticCap    float64
 	Mem          MemoryProvider // nil-safe memory plane (M2BC-SPEC §3)
 	Workers      int
+	Web          map[string]WebProvider // §10.4 web.linkup/exa/tinyfish adapters (nil = disabled)
+	WebStore     *memory.Store          // web-search TTL cache
+	WebTTL       time.Duration          // cache_ttl_s (default 300s)
+	MinMoveCents float64                // §10.5 change-gate skip threshold (default 2)
+	BatchMax     int                    // §10.5 LLM micro-batch max (default 8)
+	BatchWaitMS  int                    // §10.5 flush window ms (default 1000)
 }
 
 // NewPlane assembles the research runtime.
@@ -63,6 +71,10 @@ func NewPlane(o PlaneOptions) *Plane {
 	fetcher := o.Fetcher
 	if fetcher == nil && o.HTTPClient != nil {
 		fetcher = NewKalshiFeedClient(o.HTTPClient, nil)
+	}
+	if len(o.Web) > 0 {
+		kc, _ := fetcher.(KalshiFetcher)
+		fetcher = NewRoutingFetcher(kc, o.Web, o.WebStore, o.WebTTL)
 	}
 	feeds := NewFeedRegistry(bus, fetcher, specs)
 	feeds.ApplyConfig(o.Conf.Feeds) // config.json feeds.* overrides apply (M2-AUD-04)
@@ -90,7 +102,8 @@ func NewPlane(o PlaneOptions) *Plane {
 	pipe.WithRegistry(reg)
 	pl := &Plane{
 		Bus: bus, Registry: reg, Feeds: feeds, Router: router, UW: uw, P: pipe,
-		workers: make(chan struct{}, workers),
+		workers:    make(chan struct{}, workers),
+		changeGate: NewChangeGate(),
 	}
 	pl.cadence.Store(int64(30 * time.Second))
 	return pl

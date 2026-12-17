@@ -612,3 +612,34 @@ func (s *Store) copilotActions(kind, session string, limit int) ([]CopilotAction
 	}
 	return out, rows.Err()
 }
+
+// --- §10.4 (entity, topic) web-search TTL cache (I9 replay snapshots) ---
+
+const webCacheSchema = `
+CREATE TABLE IF NOT EXISTS web_search_cache(
+  cache_key TEXT PRIMARY KEY, resp TEXT NOT NULL, fetched_at TEXT NOT NULL);
+`
+
+// WebSearchCached returns the cached response for a (entity, topic) key when
+// it is newer than the TTL (sibling tickers share one fetch — §10.4).
+func (s *Store) WebSearchCached(key string, ttl time.Duration) (string, bool) {
+	_, _ = s.db.Exec(webCacheSchema)
+	var resp, fetched string
+	err := s.db.QueryRow(`SELECT resp, fetched_at FROM web_search_cache WHERE cache_key=?`, key).Scan(&resp, &fetched)
+	if err != nil {
+		return "", false
+	}
+	at := parseTS(fetched)
+	if ttl > 0 && time.Since(at) > ttl {
+		return "", false
+	}
+	return resp, true
+}
+
+// PutWebSearch stores a fetched web-search response snapshot.
+func (s *Store) PutWebSearch(key, resp string) error {
+	_, _ = s.db.Exec(webCacheSchema)
+	return s.exec(`INSERT INTO web_search_cache(cache_key, resp, fetched_at) VALUES(?,?,?)
+		ON CONFLICT(cache_key) DO UPDATE SET resp=excluded.resp, fetched_at=excluded.fetched_at`,
+		key, resp, fmtTS(time.Now().UTC()))
+}

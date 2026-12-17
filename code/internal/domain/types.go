@@ -195,6 +195,7 @@ type ExitDecision struct {
 type EdgeSlicePolicy struct {
 	Domain             string
 	Series             string
+	Side               string
 	EdgeBucket         float64
 	N                  int
 	CapitalWeightedROI float64
@@ -425,11 +426,13 @@ type BookRecordPayload struct {
 }
 
 type FeedObservationPayload struct {
-	FeedID string  `json:"feed_id"`
-	Key    string  `json:"key"`
-	Value  float64 `json:"value"`
-	Text   string  `json:"text,omitempty"`
-	Source string  `json:"source"`
+	FeedID string    `json:"feed_id"`
+	Key    string    `json:"key"`
+	Value  float64   `json:"value"`
+	Text   string    `json:"text,omitempty"`
+	Source string    `json:"source"`
+	Tier   string    `json:"tier,omitempty"` // web feeds: "news" unless official-allowlisted (§10.4)
+	At     time.Time `json:"at,omitempty"`   // fetched timestamp (I9 replay)
 }
 
 // BannerPayload is an operator-facing banner (UNDERWRITER_UNAVAILABLE,

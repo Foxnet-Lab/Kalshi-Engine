@@ -27,12 +27,14 @@ import (
 )
 
 // FeedSpec is one registered feed source. Kind selects the wire envelope
-// decoder (§ openapi.yaml, M2-AUD-01).
+// decoder (§ openapi.yaml, M2-AUD-01); web.* kinds carry their query template.
 type FeedSpec struct {
-	ID        string
-	Kind      string
-	IntervalS int
-	Path      string // canonical REST path (placeholder tokens resolved by the client)
+	ID            string
+	Kind          string
+	IntervalS     int
+	Path          string // canonical REST path (placeholder tokens resolved by the client)
+	QueryTemplate string // web-search query template (§10.4)
+	MaxResults    int    // web-search result cap (default 5)
 }
 
 // DefaultFeedSpecs are the canonical feeds (openapi.yaml live_data section +
@@ -422,6 +424,12 @@ func (r *FeedRegistry) MergedSpecs(cfgFeeds map[string]config.FeedCfg) []FeedSpe
 			}
 			if c.IntervalS > 0 {
 				s.IntervalS = c.IntervalS
+			}
+			if c.QueryTemplate != "" {
+				s.QueryTemplate = c.QueryTemplate
+			}
+			if c.MaxResults > 0 {
+				s.MaxResults = c.MaxResults
 			}
 		}
 		out = append(out, s)

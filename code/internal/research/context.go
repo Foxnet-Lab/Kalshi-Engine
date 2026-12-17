@@ -121,6 +121,9 @@ type MemoryProvider interface {
 	ContextBundle(ctx context.Context, ticker string, now time.Time) []*FactView
 	// AnalogQuery returns up to 5 settled analogs + base rate at `now`.
 	AnalogQuery(ctx context.Context, domain string, features []float32, now time.Time) (AnalogView, error)
+	// ReflectionsFor returns at most 3 prior §15.8 reflections for a
+	// series/domain strictly where resolved_at <= asOf && tied_out == true.
+	ReflectionsFor(ctx context.Context, series, domain string, asOf time.Time) []domain.Reflection
 }
 
 // FactView is the research-side view of a stored fact. Announced marks a
@@ -176,6 +179,7 @@ type Context struct {
 	Facts       []*FactView
 	Analogs     []AnalogHitView
 	AnalogBase  float64
+	Reflections []domain.Reflection
 	Parts       []string
 	Fingerprint string
 	Prompt      string
@@ -242,6 +246,15 @@ func buildContext(market domain.Market, book domain.Book, dom DomainSpec, feeds 
 			}
 			parts = append(parts, fmt.Sprintf("analog_base:%.2f", res.BaseRate))
 		}
+		// §15.8: at most 3 prior reflections for the same series/domain,
+		// strictly resolved_at <= now && tied_out (I9) — rendered in BOTH the
+		// fingerprint and the prompt (M2BC parity rule).
+		if refls := mem.ReflectionsFor(ctx, market.Series, dom.Name, now); len(refls) > 0 {
+			c.Reflections = append(c.Reflections, refls...)
+			for _, r := range c.Reflections {
+				parts = append(parts, "refl:"+r.Series+":"+strings.TrimSpace(r.LessonText))
+			}
+		}
 	}
 
 	c.Parts = parts
@@ -285,6 +298,9 @@ func renderPrompt(c Context) string {
 	}
 	if len(c.Analogs) > 0 {
 		fmt.Fprintf(&b, "analog_base_rate %.2f\n", c.AnalogBase)
+	}
+	for _, r := range c.Reflections {
+		fmt.Fprintf(&b, "reflection %s %s (brier=%.3f)\n", r.Series, strings.TrimSpace(r.LessonText), r.BrierDelta)
 	}
 	return b.String()
 }

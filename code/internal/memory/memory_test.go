@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"kalshi-v2/internal/audit"
+	"kalshi-v2/internal/domain"
 )
 
 func openTestStore(t *testing.T) *Store {
@@ -428,4 +429,74 @@ func findFact(facts []Fact, text string) *Fact {
 		}
 	}
 	return nil
+}
+
+// M3-SPEC §7.4: §15.8 hypotheses/reflections — append-only triggers, auto
+// fill->settle resolution, <= 3 point-in-time reflection injection.
+func TestHypothesisReflectionLoop(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+
+	// append-only: DELETE rejected (seed a row first so the trigger fires).
+	seed, _ := s.RecordHypothesis(domain.Hypothesis{Ticker: "SEED", Series: "S", Domain: "d",
+		PredictedProb: 0.5, EntryPrice: 0.5, CreatedAt: now})
+	if _, err := s.db.Exec("DELETE FROM hypotheses"); err == nil || !strings.Contains(err.Error(), "append-only") {
+		t.Fatalf("hypotheses DELETE not rejected: %v", err)
+	}
+	_ = seed
+
+	h1, _ := s.RecordHypothesis(domain.Hypothesis{
+		Ticker: "KXA", Series: "KXS", Domain: "sports.nfl", ClaimText: "KXA up",
+		PredictedProb: 0.7, EntryPrice: 0.55, CreatedAt: now,
+		ResearchPassID: "p-1", ContextFingerprint: "fp-1", SourceTier: "engine",
+	})
+	h2, _ := s.RecordHypothesis(domain.Hypothesis{
+		Ticker: "KXA", Series: "KXS", Domain: "sports.nfl", ClaimText: "KXA up again",
+		PredictedProb: 0.9, EntryPrice: 0.6, CreatedAt: now.Add(time.Hour),
+		ResearchPassID: "p-2", ContextFingerprint: "fp-2", SourceTier: "operator",
+	})
+
+	// Resolve one at settle (outcome 1): brier = (0.7-1)^2 = 0.09.
+	settle := now.Add(24 * time.Hour)
+	refl, err := s.ResolveHypothesis(h1, 1, settle, "exchange settle", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if refl.HypID != h1 || refl.BrierDelta < 0.089 || refl.BrierDelta > 0.091 {
+		t.Fatalf("reflection brier = %v, want 0.09", refl.BrierDelta)
+	}
+	if refl.LessonText == "" {
+		t.Fatal("reflection lesson empty")
+	}
+	// Double resolution rejected.
+	if _, err := s.ResolveHypothesis(h1, 1, settle.Add(2*time.Hour), "exchange settle", true); err == nil {
+		t.Fatal("double resolution accepted")
+	}
+	// Now resolution + reflection rows exist — DELETE is trigger-rejected.
+	if _, err := s.db.Exec(`DELETE FROM hypothesis_resolutions`); err == nil || !strings.Contains(err.Error(), "append-only") {
+		t.Fatalf("hypothesis_resolutions DELETE not rejected: %v", err)
+	}
+	if _, err := s.db.Exec("DELETE FROM reflections"); err == nil || !strings.Contains(err.Error(), "append-only") {
+		t.Fatalf("reflections DELETE not rejected: %v", err)
+	}
+
+	// Injection: <= 3 reflections where resolved_at <= asOf && tied_out=true.
+	openH, _ := s.OpenHypotheses("KXA")
+	if len(openH) != 1 || openH[0].HypID != h2 {
+		t.Fatalf("open hypotheses = %+v, want only h2", openH)
+	}
+	refs := s.ReflectionsFor(ctx, "KXS", "sports.nfl", now.Add(30*time.Hour), 3)
+	if len(refs) != 1 || refs[0].HypID != h1 {
+		t.Fatalf("reflections injection = %+v", refs)
+	}
+	// before the settle: nothing (I9 no-lookahead).
+	if pre := s.ReflectionsFor(ctx, "KXS", "sports.nfl", now.Add(2*time.Hour), 3); len(pre) != 0 {
+		t.Fatalf("lookahead reflection served")
+	}
+	// set tied_out=false: excluded from injection.
+	_ = s.exec(`UPDATE reflections SET tied_out=0 WHERE refl_id=?`, refl.ReflID)
+	if post := s.ReflectionsFor(ctx, "KXS", "sports.nfl", now.Add(30*time.Hour), 3); len(post) != 0 {
+		t.Fatalf("tied_out=false reflection injected")
+	}
 }
