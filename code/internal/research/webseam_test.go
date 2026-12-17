@@ -219,3 +219,143 @@ func errorsNew(s string) error { return contextError{s} }
 type contextError struct{ msg string }
 
 func (e contextError) Error() string { return e.msg }
+
+func TestIsOfficialStrictHost(t *testing.T) {
+	official := lowerSet([]string{"nfl.com", "nba.com"})
+	// True: exact host, real subdomain, port stripped.
+	truthy := []string{"https://nfl.com/a", "https://www.nfl.com/", "https://nfl.com:8443/x", "http://nba.com"}
+	for _, u := range truthy {
+		if !isOfficial(u, official) {
+			t.Fatalf("isOfficial(%q) = false, want true", u)
+		}
+	}
+	// False: every spoof (M3H1-AUD-04) — substring must never match.
+	spoofs := []string{
+		"https://evil.example/?ref=nfl.com",
+		"https://nfl.com.evil.io/a",
+		"https://notnfl.com/x",
+		"https://my-nfl.com/",
+		"not a url",
+	}
+	for _, u := range spoofs {
+		if isOfficial(u, official) {
+			t.Fatalf("isOfficial(%q) = true, want false (spoof)", u)
+		}
+	}
+}
+
+func TestLinkupAdapterParity(t *testing.T) {
+	var gotAuth, gotBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		if r.Method != http.MethodPost {
+			t.Fatalf("linkup method = %s, want POST", r.Method)
+		}
+		b := make([]byte, 4096)
+		n, _ := r.Body.Read(b)
+		gotBody = string(b[:n])
+		// Linkup's actual searchResults envelope.
+		_, _ = w.Write([]byte(`{"id":"lk-1","answers":[{"type":"searchResults","query":"saints injury","results":[
+			{"name":"Saints injury report","url":"https://www.nfl.com/news/inj","content":"Kamara is questionable for Sunday","publishedDate":"2026-12-15","sourceType":"web"},
+			{"name":"Depth chart","url":"https://www.espn.com/nfl/team/depth","content":"RB1 listed as Doubtful","publishedDate":"2026-12-15","sourceType":"web"}
+		]}]}`))
+	}))
+	t.Cleanup(srv.Close)
+	adapter := NewLinkupAdapter("key-123", srv.URL, []string{"nfl.com"}, 5)
+	obs, err := adapter.Fetch(context.Background(), FeedSpec{ID: "web.nfl", Kind: "web.linkup"}, "saints injury")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotAuth != "Bearer key-123" {
+		t.Fatalf("Authorization = %q, want Bearer key-123", gotAuth)
+	}
+	var req map[string]any
+	_ = json.Unmarshal([]byte(gotBody), &req)
+	if req["q"] != "saints injury" || req["outputType"] != "searchResults" || req["depth"] != "standard" {
+		t.Fatalf("linkup body = %v (want q/depth/outputType)", req)
+	}
+	if len(obs) != 2 {
+		t.Fatalf("linkup obs = %d, want 2", len(obs))
+	}
+	if obs[0].Tier != "official" || obs[1].Tier != "news" {
+		t.Fatalf("tiers = %q/%q (nfl.com official, espn.com news)", obs[0].Tier, obs[1].Tier)
+	}
+	if !strings.Contains(obs[0].Text, "questionable") {
+		t.Fatalf("linkup excerpt = %q", obs[0].Text)
+	}
+}
+
+func TestTinyFishAdapterParity(t *testing.T) {
+	var gotKey, gotQuery string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotKey = r.Header.Get("X-API-Key")
+		gotQuery = r.URL.Query().Get("query")
+		if r.Method != http.MethodGet {
+			t.Fatalf("tinyfish method = %s, want GET", r.Method)
+		}
+		// TinyFish's actual results shape.
+		_, _ = w.Write([]byte(`{"results":[
+			{"title":"Saints injury report","url":"https://www.nfl.com/news/inj","snippet":"Kamara questionable, listed limited","domain":"nfl.com"},
+			{"title":"Week 15 odds","url":"https://www.covers.com/nfl/odds","snippet":"Saints +3.5","domain":"covers.com"}
+		]}`))
+	}))
+	t.Cleanup(srv.Close)
+	adapter := NewTinyFishAdapter("key-456", srv.URL, []string{"nfl.com"}, 5)
+	obs, err := adapter.Fetch(context.Background(), FeedSpec{ID: "web.nfl", Kind: "web.tinyfish"}, "saints injury")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotKey != "key-456" {
+		t.Fatalf("X-API-Key = %q", gotKey)
+	}
+	if gotQuery != "saints injury" {
+		t.Fatalf("query param = %q", gotQuery)
+	}
+	if len(obs) != 2 || obs[0].Tier != "official" || obs[1].Tier != "news" {
+		t.Fatalf("tinyfish obs/tiers = %d %q/%q", len(obs), obs[0].Tier, obs[1].Tier)
+	}
+}
+
+type atProbeProvider struct{ fetched int }
+
+func (p *atProbeProvider) Kind() string { return "web.probe" }
+func (p *atProbeProvider) Fetch(_ context.Context, spec FeedSpec, _ string) ([]domain.FeedObservationPayload, error) {
+	p.fetched++
+	// No At stamped: the ROUTING fetcher must stamp once and the cached copy
+	// must keep that ORIGINAL fetch timestamp (I9 real age, M3H1-AUD-05).
+	return []domain.FeedObservationPayload{{
+		FeedID: spec.ID, Key: "web", Value: 0, Text: "probe", Source: "https://www.nfl.com/a",
+	}}, nil
+}
+
+func TestWebCachePreservesFetchAt(t *testing.T) {
+	store, err := memory.Open(t.TempDir() + "/m.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = store.Close() }()
+	prov := &atProbeProvider{}
+	fetcher := NewRoutingFetcher(nil, map[string]WebProvider{"web.probe": prov}, store, time.Minute)
+
+	first, err := fetcher.Fetch(context.Background(), FeedSpec{ID: "web.nfl", Kind: "web.probe"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first[0].At.IsZero() {
+		t.Fatal("routing fetcher did not stamp At")
+	}
+	firstAt := first[0].At
+
+	// Second fetch (cache hit): the observation must keep FIRST's timestamp, not
+	// a fresh now(), and the provider must not have been re-invoked.
+	second, err := fetcher.Fetch(context.Background(), FeedSpec{ID: "web.nfl", Kind: "web.probe"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !second[0].At.Equal(firstAt) {
+		t.Fatalf("cached At = %v, want original fetch %v (I9 real age)", second[0].At, firstAt)
+	}
+	if prov.fetched != 1 {
+		t.Fatalf("provider fetches = %d, want 1 (TTL cache hit)", prov.fetched)
+	}
+}

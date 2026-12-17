@@ -37,10 +37,11 @@ type DomainCfg struct {
 // (M3-SPEC §6) add query_template + max_results; the provider (key.gated)
 // adapter is chosen by the `web.*` kind prefix.
 type FeedCfg struct {
-	Kind          string `json:"kind"`
-	IntervalS     int    `json:"interval_s"`
-	QueryTemplate string `json:"query_template,omitempty"`
-	MaxResults    int    `json:"max_results,omitempty"`
+	Kind            string   `json:"kind"`
+	IntervalS       int      `json:"interval_s"`
+	QueryTemplate   string   `json:"query_template,omitempty"`
+	MaxResults      int      `json:"max_results,omitempty"`
+	OfficialDomains []string `json:"official_domains,omitempty"` // §10.4 web-feed allowlist (M3H1-AUD-03)
 }
 
 // UW is the §10 underwriter block (CLI flags win over it).

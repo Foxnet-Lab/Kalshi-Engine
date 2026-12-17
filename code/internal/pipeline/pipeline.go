@@ -230,6 +230,14 @@ func DecideExit(o Options, state domain.RiskState, m domain.Market, pos domain.P
 		return ed(1, "HOLD", "phantom position: ledger held < position count")
 	}
 
+	// ---- E4: reason validity gates BEFORE any book math (a bogus reason must
+	// never reach E2/E3 and come back as a LIMIT) ----
+	switch req.Reason {
+	case "take_profit", "adverse_stop", "dead_money", "settle", "directive":
+	default:
+		return ed(4, "HOLD", "unknown exit reason "+req.Reason)
+	}
+
 	// ---- E2: marketable exit spread guard vs the INDEPENDENT reference ----
 	bid := 0.0
 	if b.YesBid != nil {
@@ -246,13 +254,24 @@ func DecideExit(o Options, state domain.RiskState, m domain.Market, pos domain.P
 	exitAt := bid // we SELL the YES leg at the bid
 	// M3-AUD-02: the reference is the LAST TRADE / depth-walk VWAP passed on
 	// the request — never `mid - 3*spread` re-derived from the same book.
-	ref := req.ReferencePrice
-	if ref > 0 && exitAt < ref-maxCross {
-		limitPrice := ref - maxCross
-		if limitPrice > 0 {
-			return ed(2, "LIMIT", "spread guard vs reference @ "+fmtPrice(limitPrice))
+	// adverse_stop is exempt (I6 lets the stop through regardless).
+	if req.Reason != "adverse_stop" {
+		ref := req.ReferencePrice
+		if ref <= 0 {
+			// M3H1-AUD-05: never fail open WITHOUT an independent reference —
+			// bound the exit to a NON-CROSSING LIMIT at the bid (a caller that
+			// wants a market exit must supply last-trade/VWAP).
+			return domain.ExitDecision{Action: "LIMIT", Price: exitAt, Size: pos.Count,
+				Reason: "no independent exit reference", GateFail: 0, BookSeq: b.Seq,
+				Banner: "no independent exit reference: LIMIT @ bid " + fmtPrice(exitAt) + " (never crosses)"}
 		}
-		return ed(2, "HOLD", "spread guard vs reference")
+		if exitAt < ref-maxCross {
+			limitPrice := ref - maxCross
+			if limitPrice > 0 {
+				return ed(2, "LIMIT", "spread guard vs reference @ "+fmtPrice(limitPrice))
+			}
+			return ed(2, "HOLD", "spread guard vs reference")
+		}
 	}
 
 	// ---- E3: discretionary loss floor in DOLLARS PER POSITION ----
@@ -267,17 +286,9 @@ func DecideExit(o Options, state domain.RiskState, m domain.Market, pos domain.P
 	}
 	// adverse_stop is exempt (I6 lets the stop through).
 
-	// ---- E4: reason mapping + BookSeq link ----
-	reason := req.Reason
-	switch reason {
-	case "take_profit", "adverse_stop", "dead_money", "settle", "directive":
-	default:
-		return ed(4, "HOLD", "unknown exit reason "+reason)
-	}
-
 	// ---- E5: directives must pass E1–E4 (they did) ----
 	return domain.ExitDecision{
-		Action: "MARKET", Price: exitAt, Size: pos.Count, Reason: reason,
+		Action: "MARKET", Price: exitAt, Size: pos.Count, Reason: req.Reason,
 		GateFail: 0, BookSeq: b.Seq,
 	}
 }

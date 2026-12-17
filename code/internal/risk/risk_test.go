@@ -173,3 +173,76 @@ func TestResilienceFaultInjection(t *testing.T) {
 	}
 	_ = context.Background()
 }
+
+// --- M3H1-AUD-02 / M3H1-AUD-05: reconcile guards ---
+
+type fakeInventory struct {
+	pos []Position
+}
+
+func (f fakeInventory) Inventory(context.Context) (Inventory, error) {
+	return Inventory{Positions: f.pos}, nil
+}
+
+func TestReconcileNoSideHardLock(t *testing.T) {
+	l, _ := openLedger(t)
+	// NO-side position (position_fp "-2.00"): signed count must never reach the
+	// gate math — negative Held*EntryAvg would inflate gwCap headroom.
+	src := fakeInventory{pos: []Position{{
+		Ticker: "KXA", Side: "no", Count: -2,
+		EntryCost: 1.98, ExposureDollars: 1.98,
+	}}}
+	l.Reconcile(context.Background(), src)
+	st := l.Snapshot()
+	if !st.RiskLocked {
+		t.Fatal("NO-side position must hard-lock trading")
+	}
+	found := false
+	for _, h := range st.HardLocks {
+		if h == "no_side_position:KXA" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("hard locks = %v, want no_side_position:KXA", st.HardLocks)
+	}
+	tr := st.PerTicker["KXA"]
+	if tr.Held != 0 || tr.EntryAvg != 0 || tr.Side != "no" {
+		t.Fatalf("no-side ticker = %+v (want Held/EntryAvg zeroed, side=no)", tr)
+	}
+	if tr.ExposureDollars != 1.98 {
+		t.Fatalf("no-side exposure = %v, want |1.98| preserved", tr.ExposureDollars)
+	}
+}
+
+func TestReconcilePreservesLastFillOnDisappearance(t *testing.T) {
+	_, path := openLedger(t)
+	l1, _ := Open(path, nil, Options{}, t.TempDir())
+	last := time.Date(2026, 12, 1, 12, 30, 0, 0, time.UTC)
+	// Seed a held ticker with I6 anti-martingale state.
+	l1.mu.Lock()
+	l1.st.PerTicker["KXA"] = domain.TickerRisk{
+		Held: 5, EntryAvg: 0.5, ExposureDollars: 2.5,
+		LastFillPrice: 0.52, LastFillAt: last, LastFillPassFingerprint: "fp-abc",
+	}
+	_ = l1.persistLocked()
+	l1.mu.Unlock()
+
+	// Reconcile against EMPTY live inventory: position zeroed, entry preserved.
+	l1.Reconcile(context.Background(), fakeInventory{})
+	tr := l1.Snapshot().PerTicker["KXA"]
+	if tr.Held != 0 || tr.ExposureDollars != 0 || tr.EntryAvg != 0 {
+		t.Fatalf("position not zeroed: %+v", tr)
+	}
+	if tr.LastFillPrice != 0.52 || !tr.LastFillAt.Equal(last) || tr.LastFillPassFingerprint != "fp-abc" {
+		t.Fatalf("LastFill* lost across reconcile/restart: %+v", tr)
+	}
+	// And it survives a REAL restart from the same file.
+	l2, err := Open(path, nil, Options{}, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := l2.Snapshot().PerTicker["KXA"]; got.LastFillPassFingerprint != "fp-abc" {
+		t.Fatalf("I6 fingerprint lost after restart: %+v", got)
+	}
+}

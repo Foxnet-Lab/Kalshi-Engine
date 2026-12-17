@@ -230,11 +230,18 @@ func TestDecideExitGates(t *testing.T) {
 		t.Fatalf("spread guard failed: %+v", d)
 	}
 
-	// E3: discretionary loss floor — entry 0.50, bid 0.46, loss 0.04 < 1.00 -> market.
+	// E3: discretionary loss floor — entry 0.50, bid 0.46, loss 0.04 < 1.00 ->
+	// market (reference = last trade just off the bid).
 	bd := book(0.46, 0.50, now)
-	d := DecideExit(opts, st, market(), pos, bd, domain.ExitRequest{Reason: "dead_money"})
+	d := DecideExit(opts, st, market(), pos, bd, domain.ExitRequest{Reason: "dead_money", ReferencePrice: 0.47})
 	if d.GateFail != 0 || d.Action != "MARKET" {
 		t.Fatalf("dead-money exit: %+v", d)
+	}
+	// M3H1-AUD-05: NO independent reference -> never fail open; bound to a
+	// non-crossing LIMIT at the bid.
+	noRef := DecideExit(opts, st, market(), pos, bd, domain.ExitRequest{Reason: "dead_money"})
+	if noRef.GateFail != 0 || noRef.Action != "LIMIT" || noRef.Price != 0.46 {
+		t.Fatalf("no-reference exit = %+v (want LIMIT @ bid 0.46)", noRef)
 	}
 	// Loss floor breach: entry 0.50, bid 0.20 -> loss 0.30 < 1.00 still fine; use a
 	// tighter floor to prove the cap.
@@ -243,7 +250,7 @@ func TestDecideExitGates(t *testing.T) {
 	opts2 := o()
 	opts2.ExitMaxLoss = 0.10
 	bd2 := book(0.30, 0.34, now)
-	d2 := DecideExit(opts2, st, market(), pos, bd2, domain.ExitRequest{Reason: "dead_money"})
+	d2 := DecideExit(opts2, st, market(), pos, bd2, domain.ExitRequest{Reason: "dead_money", ReferencePrice: 0.315})
 	if d2.GateFail != 3 || d2.Action != "LIMIT" {
 		t.Fatalf("loss floor E3 = %d/%s", d2.GateFail, d2.Action)
 	}
@@ -251,7 +258,8 @@ func TestDecideExitGates(t *testing.T) {
 	if math.Abs(d2.Price-(0.50-0.02)) > 1e-9 {
 		t.Fatalf("floor price = %v, want 0.48 (per-position dollar floor)", d2.Price)
 	}
-	// adverse_stop exempt + BookSeq link.
+	// adverse_stop exempt (no reference needed — I6 lets the stop through) +
+	// BookSeq link.
 	d3 := DecideExit(opts2, st, market(), pos, bd2, domain.ExitRequest{Reason: "adverse_stop"})
 	if d3.GateFail != 0 || d3.Action != "MARKET" || d3.BookSeq != bd2.Seq {
 		t.Fatalf("adverse-stop exemption: %+v", d3)
@@ -259,7 +267,8 @@ func TestDecideExitGates(t *testing.T) {
 	// --ack-exit-loss escape.
 	opts3 := o()
 	opts3.AckExitLoss = true
-	if d4 := DecideExit(opts3, st, market(), pos, bd2, domain.ExitRequest{Reason: "take_profit"}); d4.GateFail == 3 {
+	if d4 := DecideExit(opts3, st, market(), pos, bd2,
+		domain.ExitRequest{Reason: "take_profit", ReferencePrice: 0.315}); d4.GateFail == 3 {
 		t.Fatalf("ack-exit-loss should escape E3")
 	}
 	// E2: independent reference (last trade) — wide book vs reference blocks.

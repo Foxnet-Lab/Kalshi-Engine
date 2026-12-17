@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -71,6 +72,15 @@ func (r *RoutingFetcher) Fetch(ctx context.Context, spec FeedSpec) ([]domain.Fee
 		if err != nil {
 			return nil, err
 		}
+		// Stamp the fetch timestamp ONCE here: the cached copy keeps this
+		// ORIGINAL time, so a sibling cache hit still reports real fetch age
+		// for the I9 staleness policy (M3H1-AUD-05).
+		now := time.Now().UTC()
+		for i := range obs {
+			if obs[i].At.IsZero() {
+				obs[i].At = now
+			}
+		}
 		if r.store != nil {
 			if b, err := json.Marshal(obs); err == nil {
 				_ = r.store.PutWebSearch(cacheKey, string(b))
@@ -104,15 +114,11 @@ type exaAdapter struct {
 }
 
 func NewExaAdapter(apiKey, base string, official []string, maxResults int) *exaAdapter {
-	m := map[string]bool{}
-	for _, d := range official {
-		m[strings.ToLower(d)] = true
-	}
 	if maxResults <= 0 {
 		maxResults = 5
 	}
 	return &exaAdapter{apiKey: apiKey, base: base, hc: &http.Client{Timeout: 10 * time.Second},
-		official: m, maxResults: maxResults}
+		official: lowerSet(official), maxResults: maxResults}
 }
 
 func (a *exaAdapter) Kind() string { return "web.exa" }
@@ -170,100 +176,198 @@ func (a *exaAdapter) Fetch(ctx context.Context, spec FeedSpec, query string) ([]
 		} else if r.Text != "" {
 			excerpt = r.Text
 		}
-		if len(excerpt) > 240 {
-			excerpt = excerpt[:240]
-		}
-		tier := "news"
-		if isOfficial(r.URL, a.official) {
-			tier = "official"
-		}
-		obs = append(obs, domain.FeedObservationPayload{
-			FeedID: spec.ID, Key: "web", Value: 0, Text: excerpt, Source: r.URL, Tier: tier,
-			At: time.Now().UTC(),
-		})
+		obs = append(obs, webObservation(spec, r.URL, excerpt, r.PublishedDate, a.official))
 	}
 	return obs, nil
 }
 
 func isOfficial(raw string, official map[string]bool) bool {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	// M3H1-AUD-04: STRICT host matching — never substring. Port stripped,
+	// lowercase; only the exact host or a real subdomain (host == d or
+	// strings.HasSuffix(host, "."+d)) counts as official.
+	host := strings.ToLower(u.Hostname())
 	for d := range official {
-		if strings.Contains(strings.ToLower(raw), d) {
+		d = strings.ToLower(d)
+		if host == d || strings.HasSuffix(host, "."+d) {
 			return true
 		}
 	}
 	return false
 }
 
-// genericWebAdapter is web.linkup / web.tinyfish: one POST wire with either
-// provider's header; kept minimal for §10.4 parity (structured excerpts).
-type genericWebAdapter struct {
-	kind, apiKey, base, keyHeader string
-	hc                            *http.Client
-	maxResults                    int
+// linkupAdapter is the DEDICATED §10.4 web.linkup adapter (M3H1-AUD-03):
+// POST https://api.linkup.so/v1/search with Authorization: Bearer <key> and
+// body {"q", "depth", "outputType"}, parsing Linkup's actual searchResults
+// response schema (answers[0].results[] with name/url/content).
+type linkupAdapter struct {
+	apiKey     string
+	base       string
+	hc         *http.Client
+	official   map[string]bool
+	maxResults int
 }
 
-func NewGenericWebAdapter(kind, apiKey, base, keyHeader string, maxResults int) *genericWebAdapter {
+func NewLinkupAdapter(apiKey, base string, official []string, maxResults int) *linkupAdapter {
 	if maxResults <= 0 {
 		maxResults = 5
 	}
-	return &genericWebAdapter{kind: kind, apiKey: apiKey, base: base, keyHeader: keyHeader,
+	return &linkupAdapter{apiKey: apiKey, base: base, official: lowerSet(official),
 		hc: &http.Client{Timeout: 10 * time.Second}, maxResults: maxResults}
 }
 
-func (a *genericWebAdapter) Kind() string { return a.kind }
+func (a *linkupAdapter) Kind() string { return "web.linkup" }
 
-func (a *genericWebAdapter) Fetch(ctx context.Context, spec FeedSpec, query string) ([]domain.FeedObservationPayload, error) {
+// linkupResp mirrors Linkup's /v1/search searchResults envelope.
+type linkupResp struct {
+	Answers []struct {
+		Type    string `json:"type"`
+		Results []struct {
+			Name      string `json:"name"`
+			URL       string `json:"url"`
+			Content   string `json:"content"`
+			Published string `json:"publishedDate"`
+		} `json:"results"`
+	} `json:"answers"`
+}
+
+func (a *linkupAdapter) Fetch(ctx context.Context, spec FeedSpec, query string) ([]domain.FeedObservationPayload, error) {
 	if a.apiKey == "" {
-		return nil, ErrNoTarget
+		return nil, ErrNoTarget // strictly disabled without LINKUP_API_KEY
 	}
-	req, _ := json.Marshal(map[string]any{"query": query, "max_results": a.maxResults})
-	hreq, err := http.NewRequestWithContext(ctx, http.MethodPost, a.base, strings.NewReader(string(req)))
+	body, _ := json.Marshal(map[string]any{
+		"q": query, "depth": "standard",
+		"outputType": "searchResults", // structured results (never chat/stream)
+		"maxResults": a.maxResults,
+	})
+	hreq, err := http.NewRequestWithContext(ctx, http.MethodPost, a.base, strings.NewReader(string(body)))
 	if err != nil {
 		return nil, err
 	}
 	hreq.Header.Set("Content-Type", "application/json")
-	hreq.Header.Set(a.keyHeader, a.apiKey)
+	hreq.Header.Set("Authorization", "Bearer "+a.apiKey)
 	resp, err := a.hc.Do(hreq)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("web.%s: HTTP %d", a.kind, resp.StatusCode)
+		return nil, fmt.Errorf("web.linkup: HTTP %d", resp.StatusCode)
 	}
-	var m map[string]any
-	if err := json.NewDecoder(resp.Body).Decode(&m); err != nil {
+	var out linkupResp
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
 		return nil, err
 	}
-	// lenient: websearch-style {results:[{title,url,text}]} or {data:[...]}
 	var obs []domain.FeedObservationPayload
-	collect := func(items []any) {
-		for _, it := range items {
-			row, _ := it.(map[string]any)
-			text, _ := row["text"].(string)
-			title, _ := row["title"].(string)
-			u, _ := row["url"].(string)
-			if text == "" {
-				text = title
-			}
-			if len(text) > 240 {
-				text = text[:240]
-			}
-			obs = append(obs, domain.FeedObservationPayload{
-				FeedID: spec.ID, Key: "web", Value: 0, Text: text, Source: u, Tier: "news",
-				At: time.Now().UTC(),
-			})
+	for _, ans := range out.Answers {
+		if ans.Type != "searchResults" {
+			continue
 		}
-	}
-	if rows, ok := m["results"].([]any); ok {
-		collect(rows)
-	}
-	if len(obs) == 0 {
-		if rows, ok := m["data"].([]any); ok {
-			collect(rows)
+		for _, r := range ans.Results {
+			excerpt := strings.TrimSpace(r.Content)
+			if excerpt == "" {
+				excerpt = strings.TrimSpace(r.Name)
+			}
+			if excerpt == "" || r.URL == "" {
+				continue
+			}
+			obs = append(obs, webObservation(spec, r.URL, excerpt, r.Published, a.official))
 		}
 	}
 	return obs, nil
+}
+
+// tinyFishAdapter is the DEDICATED §10.4 web.tinyfish adapter (M3H1-AUD-03):
+// GET https://api.search.tinyfish.ai?query=... with X-API-Key: <key>, parsing
+// TinyFish's actual response schema ({results:[{title,url,snippet}]}).
+type tinyFishAdapter struct {
+	apiKey     string
+	base       string
+	hc         *http.Client
+	official   map[string]bool
+	maxResults int
+}
+
+func NewTinyFishAdapter(apiKey, base string, official []string, maxResults int) *tinyFishAdapter {
+	if maxResults <= 0 {
+		maxResults = 5
+	}
+	return &tinyFishAdapter{apiKey: apiKey, base: base, official: lowerSet(official),
+		hc: &http.Client{Timeout: 10 * time.Second}, maxResults: maxResults}
+}
+
+func (a *tinyFishAdapter) Kind() string { return "web.tinyfish" }
+
+// tinyFishResp mirrors api.search.tinyfish.ai results.
+type tinyFishResp struct {
+	Results []struct {
+		Title   string `json:"title"`
+		URL     string `json:"url"`
+		Snippet string `json:"snippet"`
+	} `json:"results"`
+}
+
+func (a *tinyFishAdapter) Fetch(ctx context.Context, spec FeedSpec, query string) ([]domain.FeedObservationPayload, error) {
+	if a.apiKey == "" {
+		return nil, ErrNoTarget // strictly disabled without TINYFISH_API_KEY
+	}
+	q := url.Values{"query": {query}}
+	hreq, err := http.NewRequestWithContext(ctx, http.MethodGet, a.base+"?"+q.Encode(), nil)
+	if err != nil {
+		return nil, err
+	}
+	hreq.Header.Set("X-API-Key", a.apiKey)
+	resp, err := a.hc.Do(hreq)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("web.tinyfish: HTTP %d", resp.StatusCode)
+	}
+	var out tinyFishResp
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return nil, err
+	}
+	var obs []domain.FeedObservationPayload
+	for _, r := range out.Results {
+		excerpt := strings.TrimSpace(r.Snippet)
+		if excerpt == "" {
+			excerpt = strings.TrimSpace(r.Title)
+		}
+		if excerpt == "" || r.URL == "" {
+			continue
+		}
+		obs = append(obs, webObservation(spec, r.URL, excerpt, "", a.official))
+	}
+	return obs, nil
+}
+
+// webObservation builds one tier-pinned observation (source_tier news unless
+// official-allowlisted) with the fetch timestamp stamped.
+func webObservation(spec FeedSpec, source, excerpt, published string, official map[string]bool) domain.FeedObservationPayload {
+	if len(excerpt) > 240 {
+		excerpt = excerpt[:240]
+	}
+	tier := "news"
+	if isOfficial(source, official) {
+		tier = "official"
+	}
+	return domain.FeedObservationPayload{
+		FeedID: spec.ID, Key: "web", Value: 0, Text: excerpt, Source: source, Tier: tier,
+		At: time.Now().UTC(),
+	}
+}
+
+func lowerSet(domains []string) map[string]bool {
+	m := map[string]bool{}
+	for _, d := range domains {
+		m[strings.ToLower(d)] = true
+	}
+	return m
 }
 
 // ApiKey is the §18.2 env lookup helper (never logged).

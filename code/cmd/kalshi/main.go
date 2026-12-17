@@ -883,28 +883,28 @@ func (b *board) Resolve(spec research.FeedSpec) (string, url.Values, bool) {
 // feed strictly disabled (zero governor spend, zero fallback spam).
 func buildWebProviders(cfg *config.Resolved) map[string]research.WebProvider {
 	prov := map[string]research.WebProvider{}
+	official := officialDomains(cfg)
 	if k := os.Getenv("EXA_API_KEY"); k != "" {
-		prov["web.exa"] = research.NewExaAdapter(k, "https://api.exa.ai", officialDomains(cfg), 5)
+		prov["web.exa"] = research.NewExaAdapter(k, "https://api.exa.ai", official, 5)
 	}
 	if k := os.Getenv("LINKUP_API_KEY"); k != "" {
-		prov["web.linkup"] = research.NewGenericWebAdapter("web.linkup", k, "https://api.linkup.so/v1/search", "Authorization", 5)
+		prov["web.linkup"] = research.NewLinkupAdapter(k, "https://api.linkup.so/v1/search", official, 5)
 	}
 	if k := os.Getenv("TINYFISH_API_KEY"); k != "" {
-		prov["web.tinyfish"] = research.NewGenericWebAdapter("web.tinyfish", k, "https://api.tinyfish.io/search", "X-TinyFish-Key", 5)
+		prov["web.tinyfish"] = research.NewTinyFishAdapter(k, "https://api.search.tinyfish.ai", official, 5)
 	}
 	return prov
 }
 
-// officialDomains collects the §10.4 official-domain allowlist from config
-// feeds (official_domains) across all web feed kinds.
+// officialDomains collects the §10.4 official-domain allowlist from the
+// feeds.<id>.official_domains config — NEVER hardcoded (M3H1-AUD-03).
 func officialDomains(cfg *config.Resolved) []string {
 	var out []string
 	for _, f := range cfg.Feeds {
-		if strings.HasPrefix(f.Kind, "web.") {
-			// official_domains aren't carried on FeedCfg yet — the default
-			// allowlist is explicit sport/news domains only.
-			out = append(out, "nfl.com", "nflpa.com", "nba.com", "mlb.com", "nhl.com")
+		if !strings.HasPrefix(f.Kind, "web.") {
+			continue
 		}
+		out = append(out, f.OfficialDomains...)
 	}
 	return out
 }

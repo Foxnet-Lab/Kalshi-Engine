@@ -40,7 +40,9 @@ type OrderRow struct {
 	NoPriceDollars   string `json:"no_price_dollars"`
 }
 
-// FillRow is one /portfolio/fills entry — ts is an int64 unix millis.
+// FillRow is one /portfolio/fills entry — created_time is an RFC3339 string
+// (preferred); ts is a LEGACY int64 unix timestamp kept as a fallback only
+// (M3H1-AUD-01).
 type FillRow struct {
 	TradeID         string `json:"trade_id"`
 	OrderID         string `json:"order_id"`
@@ -51,7 +53,7 @@ type FillRow struct {
 	YesPriceDollars string `json:"yes_price_dollars"`
 	NoPriceDollars  string `json:"no_price_dollars"`
 	TS              int64  `json:"ts"`
-	CreatedTime     int64  `json:"created_time"`
+	CreatedTime     string `json:"created_time"`
 	IsTaker         bool   `json:"is_taker"`
 }
 
@@ -66,7 +68,10 @@ func (c *Client) Inventory(ctx context.Context) (risk.Inventory, error) {
 	for _, p := range positions {
 		inv.Positions = append(inv.Positions, risk.Position{
 			Ticker: p.Ticker, Side: p.Side, Count: p.Position(),
-			EntryCost: p.LiquidatedCost(), ExposureDollars: p.Exposure(),
+			// Cost basis of the REMAINING position = market_exposure_dollars
+			// (total_traded_dollars is cumulative lifetime traded, NOT the
+			// remaining position's basis — M3H1-AUD-02).
+			EntryCost: p.Exposure(), ExposureDollars: p.Exposure(),
 		})
 	}
 	orders, err := c.fetchOrders(ctx)
@@ -177,10 +182,9 @@ func (c *Client) fetchFills(ctx context.Context) ([]FillRow, error) {
 }
 
 // Row helpers (fixed-point-string parity; position_fp is SIGNED).
-func (r PositionRow) Position() float64       { return fpSigned(r.PositionFP) }
-func (r PositionRow) Exposure() float64       { return fpD(r.MarketExposureDollars) }
-func (r PositionRow) LiquidatedCost() float64 { return fpD(r.TotalTradedDollars) }
-func (o OrderRow) Remaining() float64         { return fpSigned(o.RemainingCountFP) }
+func (r PositionRow) Position() float64 { return fpSigned(r.PositionFP) }
+func (r PositionRow) Exposure() float64 { return fpD(r.MarketExposureDollars) }
+func (o OrderRow) Remaining() float64   { return fpSigned(o.RemainingCountFP) }
 func (o OrderRow) RestingPrice() float64 {
 	if p := fpD(o.YesPriceDollars); p > 0 {
 		return p
@@ -195,11 +199,19 @@ func (f FillRow) Price() float64 {
 	return 1 - fpD(f.NoPriceDollars)
 }
 func (f FillRow) TSUTC() time.Time {
-	if f.TS > 0 {
-		return time.UnixMilli(f.TS).UTC()
+	// created_time is the authoritative RFC3339 RFC3339Nano wire field.
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339} {
+		if t, err := time.Parse(layout, strings.TrimSpace(f.CreatedTime)); err == nil {
+			return t.UTC()
+		}
 	}
-	if f.CreatedTime > 0 {
-		return time.UnixMilli(f.CreatedTime).UTC()
+	// Legacy fallback: ts as int64, normalized by magnitude — < 1e11 is
+	// unix SECONDS, >= 1e11 is unix MILLIS (M3H1-AUD-01).
+	if f.TS != 0 {
+		if f.TS >= 1e11 {
+			return time.UnixMilli(f.TS).UTC()
+		}
+		return time.Unix(f.TS, 0).UTC()
 	}
 	return time.Time{}
 }

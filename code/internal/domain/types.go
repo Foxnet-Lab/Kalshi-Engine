@@ -169,6 +169,7 @@ type TickerRisk struct {
 	LastFillPrice           float64
 	LastFillAt              time.Time
 	LastFillPassFingerprint string // gate 7 anti-martingale change-detection
+	Side                    string // reconciled side ("yes"/"no") — NO-side hard-locks (M3H1-AUD-02)
 }
 
 // ExitRequest is the pure DecideExit input (§6.1/E1-E5). ReferencePrice is an

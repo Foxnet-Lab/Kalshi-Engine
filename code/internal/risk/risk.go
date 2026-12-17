@@ -394,6 +394,24 @@ func (l *Ledger) Reconcile(ctx context.Context, src InventorySource) {
 	seen := map[string]bool{}
 	for _, pos := range inv.Positions {
 		tr := l.st.PerTicker[pos.Ticker]
+		if pos.Count < 0 {
+			// NO-side / short exposure: the engine manages YES-leg contracts
+			// ONLY, so a signed count must never enter the gate math — a
+			// negative Held*EntryAvg would INFLATE gwCap headroom. Hard-lock
+			// trading with a clear reason and keep the position out of the
+			// YES-side ledger (M3H1-AUD-02).
+			tr.Side = pos.Side
+			tr.Held = 0
+			tr.EntryAvg = 0
+			tr.ExposureDollars = math.Abs(pos.ExposureDollars)
+			l.st.PerTicker[pos.Ticker] = tr
+			seen[pos.Ticker] = true
+			if !containsStr(l.st.HardLocks, "no_side_position:"+pos.Ticker) {
+				l.st.HardLocks = append(l.st.HardLocks, "no_side_position:"+pos.Ticker)
+			}
+			l.st.RiskLocked = true
+			continue
+		}
 		tr.Held = pos.Count
 		if pos.ExposureDollars > 0 {
 			tr.ExposureDollars = pos.ExposureDollars
@@ -404,11 +422,19 @@ func (l *Ledger) Reconcile(ctx context.Context, src InventorySource) {
 		l.st.PerTicker[pos.Ticker] = tr
 		seen[pos.Ticker] = true
 	}
-	// Zero every persisted ticker absent from the reconciled inventory.
+	// A ticker absent from live inventory: ZERO the position (Held /
+	// ExposureDollars / EntryAvg) but PRESERVE the PerTicker entry so
+	// LastFillPrice / LastFillAt / LastFillPassFingerprint survive restart for
+	// the I6 anti-martingale re-entry guard (M3H1-AUD-05).
 	for tk := range l.st.PerTicker {
-		if !seen[tk] {
-			delete(l.st.PerTicker, tk)
+		if seen[tk] {
+			continue
 		}
+		tr := l.st.PerTicker[tk]
+		tr.Held = 0
+		tr.ExposureDollars = 0
+		tr.EntryAvg = 0
+		l.st.PerTicker[tk] = tr
 	}
 	resting := 0
 	for _, o := range inv.Orders {

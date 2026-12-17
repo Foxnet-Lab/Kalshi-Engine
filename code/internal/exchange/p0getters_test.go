@@ -32,7 +32,8 @@ func TestInventoryWireParity(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Signed position: position_fp "-2.00" -> Count -2, exposure dollars from
-	// market_exposure_dollars, entry cost from total_traded_dollars.
+	// market_exposure_dollars, and EntryCost = the REMAINING position's cost
+	// basis (market_exposure_dollars 1.98 — never total_traded_dollars).
 	if len(inv.Positions) != 1 {
 		t.Fatalf("positions = %d", len(inv.Positions))
 	}
@@ -43,8 +44,8 @@ func TestInventoryWireParity(t *testing.T) {
 	if p.ExposureDollars != 1.98 {
 		t.Fatalf("exposure dollars = %v, want 1.98", p.ExposureDollars)
 	}
-	if p.EntryCost != 3.16 {
-		t.Fatalf("entry cost = %v, want 3.16 (total_traded_dollars)", p.EntryCost)
+	if p.EntryCost != 1.98 {
+		t.Fatalf("entry cost = %v, want 1.98 (market_exposure_dollars, not total_traded_dollars 3.16)", p.EntryCost)
 	}
 	// Resting order: remaining_count_fp 3.00, yes_price_dollars 0.62.
 	if len(inv.Orders) != 1 {
@@ -57,7 +58,8 @@ func TestInventoryWireParity(t *testing.T) {
 	if o.RestingPrice != 0.62 {
 		t.Fatalf("resting price = %v, want 0.62 (yes_price_dollars)", o.RestingPrice)
 	}
-	// Fill: count_fp 2.00, yes_price_dollars 0.50, ts is INT64 millis.
+	// Fill: count_fp 2.00, yes_price_dollars 0.50, created_time is the
+	// authoritative RFC3339Nano field.
 	if len(inv.Fills) != 1 {
 		t.Fatalf("fills = %d", len(inv.Fills))
 	}
@@ -65,8 +67,31 @@ func TestInventoryWireParity(t *testing.T) {
 	if f.Count != 2 || f.Price != 0.5 {
 		t.Fatalf("fill = %+v", f)
 	}
-	if want := time.UnixMilli(1765805760000).UTC(); !f.TS.Equal(want) {
-		t.Fatalf("fill ts = %v, want %v (int64 millis)", f.TS, want)
+	if want, _ := time.Parse(time.RFC3339Nano, "2026-12-15T13:36:00.123456Z"); !f.TS.Equal(want) {
+		t.Fatalf("fill ts = %v, want %v (created_time RFC3339Nano)", f.TS, want)
+	}
+}
+
+func TestFillLegacyTSParsing(t *testing.T) {
+	type c struct {
+		row  FillRow
+		want time.Time
+	}
+	now := time.Date(2025, 12, 15, 13, 36, 0, 0, time.UTC)
+	cases := []c{
+		// created_time wins even when ts is present.
+		{FillRow{CreatedTime: "2025-12-15T13:36:00Z", TS: 999999999}, now},
+		// Legacy seconds (< 1e11).
+		{FillRow{TS: 1765805760}, now},
+		// Legacy millis (>= 1e11).
+		{FillRow{TS: 1765805760000}, now},
+		// Neither -> zero.
+		{FillRow{}, time.Time{}},
+	}
+	for i, cc := range cases {
+		if got := cc.row.TSUTC(); !got.Equal(cc.want) {
+			t.Fatalf("case %d: TSUTC() = %v, want %v", i, got, cc.want)
+		}
 	}
 }
 
@@ -79,7 +104,7 @@ func TestInventoryCursorPaging(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case r.URL.Path == "/trade-api/v2/portfolio/fills" && r.URL.Query().Get("cursor") == "":
-			_, _ = w.Write([]byte(`{"cursor":"pg2","fills":[{"trade_id":"t-9f8c2a","ticker":"KXA","side":"yes","count_fp":"2.00","yes_price_dollars":"0.5000","ts":1765805760000,"created_time":1765805760}]}`))
+			_, _ = w.Write([]byte(`{"cursor":"pg2","fills":[{"trade_id":"t-9f8c2a","ticker":"KXA","side":"yes","count_fp":"2.00","yes_price_dollars":"0.5000","created_time":"2026-12-15T13:36:00Z"}]}`))
 		case r.URL.Path == "/trade-api/v2/portfolio/fills" && r.URL.Query().Get("cursor") == "pg2":
 			b, _ := os.ReadFile(filepath.Join("testdata", "p0_fills_page2.json"))
 			_, _ = w.Write(b)
