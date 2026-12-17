@@ -14,6 +14,10 @@ It also ships with a per-agent (`RESEARCH`/`VERIFIER`/`COMMUNICATOR`/`UNDERWRITE
 
 ## 🧠 The Four Planes (all real, all in `code/`)
 
+<p align="center">
+  <img src="assets/four-planes.jpg" alt="Four Planes — Read • Decision • Research • Memory — Zero CGO" width="100%"/>
+</p>
+
 | Plane | What it does | Status |
 |---|---|---|
 | **Read** | Book hub (seq-gapped stream, snapshot-first WS client, REST fallback sweeper), 6 canonical `/live_data/*` endpoints, QPU prior loader | ✅ M1-M2 shipped |
@@ -23,11 +27,19 @@ It also ships with a per-agent (`RESEARCH`/`VERIFIER`/`COMMUNICATOR`/`UNDERWRITE
 | **Operator** | Copilot (inform / inject / two-phase directives, `0600` socket) + 6-tab multitab lipgloss TUI (`CONSOLE`/`MEMORY`/`AGENTS`/`STATUS`/`TRADES`/`CALIBRATION`) with live telemetry attachment | ✅ M2c + M5 shipped |
 | **Write** | `ExecutionGateway`: single boundary for real orders under the §18.5.1 three-key gate, V2 order lifecycle, paper fills/exits, kill switch, graduation ladder | ✅ M4 shipped (paper-first; live canary pending) |
 
+<p align="center">
+  <img src="assets/win-the-edge.jpg" alt="Win the Edge. Prove It Forward. — Paper-First • Three-Key Gate • Full Audit Replay" width="100%"/>
+</p>
+
 > **Honesty clause, because these are *gambling* markets:** the engine is **paper-first by default** (I8). Real orders require the full §18.5.1 three-key arming + `--allow-real` stack — nothing touches a live account by accident. M3–M5 are implemented and race-tested; M6's deterministic replay gate, demo preflight probe, and soak/canary runbook are in place, while the 48h demo soak and 1-contract live canary remain pending gates before live sizing. Everything below runs in dry-run unless explicitly armed.
 
 ---
 
 ## ⚛️ THE QUANTUM EDGE — `qpu-worker/` + the engine seam
+
+<p align="center">
+  <img src="assets/quantum-priors.jpg" alt="Off-Exchange Quantum Priors — Zero Runtime QPU Dependency" width="100%"/>
+</p>
 
 Yes, actual quantum. Kalshi-Engine doesn't punt the hard part to a hype slide — it runs **Quantum Kernel priors on IBM Quantum hardware** (Open Plan) over the settled history, and it does it *without ever touching the trading loop*:
 
