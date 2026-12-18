@@ -27,9 +27,66 @@ type Models struct {
 	Providers        map[string]ModelProviderCfg `json:"providers,omitempty"`
 }
 
-// ModelProviderCfg is one models.providers.<id> entry (v2.9 §18.4).
+// ModelProviderCfg is one models.providers.<id> entry (v2.9 §18.4,
+// PROVIDERS-B extension). APIKey is env-only — never serialized (json:"-")
+// and never emitted by the redacted config dump.
 type ModelProviderCfg struct {
-	MaxInflight int `json:"max_inflight,omitempty"`
+	MaxInflight int    `json:"max_inflight,omitempty"`
+	BaseURL     string `json:"base_url,omitempty"`
+	APIKey      string `json:"-"`
+}
+
+// ProviderDef is the built-in 5-provider registry spec (PROVIDERS-B). API keys
+// come ONLY from environment variables (primary first, fallbacks after);
+// base_url can be overridden by env and defaults per provider; max_inflight
+// defaults per provider (§18.4 models.providers.<id>).
+type ProviderDef struct {
+	ID              string
+	APIKeyEnvs      []string // primary first; later entries are fallbacks
+	BaseURLEnv      string   // env var that overrides base_url (env > file > default)
+	DefaultBaseURL  string
+	DefaultInflight int
+}
+
+// providerRegistry returns the canonical 5-provider registry.
+func providerRegistry() []ProviderDef {
+	return []ProviderDef{
+		{ID: "openrouter",
+			APIKeyEnvs:      []string{"OPENROUTER_API_KEY"},
+			BaseURLEnv:      "OPENROUTER_BASE_URL",
+			DefaultBaseURL:  "https://openrouter.ai/api/v1",
+			DefaultInflight: 4},
+		{ID: "freeinference",
+			APIKeyEnvs:      []string{"FREEINFERENCE_API_KEY"},
+			BaseURLEnv:      "FREEINFERENCE_BASE_URL",
+			DefaultBaseURL:  "https://freeinference.org/v1",
+			DefaultInflight: 1},
+		{ID: "google",
+			APIKeyEnvs:      []string{"GEMINI_API_KEY", "GOOGLE_API_KEY"},
+			BaseURLEnv:      "GOOGLE_AI_BASE_URL",
+			DefaultBaseURL:  "https://generativelanguage.googleapis.com/v1beta/openai",
+			DefaultInflight: 4},
+		{ID: "opencode_zen",
+			APIKeyEnvs:      []string{"OPENCODE_API_KEY", "OPENCODE_ZEN_API_KEY"},
+			BaseURLEnv:      "OPENCODE_ZEN_BASE_URL",
+			DefaultBaseURL:  "https://opencode.ai/inference/openai/v1",
+			DefaultInflight: 4},
+		{ID: "opencode_go",
+			APIKeyEnvs:      []string{"OPENCODE_GO_API_KEY", "OPENCODE_API_KEY"},
+			BaseURLEnv:      "OPENCODE_GO_BASE_URL",
+			DefaultBaseURL:  "https://opencode.ai/zen/go/v1",
+			DefaultInflight: 4},
+	}
+}
+
+// defaultProviders returns the resolved default provider map: every registry
+// provider present with its default base_url + max_inflight and NO API key.
+func defaultProviders() map[string]ModelProviderCfg {
+	m := make(map[string]ModelProviderCfg, len(providerRegistry()))
+	for _, d := range providerRegistry() {
+		m[d.ID] = ModelProviderCfg{MaxInflight: d.DefaultInflight, BaseURL: d.DefaultBaseURL}
+	}
+	return m
 }
 
 // EmbedConfig is the v2.9 §18.4 embed.* block. APIKey is env-only (never
@@ -211,7 +268,7 @@ func (f *File) Resolve(env map[string]string, cli CLIOverrides) Resolved {
 		UWTimeout:      10 * time.Second, // §18.3 --uw-timeout default
 		Models: Models{
 			CooldownS: 300, BatchRequestSize: 8, Fanout: 4,
-			Providers: map[string]ModelProviderCfg{"freeinference": {MaxInflight: 1}},
+			Providers: defaultProviders(),
 		},
 		Embed: DefaultEmbedConfig(),
 		Risk: Risk{
@@ -243,10 +300,21 @@ func (f *File) Resolve(env map[string]string, cli CLIOverrides) Resolved {
 			if r.Models.Providers == nil {
 				r.Models.Providers = map[string]ModelProviderCfg{}
 			}
+			// File layer merges ON TOP of the defaults: a provider that sets
+			// only base_url keeps its default max_inflight (and vice versa);
+			// unknown providers materialize only when the file sets something.
 			for id, pc := range f.Models.Providers {
-				if pc.MaxInflight > 0 {
-					r.Models.Providers[id] = pc
+				if pc.MaxInflight <= 0 && pc.BaseURL == "" {
+					continue
 				}
+				prev := r.Models.Providers[id]
+				if pc.MaxInflight > 0 {
+					prev.MaxInflight = pc.MaxInflight
+				}
+				if pc.BaseURL != "" {
+					prev.BaseURL = pc.BaseURL
+				}
+				r.Models.Providers[id] = prev
 			}
 		}
 		applyEmbed(&r.Embed, f.Embed)
@@ -302,6 +370,22 @@ func (f *File) Resolve(env map[string]string, cli CLIOverrides) Resolved {
 	}
 	if v := env["KALSHI_EMBED_PROVIDER"]; v != "" {
 		r.Embed.Provider = v
+	}
+	// PROVIDERS-B §18.2: 5-provider env layer (env > file > default). API keys
+	// are env-only (never from file); base_url env overrides file/default;
+	// max_inflight has no env knob (file > default).
+	for _, d := range providerRegistry() {
+		pc := r.Models.Providers[d.ID]
+		if v := env[d.BaseURLEnv]; v != "" {
+			pc.BaseURL = v
+		}
+		for _, ek := range d.APIKeyEnvs {
+			if v := env[ek]; v != "" {
+				pc.APIKey = v
+				break
+			}
+		}
+		r.Models.Providers[d.ID] = pc
 	}
 	// CLI layer (highest)
 	if cli.HourlyBudget > 0 {
@@ -511,7 +595,11 @@ func (r Resolved) KeyValues() map[string]string {
 	}
 	sort.Strings(provIDs)
 	for _, id := range provIDs {
-		safe("models.providers."+id+".max_inflight", fmt.Sprintf("%d", r.Models.Providers[id].MaxInflight))
+		pc := r.Models.Providers[id]
+		safe("models.providers."+id+".max_inflight", fmt.Sprintf("%d", pc.MaxInflight))
+		if pc.BaseURL != "" {
+			safe("models.providers."+id+".base_url", pc.BaseURL)
+		}
 	}
 	safe("embed.provider", r.Embed.Provider)
 	safe("embed.model", r.Embed.Model)
