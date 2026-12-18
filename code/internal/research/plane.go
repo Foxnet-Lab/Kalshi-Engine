@@ -57,6 +57,11 @@ type PlaneOptions struct {
 	MinMoveCents float64                // §10.5 change-gate skip threshold (default 2)
 	BatchMax     int                    // §10.5 LLM micro-batch max (default 8)
 	BatchWaitMS  int                    // §10.5 flush window ms (default 1000)
+	// V2.9 §10.6: transport batching + per-provider fan-out knobs (defaults in
+	// NewPipeline/NewModelRouter; 1 disables transport batching).
+	BatchRequestSize    int            // §10.6.1 batch size (default 8, 1–16)
+	LLMFanout           int            // §10.6.2 outer fan-out bound (default 4, max 8)
+	ProviderMaxInflight map[string]int // provider.name -> max_inflight (default 1)
 }
 
 // NewPlane assembles the research runtime.
@@ -80,9 +85,10 @@ func NewPlane(o PlaneOptions) *Plane {
 	feeds.ApplyConfig(o.Conf.Feeds) // config.json feeds.* overrides apply (M2-AUD-04)
 
 	router := NewModelRouter(RouterConfig{
-		Primary:  o.Conf.Models.Primary,
-		Ladder:   o.Conf.Models.Ladder,
-		Cooldown: time.Duration(o.Conf.Models.CooldownS) * time.Second,
+		Primary:     o.Conf.Models.Primary,
+		Ladder:      o.Conf.Models.Ladder,
+		MaxInflight: o.ProviderMaxInflight,
+		Cooldown:    time.Duration(o.Conf.Models.CooldownS) * time.Second,
 	}, bus)
 	for _, m := range o.Models {
 		router.Register(m)
@@ -98,7 +104,10 @@ func NewPlane(o PlaneOptions) *Plane {
 	if workers <= 0 {
 		workers = 4
 	}
-	pipe := NewPipeline(PipeOptions{Bus: bus, Router: router, Feeds: feeds, UW: uw, Mem: o.Mem})
+	pipe := NewPipeline(PipeOptions{
+		Bus: bus, Router: router, Feeds: feeds, UW: uw, Mem: o.Mem,
+		BatchRequestSize: o.BatchRequestSize, Fanout: o.LLMFanout,
+	})
 	pipe.WithRegistry(reg)
 	pl := &Plane{
 		Bus: bus, Registry: reg, Feeds: feeds, Router: router, UW: uw, P: pipe,

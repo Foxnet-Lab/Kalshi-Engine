@@ -35,6 +35,9 @@ type Pipeline struct {
 	mem    MemoryProvider // nil-safe (memory plane optional)
 	clock  func() time.Time
 	noLLM  bool // force publish-only (deterministic config)
+
+	batch     *batchRunner // §10.6.1 transport batching (nil when disabled)
+	fanoutCap int          // §10.6.2 bound for concurrent strike calls
 }
 
 // PipeOptions wires the pipeline.
@@ -45,11 +48,33 @@ type PipeOptions struct {
 	UW     *Underwriter
 	Mem    MemoryProvider
 	NoLLM  bool
+
+	// BatchRequestSize is the §10.6.1 transport-batch size (default 8, range
+	// 1–16; 1 disables transport batching). 0 = default.
+	BatchRequestSize int
+	// Fanout is the §10.6.2 outer bound on concurrent per-strike calls
+	// (default 4, max 8; the per-provider inflight cap still applies).
+	Fanout int
 }
 
 func NewPipeline(o PipeOptions) *Pipeline {
-	return &Pipeline{bus: o.Bus, router: o.Router, reg: DefaultRegistry(), feeds: o.Feeds,
-		uw: o.UW, mem: o.Mem, clock: time.Now, noLLM: o.NoLLM}
+	fanout := o.Fanout
+	if fanout <= 0 {
+		fanout = 4
+	}
+	if fanout > 8 {
+		fanout = 8
+	}
+	p := &Pipeline{bus: o.Bus, router: o.Router, reg: DefaultRegistry(), feeds: o.Feeds,
+		uw: o.UW, mem: o.Mem, clock: time.Now, noLLM: o.NoLLM, fanoutCap: fanout}
+	if o.Router != nil {
+		bs := o.BatchRequestSize
+		if bs <= 0 {
+			bs = defaultBatchRequestSize
+		}
+		p.batch = newBatchRunner(o.Router, o.Bus, bs)
+	}
+	return p
 }
 
 // WithClock injects a clock for deterministic point-in-time tests (I9).
