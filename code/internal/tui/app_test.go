@@ -4,6 +4,8 @@ package tui
 // (no TTY required — the tea.Program is only used for real terminal I/O).
 
 import (
+	"context"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -201,7 +203,124 @@ func TestModelMouseWheel(t *testing.T) {
 	}
 }
 
-// TestModelCorrFilterEnterPersistsEscClears: Enter commits the AGENTS corr
+// WIRE-B: CONSOLE prompt dispatch — no handler = local echo/no-op; with a
+// handler the reply is rendered asynchronously; handler failures degrade.
+
+func TestModelPromptLocalEchoNoOp(t *testing.T) {
+	c := NewConsole("test")
+	m := NewModel(c) // no options: local echo/no-op (backward compatible)
+	mm, _ := m.Update(tea.WindowSizeMsg{Width: 140, Height: 42})
+	m = mm.(Model)
+	// CONSOLE tab (digit "1") then open the prompt with "/".
+	mm, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("1")})
+	m = mm.(Model)
+	mm, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("/")})
+	m = mm.(Model)
+	if m.focus != focusPrompt {
+		t.Fatal("/ on CONSOLE did not focus the prompt")
+	}
+	for _, r := range "hello copilot" {
+		mm, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(string(r))})
+		m = mm.(Model)
+	}
+	mm, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = mm.(Model)
+	if cmd != nil {
+		t.Fatal("no-op prompt must not dispatch a command")
+	}
+	if m.focus != focusNone {
+		t.Fatalf("enter left focus = %v, want none", m.focus)
+	}
+	if len(c.conv) == 0 || !strings.Contains(c.conv[0].text, "you> hello copilot") {
+		t.Fatalf("user line missing from console: %+v", c.conv)
+	}
+	for _, l := range c.conv {
+		if strings.Contains(l.text, "copilot>") {
+			t.Fatalf("no-op prompt produced an assistant line: %q", l.text)
+		}
+	}
+}
+
+func TestModelPromptDispatch(t *testing.T) {
+	c := NewConsole("test")
+	m := NewModel(c, ModelOptions{OnPrompt: func(_ context.Context, input string) (string, error) {
+		return "LLM:" + input, nil
+	}})
+	mm, _ := m.Update(tea.WindowSizeMsg{Width: 140, Height: 42})
+	m = mm.(Model)
+	mm, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("1")})
+	m = mm.(Model)
+	mm, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("/")})
+	m = mm.(Model)
+	for _, r := range "hi" {
+		mm, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(string(r))})
+		m = mm.(Model)
+	}
+	mm, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = mm.(Model)
+	if cmd == nil {
+		t.Fatal("prompt dispatch returned no command")
+	}
+	if !m.prompting {
+		t.Fatal("prompt dispatch did not set prompting state")
+	}
+	// Drive the async handler to completion synchronously.
+	msg := cmd()
+	mm, _ = m.Update(msg)
+	m = mm.(Model)
+	if m.prompting {
+		t.Fatal("prompting state not cleared after reply")
+	}
+	foundUser, foundAssistant := false, false
+	for _, l := range c.conv {
+		if strings.Contains(l.text, "you> hi") {
+			foundUser = true
+		}
+		if strings.Contains(l.text, "copilot> LLM:hi") {
+			foundAssistant = true
+		}
+	}
+	if !foundUser || !foundAssistant {
+		t.Fatalf("dispatch reply missing from console: %+v", c.conv)
+	}
+}
+
+func TestModelPromptHandlerError(t *testing.T) {
+	c := NewConsole("test")
+	m := NewModel(c, ModelOptions{OnPrompt: func(_ context.Context, _ string) (string, error) {
+		return "", fmt.Errorf("llm down")
+	}})
+	mm, _ := m.Update(tea.WindowSizeMsg{Width: 140, Height: 42})
+	m = mm.(Model)
+	mm, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("1")})
+	m = mm.(Model)
+	mm, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("/")})
+	m = mm.(Model)
+	for _, r := range "q?" {
+		mm, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(string(r))})
+		m = mm.(Model)
+	}
+	mm, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = mm.(Model)
+	if cmd == nil {
+		t.Fatal("expected a prompt command")
+	}
+	mm, _ = m.Update(cmd())
+	m = mm.(Model)
+	if m.quit { // q typed into the prompt must NOT quit the TUI
+		t.Fatal("prompt text was misrouted as a quit key")
+	}
+	found := false
+	for _, l := range c.conv {
+		if strings.Contains(l.text, "copilot unavailable") && strings.Contains(l.text, "llm down") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("handler failure did not degrade to unavailable line: %+v", c.conv)
+	}
+}
+
 // filter (focus drops, filter stays); Esc clears it.
 func TestModelCorrFilterEnterPersistsEscClears(t *testing.T) {
 	m, c := resized(t)

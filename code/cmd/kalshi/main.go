@@ -282,9 +282,18 @@ func main() {
 				return
 			}
 		}
-		cop := copilot.New(copilot.Config{Bus: bus, Store: memStore, Policy: copilot.Policy{
+		askCopCfg := copilot.Config{Bus: bus, Store: memStore, Policy: copilot.Policy{
 			AllowSocket: true, AllowInject: *allowInject, AllowDirectives: *allowDirectives, ProposeTTL: *proposeTTL,
-		}})
+		}}
+		// WIRE-MERGE: --ask local fallback gets the web-search grounding hook
+		// too (no research plane in this path, so no LLM synthesis hook).
+		if wp := buildWebProviders(); len(wp) > 0 {
+			ws := research.NewMultiWebSearcher(wp, memStore, 5*time.Minute)
+			askCopCfg.Search = func(ctx context.Context, query string) ([]domain.FeedObservationPayload, error) {
+				return ws.Search(ctx, query, 5)
+			}
+		}
+		cop := copilot.New(askCopCfg)
 		askCtx, acancel := context.WithTimeout(context.Background(), 30*time.Second)
 		answer, err := runAsk(askCtx, cop, *askStr)
 		acancel()
@@ -491,6 +500,11 @@ func main() {
 			bd         *board
 			researchPl *research.Plane
 			hubPtr     atomic.Pointer[read.BookHub] // late-bound by StartM1 (M4 signal loop books; race-free)
+			// WIRE-MERGE: env-keyed web search adapters + failover searcher
+			// (built once per M1 boot; provider NAMES only are ever logged).
+			webProviders map[string]research.WebProvider
+			webSearcher  *research.MultiWebSearcher
+			llmProviders []research.Provider // chat providers (copilot Complete hook)
 		)
 		providerInflight := map[string]int{}
 		for id, pc := range cfg.Models.Providers {
@@ -531,7 +545,21 @@ func main() {
 			// PROVIDERS-MERGE: build the chat providers for models.primary +
 			// models.ladder (skip missing-key / unknown refs; names only in the
 			// log — NEVER API keys). Zero providers keeps publish-only=true.
-			llmProviders, llmSkipped := buildLLMProviders(cfg)
+			var llmSkipped []string
+			llmProviders, llmSkipped = buildLLMProviders(cfg)
+			// WIRE-MERGE: one web-provider set shared by the plane + copilot
+			// Search hook; the failover searcher is built when any provider is
+			// keyed (names only — never API keys).
+			webProviders = buildWebProviders()
+			if len(webProviders) > 0 {
+				webSearcher = research.NewMultiWebSearcher(webProviders, memStore, 5*time.Minute)
+				names := make([]string, 0, len(webProviders))
+				for n := range webProviders {
+					names = append(names, n)
+				}
+				sort.Strings(names)
+				fmt.Printf("  web: %d search providers active (%s)\n", len(names), strings.Join(names, ", "))
+			}
 			researchPl = research.NewPlane(research.PlaneOptions{
 				Bus:                 bus,
 				Conf:                cfg,
@@ -544,7 +572,8 @@ func main() {
 				BatchMax:            *llmBatchMax,
 				BatchWaitMS:         *llmBatchWaitMS,
 				WebStore:            memStore,
-				Web:                 buildWebProviders(),
+				Web:                 webProviders,
+				EnableLLMAdvisor:    len(llmProviders) > 0,
 				BatchRequestSize:    cfg.Models.BatchRequestSize,
 				LLMFanout:           cfg.Models.Fanout,
 				ProviderMaxInflight: providerInflight,
@@ -818,6 +847,10 @@ func main() {
 				}
 				fmt.Printf("  m2b: memory plane online (vectors=%d)\n", memStore.VectorCount())
 			}
+			// WIRE-MERGE: the runtime copilot — declared at the M1-else scope so
+			// the TUI prompt dispatcher below can reach it (nil when memory is
+			// disabled -> the OnPrompt hook degrades cleanly).
+			var promptCop *copilot.Copilot
 			if memStore != nil {
 				analogFn := func(dom string, f []float32, t time.Time) (memory.AnalogQueryResult, error) {
 					return memStore.AnalogQuery(context.Background(), dom, f, t, 5)
@@ -847,7 +880,24 @@ func main() {
 					AllowSocket: wantSocket, AllowInject: *allowInject,
 					AllowDirectives: *allowDirectives, ProposeTTL: *proposeTTL,
 				}
-				cop := copilot.New(copilot.Config{Bus: bus, Store: memStore, Gov: cl.Governor(), Hub: rt.Hub, Analog: analogFn, Policy: policy})
+				copCfg := copilot.Config{Bus: bus, Store: memStore, Gov: cl.Governor(), Hub: rt.Hub, Analog: analogFn, Policy: policy}
+				// WIRE-MERGE: live LLM synthesis + web-search grounding hooks
+				// (both nil-safe; absent keys leave the deterministic paths).
+				if len(llmProviders) > 0 && researchPl != nil && researchPl.Router != nil {
+					router := researchPl.Router
+					copCfg.Complete = func(ctx context.Context, prompt string) (string, error) {
+						out, _, err := router.Complete(ctx, prompt)
+						return out, err
+					}
+				}
+				if webSearcher != nil {
+					ws := webSearcher
+					copCfg.Search = func(ctx context.Context, query string) ([]domain.FeedObservationPayload, error) {
+						return ws.Search(ctx, query, 5)
+					}
+				}
+				cop := copilot.New(copCfg)
+				promptCop = cop
 				if wantSocket {
 					if _, cerr := app.StartCopilot(runCtx, cop, sockPath); cerr != nil {
 						fmt.Fprintf(os.Stderr, "  copilot: %v\n", cerr)
@@ -866,7 +916,28 @@ func main() {
 				if !rt.View.SetTheme(*tuiTheme) {
 					fmt.Fprintf(os.Stderr, "  tui: unknown theme %q (foxnet|tokyo-night|catppuccin|high-contrast) - using foxnet\n", *tuiTheme)
 				}
-				prog := tui.NewProgram(runCtx, rt.View)
+				// WIRE-MERGE: live CONSOLE prompt -> copilot dispatch (confirm/inject/
+				// directive/inform prefixes; bare text = inform). nil copilot
+				// (memory plane disabled) degrades cleanly instead of crashing.
+				promptFn := func(ctx context.Context, in string) (string, error) {
+					if promptCop == nil {
+						return "", fmt.Errorf("copilot unavailable (memory plane disabled)")
+					}
+					in = strings.TrimSpace(in)
+					switch {
+					case strings.HasPrefix(in, "confirm:"):
+						d, err := promptCop.Affirm(ctx, strings.TrimSpace(strings.TrimPrefix(in, "confirm:")))
+						if err != nil {
+							return "", err
+						}
+						return fmt.Sprintf("directive %s/%s affirmed (Effective=%v)", d.Scope, d.Action, d.Effective), nil
+					case strings.HasPrefix(in, "inform:"), strings.HasPrefix(in, "inject:"), strings.HasPrefix(in, "directive:"):
+						return runAsk(ctx, promptCop, in)
+					default:
+						return runAsk(ctx, promptCop, "inform:"+in)
+					}
+				}
+				prog := tui.NewProgram(runCtx, rt.View, tui.ModelOptions{OnPrompt: promptFn})
 				fmt.Println("  tui: interactive session - press ? for keys, q/Ctrl+C to quit")
 				if _, perr := prog.Run(); perr != nil {
 					fmt.Fprintf(os.Stderr, "  tui: %v\n", perr)
@@ -1224,12 +1295,10 @@ func buildLLMProviders(cfg config.Resolved) ([]research.Provider, []string) {
 	return research.BuildProviders(modelRefs, endpoints)
 }
 
-// buildWebProviders constructs the §10.4 web-search adapters from the env keys
-// (LINKUP_API_KEY/EXA_API_KEY/TINYFISH_API_KEY — NEVER logged) so PlaneOptions.
-// Web only contains providers that are actually enabled; absent keys leave the
-// feed strictly disabled (zero governor spend, zero fallback spam). Per-feed
-// official_domains / max_results / cache_ttl_s flow through the registered
-// FeedSpec into each adapter and the RoutingFetcher (M3H2-AUD-03).
+// buildWebProviders constructs the §10.4/§10.5+WIRE-A web-search adapters from
+// the env keys (EXA/LINKUP/TINYFISH/BRAVE/TAVILY/SERPER_API_KEY — NEVER
+// logged) so PlaneOptions.Web + the copilot Search hook only contain providers
+// that are actually enabled; absent keys leave the feed strictly disabled.
 func buildWebProviders() map[string]research.WebProvider {
 	prov := map[string]research.WebProvider{}
 	if k := os.Getenv("EXA_API_KEY"); k != "" {
@@ -1240,6 +1309,16 @@ func buildWebProviders() map[string]research.WebProvider {
 	}
 	if k := os.Getenv("TINYFISH_API_KEY"); k != "" {
 		prov["web.tinyfish"] = research.NewTinyFishAdapter(k, "https://api.search.tinyfish.ai", nil, 5)
+	}
+	// WIRE-MERGE: three more env-only adapters (default base URLs internal).
+	if k := os.Getenv("BRAVE_API_KEY"); k != "" {
+		prov["web.brave"] = research.NewBraveAdapter(k, "", nil, 5)
+	}
+	if k := os.Getenv("TAVILY_API_KEY"); k != "" {
+		prov["web.tavily"] = research.NewTavilyAdapter(k, "", nil, 5)
+	}
+	if k := os.Getenv("SERPER_API_KEY"); k != "" {
+		prov["web.serper"] = research.NewSerperAdapter(k, "", nil, 5)
 	}
 	return prov
 }

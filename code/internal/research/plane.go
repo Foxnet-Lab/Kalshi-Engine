@@ -65,6 +65,11 @@ type PlaneOptions struct {
 	// V2.9 §15.10.4 shared-slot arbitration with the embed worker.
 	Arbiter        *SlotArbiter // nil = router-private per-provider semaphores only
 	SharedProvider string       // provider name sharing the arbiter slot (e.g. freeinference)
+	// WIRE-MERGE: engage the I4 LLM underwriter advisor (a router-backed second
+	// opinion that can tighten/veto but never exceed deterministic caps) when
+	// models are registered and no explicit Advisor was supplied. Defaults
+	// false — zero behavior change for existing callers/tests.
+	EnableLLMAdvisor bool
 }
 
 // NewPlane assembles the research runtime.
@@ -99,9 +104,17 @@ func NewPlane(o PlaneOptions) *Plane {
 		router.Register(m)
 	}
 
+	// WIRE-MERGE §1: opt-in LLM underwriter advisor (I4 second opinion). Only
+	// engages when models are registered and no explicit Advisor was supplied;
+	// the router is never nil here (NewModelRouter always returns one).
+	advisor := o.Advisor
+	if advisor == nil && o.EnableLLMAdvisor && len(o.Models) > 0 {
+		advisor = NewLLMAdvisor(router, nil)
+	}
+
 	uw := NewUnderwriter(UnderwriterOptions{
 		Bus: bus, HourlyBudget: o.Conf.UWHourlyBudget, Timeout: o.Conf.UWTimeout,
-		BudgetFile: o.BudgetFile, Advisor: o.Advisor, MinDepth: o.MinDepth, MinEdge: o.MinEdge,
+		BudgetFile: o.BudgetFile, Advisor: advisor, MinDepth: o.MinDepth, MinEdge: o.MinEdge,
 		CalConfFloor: o.CalConfFloor, StaticCap: o.StaticCap,
 	})
 

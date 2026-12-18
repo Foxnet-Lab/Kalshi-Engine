@@ -8,6 +8,7 @@ package main
 // and the P3-cadence batching loop parks instead of spinning.
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/x509"
 	"encoding/pem"
@@ -27,7 +28,10 @@ import (
 
 	"github.com/gorilla/websocket"
 
+	"kalshi-v2/internal/audit"
 	"kalshi-v2/internal/config"
+	"kalshi-v2/internal/domain"
+	"kalshi-v2/internal/research"
 )
 
 var bootBin string
@@ -444,5 +448,90 @@ func TestBuildLLMProvidersPartialKeys(t *testing.T) {
 			strings.Contains(v, "SECRET-111") || strings.Contains(v, "SECRET-222") {
 			t.Fatalf("API key leaked into KeyValues()[%q] = %q", k, v)
 		}
+	}
+}
+
+// WIRE-MERGE: buildWebProviders registers all six env-keyed adapters and
+// returns an empty map when no key is present (never logs keys).
+func TestBuildWebProvidersAllSix(t *testing.T) {
+	if got := len(buildWebProviders()); got != 0 {
+		t.Fatalf("no-env providers = %d, want 0", got)
+	}
+	t.Setenv("EXA_API_KEY", "k-exa")
+	t.Setenv("LINKUP_API_KEY", "k-linkup")
+	t.Setenv("TINYFISH_API_KEY", "k-tinyfish")
+	t.Setenv("BRAVE_API_KEY", "k-brave")
+	t.Setenv("TAVILY_API_KEY", "k-tavily")
+	t.Setenv("SERPER_API_KEY", "k-serper")
+	got := buildWebProviders()
+	for _, want := range []string{"web.exa", "web.linkup", "web.tinyfish", "web.brave", "web.tavily", "web.serper"} {
+		if got[want] == nil {
+			t.Fatalf("provider %s not registered with its key set", want)
+		}
+	}
+	if len(got) != 6 {
+		t.Fatalf("providers = %d, want 6: %v", len(got), keysOfWeb(got))
+	}
+}
+
+func keysOfWeb(m map[string]research.WebProvider) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	return out
+}
+
+// llmAdvisorFakeProvider is a router provider that records whether its
+// Complete was reached (the LLM underwriter advisor interrogation).
+type llmAdvisorFakeProvider struct {
+	calls *atomic.Bool
+}
+
+func (p *llmAdvisorFakeProvider) Name() string { return "fake" }
+
+func (p *llmAdvisorFakeProvider) Complete(_ context.Context, _ string) (string, error) {
+	if p.calls != nil {
+		p.calls.Store(true)
+	}
+	return `{"approved":true,"veto":"none","max_contracts":2,"max_price":0.55,"reason":"wire-test"}`, nil
+}
+
+func floatPtr(v float64) *float64 { return &v }
+
+// TestPlaneEnableLLMAdvisor (WIRE-MERGE): EnableLLMAdvisor: true engages the
+// I4 LLM underwriter advisor (the registered model is interrogated during
+// Underwrite); false keeps the deterministic advisory core (no router call).
+func TestPlaneEnableLLMAdvisor(t *testing.T) {
+	bus, err := audit.NewBus(t.TempDir(), "r")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = bus.Close() }()
+
+	run := func(enable bool) bool {
+		called := &atomic.Bool{}
+		pl := research.NewPlane(research.PlaneOptions{
+			Bus: bus,
+			Conf: config.Resolved{
+				UWHourlyBudget: 5,
+				UWTimeout:      10 * time.Second,
+				Models:         config.Models{Primary: "fake"},
+			},
+			Models:           []research.Provider{&llmAdvisorFakeProvider{calls: called}},
+			EnableLLMAdvisor: enable,
+		})
+		mkt := domain.Market{Ticker: "KXT", Series: "KXS", Category: "Sports-NFL", Status: "active", CloseAt: time.Now().UTC().Add(time.Hour)}
+		book := domain.Book{YesBid: floatPtr(0.5), YesAsk: 0.55, YesSize: 100, NoSize: 100}
+		est := domain.CommunicatorEstimatePayload{Probability: 0.5, Confidence: 0.8}
+		_, _ = pl.UW.Underwrite(context.Background(), mkt, book, est, "c-wire")
+		return called.Load()
+	}
+
+	if !run(true) {
+		t.Fatal("EnableLLMAdvisor=true did not engage the LLM advisor (router never called)")
+	}
+	if run(false) {
+		t.Fatal("EnableLLMAdvisor=false called the router — advisor must stay deterministic")
 	}
 }

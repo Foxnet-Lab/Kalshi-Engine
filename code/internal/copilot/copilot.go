@@ -65,6 +65,15 @@ type Config struct {
 	Policy Policy
 	Hub    *read.BookHub // optional (nil = memory-only answers)
 	Analog func(domain string, features []float32, t time.Time) (memory.AnalogQueryResult, error)
+
+	// WIRE-B §1: optional nil-safe LLM synthesis + live web-search hooks.
+	//   Complete synthesizes the operator answer from a compact grounded
+	//   prompt (memory/book/web grounding, no fabrication). nil = the
+	//   deterministic memory/book summary is returned as-is.
+	//   Search performs a live web search for the operator's question
+	//   (P4-gated, 5s bounded, silent on error/empty). nil = memory/book only.
+	Complete func(ctx context.Context, prompt string) (string, error)
+	Search   func(ctx context.Context, query string) ([]domain.FeedObservationPayload, error)
 }
 
 // Copilot is the operator copilot service.
@@ -189,20 +198,72 @@ func (c *Copilot) Inform(ctx context.Context, text, channel string) (string, err
 		}
 	}
 
-	if len(parts) == 0 {
-		if !c.p4Available(ctx) {
-			answer := "P4 reads paused at governor choke (Economy+); memory has no answer to that yet."
-			c.respond(ctx, sid, "query", text, answer, instruments)
-			return answer, nil
-		}
-		answer := "No memory facts or books matched that question. Try naming a domain (nfl, weather, econ) or a ticker."
+	if len(parts) == 0 && !c.p4Available(ctx) {
+		answer := "P4 reads paused at governor choke (Economy+); memory has no answer to that yet."
 		c.respond(ctx, sid, "query", text, answer, instruments)
 		return answer, nil
 	}
-	answer := strings.Join(parts, "\n")
+
+	// WIRE-B §1.2: live web search — P4-gated, 5s bounded, silent degrade on
+	// error/empty (Inform never fails because the search backend is down).
+	var snippets []string
+	if c.cfg.Search != nil && c.p4Available(ctx) {
+		sctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		res, serr := c.cfg.Search(sctx, strings.TrimSpace(text))
+		cancel()
+		if serr == nil {
+			for _, p := range res {
+				if s := strings.TrimSpace(p.Text); s != "" {
+					snippets = append(snippets, s)
+				}
+			}
+		}
+	}
+
+	grounded := strings.Join(parts, "\n")
+	answer := grounded
+	if len(parts) == 0 {
+		answer = "No memory facts or books matched that question. Try naming a domain (nfl, weather, econ) or a ticker."
+	}
+
+	// WIRE-B §1.3: LLM synthesis — fail OPEN to the deterministic summary when
+	// the synthesizer is down or returns nothing (never fail Inform).
+	if c.cfg.Complete != nil {
+		llm, lerr := c.cfg.Complete(ctx, c.buildPrompt(text, grounded, snippets))
+		if lerr == nil && strings.TrimSpace(llm) != "" {
+			answer = strings.TrimSpace(llm)
+		}
+	}
+
 	c.respond(ctx, sid, "query", text, answer, instruments)
 	_ = channel
 	return answer, nil
+}
+
+// buildPrompt assembles the compact grounded synthesizer prompt: the operator
+// question plus ONLY the supplied memory/book facts and web snippets — the LLM
+// is instructed to cite exclusively those and to refuse to fabricate.
+func (c *Copilot) buildPrompt(question, grounded string, snippets []string) string {
+	var b strings.Builder
+	b.WriteString("You are the Kalshi engine's operator copilot. Answer the operator's question ")
+	b.WriteString("using ONLY the supplied facts below. Do not fabricate: cite only what is supplied ")
+	b.WriteString("and say when nothing covers the question.\n\n")
+	fmt.Fprintf(&b, "QUESTION: %s\n\n", strings.TrimSpace(question))
+	b.WriteString("MEMORY/BOOK GROUNDING:\n")
+	if grounded == "" {
+		b.WriteString("(none)\n")
+	} else {
+		b.WriteString(grounded + "\n")
+	}
+	b.WriteString("\nWEB SNIPPETS:\n")
+	if len(snippets) == 0 {
+		b.WriteString("(none)\n")
+	} else {
+		for _, s := range snippets {
+			fmt.Fprintf(&b, "- %s\n", s)
+		}
+	}
+	return b.String()
 }
 
 // Inject appends an operator fact (source_tier = "operator", §17.4) that is
