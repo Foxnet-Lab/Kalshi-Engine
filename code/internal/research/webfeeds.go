@@ -54,10 +54,6 @@ func (r *RoutingFetcher) Fetch(ctx context.Context, spec FeedSpec) ([]domain.Fee
 		}
 		return nil, ErrNoTarget
 	case strings.HasPrefix(spec.Kind, "web."):
-		p, ok := r.web[spec.Kind]
-		if !ok || p == nil {
-			return nil, ErrNoTarget // strictly disabled (no provider wired / no key)
-		}
 		query := renderQuery(spec.QueryTemplate, spec.ID)
 		cacheKey := "web:" + spec.ID + ":" + hashQuery(query)
 		// Per-feed cache TTL (feeds.<id>.cache_ttl_s) overrides the global.
@@ -73,7 +69,11 @@ func (r *RoutingFetcher) Fetch(ctx context.Context, spec FeedSpec) ([]domain.Fee
 				}
 			}
 		}
-		obs, err := p.Fetch(ctx, spec, query)
+		// WIRE-A §2: web.auto delegates through the deterministic priority
+		// order; a specific web.* kind tries its provider first, then falls
+		// back across other keyed web.* providers (unkeyed / 429 / 5xx /
+		// timeout).
+		obs, err := r.fetchWebWithFallback(ctx, spec, query)
 		if err != nil {
 			return nil, err
 		}
