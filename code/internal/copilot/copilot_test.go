@@ -6,6 +6,7 @@ package copilot
 
 import (
 	"context"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
@@ -244,6 +245,16 @@ func TestConfirmSocketUnreachable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Listen() Chmods the socket to 0600 immediately after bind; the dial probe
+	// above can observe the pre-Chmod 0777&~umask mode. Settle briefly so the
+	// M2BC-AUD-02 mode assertion is not racy.
+	deadline := time.Now().Add(2 * time.Second)
+	for fi.Mode().Perm() != 0o600 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+		if fi, err = os.Stat(sock); err != nil {
+			break
+		}
+	}
 	if fi.Mode().Perm() != 0o600 {
 		t.Fatalf("socket mode = %o, want 0600 (M2BC-AUD-02)", fi.Mode().Perm())
 	}
@@ -338,5 +349,144 @@ func TestAskThenConfirmOverSocketNoEngine(t *testing.T) {
 	r, err = cl.Send(Msg{Kind: "affirm", ActionID: "dir-ask"})
 	if err != nil || !strings.Contains(r.Text, "affirmed") {
 		t.Fatalf("confirm = %q err=%v", r.Text, err)
+	}
+}
+
+// WIRE-B: Search + Complete hooks — nil-safe, P4-gated, bounded, and fail open
+// (Inform never fails because an LLM/web backend is down).
+
+func TestInformSearchAndCompleteSynthesis(t *testing.T) {
+	ctx := context.Background()
+	s := mustStore(t)
+	bus, _ := audit.NewBus(t.TempDir(), "r")
+	defer func() { _ = bus.Close() }()
+	var searched []string
+	var gotPrompt string
+	completeCalls := 0
+	cop := New(Config{
+		Bus: bus, Store: s, Gov: fakeGate{level: exchange.Nominal}, Policy: openPolicy(),
+		Search: func(_ context.Context, query string) ([]domain.FeedObservationPayload, error) {
+			searched = append(searched, query)
+			return []domain.FeedObservationPayload{{FeedID: "web.x", Key: "q", Text: "Kamara ankle limited", Source: "web"}}, nil
+		},
+		Complete: func(_ context.Context, prompt string) (string, error) {
+			completeCalls++
+			gotPrompt = prompt
+			return "LLM ANSWER", nil
+		},
+	})
+	if _, err := cop.Inject(ctx, "sports.nfl", "player", "kamara", "injury", map[string]any{"text": "ankle"}, "ankle"); err != nil {
+		t.Fatal(err)
+	}
+	ans, err := cop.Inform(ctx, "sports kamara status?", "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ans != "LLM ANSWER" {
+		t.Fatalf("inform = %q, want LLM ANSWER", ans)
+	}
+	if completeCalls != 1 {
+		t.Fatalf("complete calls = %d, want 1", completeCalls)
+	}
+	if len(searched) != 1 || !strings.Contains(searched[0], "kamara") {
+		t.Fatalf("search queries = %v", searched)
+	}
+	for _, want := range []string{"QUESTION:", "MEMORY/BOOK GROUNDING:", "ankle", "WEB SNIPPETS:", "Kamara ankle limited"} {
+		if !strings.Contains(gotPrompt, want) {
+			t.Fatalf("grounded prompt missing %q:\n%s", want, gotPrompt)
+		}
+	}
+	// Same response/action events + persistence as the non-hook path.
+	actions, err := s.CopilotActions(50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(actions) == 0 {
+		t.Fatal("no copilot_actions persisted")
+	}
+}
+
+func TestInformCompleteFailOpen(t *testing.T) {
+	ctx := context.Background()
+	s := mustStore(t)
+	bus, _ := audit.NewBus(t.TempDir(), "r")
+	defer func() { _ = bus.Close() }()
+	completeCalls := 0
+	cop := New(Config{
+		Bus: bus, Store: s, Gov: fakeGate{level: exchange.Nominal}, Policy: openPolicy(),
+		Complete: func(_ context.Context, _ string) (string, error) {
+			completeCalls++
+			return "", errors.New("llm down")
+		},
+	})
+	if _, err := cop.Inject(ctx, "sports.nfl", "player", "kamara", "injury", map[string]any{"text": "ankle"}, "ankle"); err != nil {
+		t.Fatal(err)
+	}
+	ans, err := cop.Inform(ctx, "sports kamara?", "test")
+	if err != nil {
+		t.Fatalf("Inform must not fail on Complete downtime: %v", err)
+	}
+	if !strings.Contains(ans, "ankle") {
+		t.Fatalf("fail-open answer lost the grounded facts: %q", ans)
+	}
+	if completeCalls != 1 {
+		t.Fatalf("complete calls = %d, want 1", completeCalls)
+	}
+}
+
+func TestInformSearchDegradesSilentlyOnError(t *testing.T) {
+	ctx := context.Background()
+	s := mustStore(t)
+	bus, _ := audit.NewBus(t.TempDir(), "r")
+	defer func() { _ = bus.Close() }()
+	var gotPrompt string
+	cop := New(Config{
+		Bus: bus, Store: s, Gov: fakeGate{level: exchange.Nominal}, Policy: openPolicy(),
+		Search: func(_ context.Context, _ string) ([]domain.FeedObservationPayload, error) {
+			return nil, errors.New("net dead")
+		},
+		Complete: func(_ context.Context, prompt string) (string, error) {
+			gotPrompt = prompt
+			return "SYNTH", nil
+		},
+	})
+	if _, err := cop.Inject(ctx, "sports.nfl", "player", "kamara", "injury", map[string]any{"text": "ankle"}, "ankle"); err != nil {
+		t.Fatal(err)
+	}
+	ans, err := cop.Inform(ctx, "sports kamara?", "test")
+	if err != nil || ans != "SYNTH" {
+		t.Fatalf("search error must degrade silently: ans=%q err=%v", ans, err)
+	}
+	if !strings.Contains(gotPrompt, "WEB SNIPPETS:\n(none)") {
+		t.Fatalf("prompt should show empty snippets on search error:\n%s", gotPrompt)
+	}
+}
+
+func TestInformSearchP4Gated(t *testing.T) {
+	ctx := context.Background()
+	s := mustStore(t) // empty store: no memory parts
+	bus, _ := audit.NewBus(t.TempDir(), "r")
+	defer func() { _ = bus.Close() }()
+	searchCalls := 0
+	cop := New(Config{
+		Bus: bus, Store: s, Gov: fakeGate{level: exchange.Economy}, Policy: openPolicy(),
+		Search: func(_ context.Context, _ string) ([]domain.FeedObservationPayload, error) {
+			searchCalls++
+			return nil, nil
+		},
+		Complete: func(_ context.Context, _ string) (string, error) {
+			t.Fatal("Complete must not be called at Economy choke")
+			return "", nil
+		},
+	})
+	ans, err := cop.Inform(ctx, "something new?", "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(ans, "P4 reads paused") {
+		t.Fatalf("answer = %q, want P4 pause note", ans)
+	}
+	if searchCalls != 0 {
+		t.Fatalf("search called %d times at Economy choke, want 0", searchCalls)
 	}
 }

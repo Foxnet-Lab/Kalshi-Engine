@@ -19,6 +19,7 @@ package tui
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/charmbracelet/bubbles/textinput"
@@ -42,6 +43,16 @@ const (
 	focusFilter           // AGENTS tab: correlation_id filter
 )
 
+// PromptHandler dispatches a CONSOLE prompt to the live copilot/LLM and
+// returns the rendered reply. Returning an error (or empty text) degrades to a
+// "copilot unavailable" line — the TUI never crashes on a handler failure.
+type PromptHandler func(ctx context.Context, input string) (string, error)
+
+// ModelOptions configures the interactive model.
+type ModelOptions struct {
+	OnPrompt PromptHandler // nil = local echo/no-op (backward compatible)
+}
+
 // Model is the Bubble Tea interactive model wrapping a *Console.
 type Model struct {
 	console *Console
@@ -51,15 +62,26 @@ type Model struct {
 	height   int
 	ready    bool
 
+	ctx       context.Context // used by the prompt handler (NewProgram: runCtx)
+	onPrompt  PromptHandler   // optional live copilot dispatch (nil = no-op)
+	prompting bool            // a prompt reply is in flight (hint bar)
+
 	themeName string // active theme name (refreshed each render; for hint bar)
 	helpOpen  bool   // centered keybinding help overlay
 	focus     focusMode
 
-	prompt textinput.Model // CONSOLE copilot prompt (submit is post-BT-B)
+	prompt textinput.Model // CONSOLE copilot prompt (WIRE-B: dispatched on Enter)
 	filter textinput.Model // AGENTS correlation_id filter
 
 	quit    bool     // set when q/Ctrl+C requested (telegraphs tea.Quit to tests)
 	lastTab TabIndex // last tab selected via mouse press (test visibility)
+}
+
+// promptResultMsg carries one async copilot reply back into the model.
+type promptResultMsg struct {
+	input string
+	text  string
+	err   error
 }
 
 // refreshMsg kicks one non-blocking console re-render.
@@ -69,9 +91,14 @@ type refreshMsg time.Time
 // program exits on a system signal (ctx done — clean SIGTERM shutdown) or when
 // the operator quits (q / Ctrl+C). Alt-screen + mouse cell motion are enabled;
 // the terminal is restored by Bubble Tea on exit.
-func NewProgram(ctx context.Context, c *Console) *tea.Program {
+func NewProgram(ctx context.Context, c *Console, opts ...ModelOptions) *tea.Program {
+	m := NewModel(c, opts...)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	m.ctx = ctx
 	return tea.NewProgram(
-		NewModel(c),
+		m,
 		tea.WithAltScreen(),
 		tea.WithMouseCellMotion(),
 		tea.WithContext(ctx),
@@ -79,15 +106,19 @@ func NewProgram(ctx context.Context, c *Console) *tea.Program {
 }
 
 // NewModel builds the interactive model (tests construct it directly).
-func NewModel(c *Console) Model {
+func NewModel(c *Console, opts ...ModelOptions) Model {
 	if c == nil {
 		c = NewConsole("")
 	}
 	m := Model{
 		console:   c,
+		ctx:       context.Background(),
 		themeName: c.ThemeName(),
 		prompt:    textinput.New(),
 		filter:    textinput.New(),
+	}
+	if len(opts) > 0 {
+		m.onPrompt = opts[0].OnPrompt
 	}
 	m.prompt.Placeholder = "ask the copilot… (Enter submits, Esc cancels)"
 	m.filter.Placeholder = "corr filter"
@@ -134,8 +165,41 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.updateKey(msg)
 	case tea.MouseMsg:
 		return m.updateMouse(msg)
+	case promptResultMsg:
+		return m.updatePromptResult(msg)
 	}
 	return m, nil
+}
+
+// submitPrompt runs the optional copilot handler off the UI goroutine so a
+// slow LLM never blocks the TUI or the audit bus.
+func (m Model) submitPrompt(input string) tea.Cmd {
+	handler := m.onPrompt
+	ctx := m.ctx
+	return func() tea.Msg {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		text, err := handler(ctx, input)
+		return promptResultMsg{input: input, text: strings.TrimSpace(text), err: err}
+	}
+}
+
+// updatePromptResult renders one async copilot reply into the CONSOLE pane.
+func (m Model) updatePromptResult(msg promptResultMsg) (tea.Model, tea.Cmd) {
+	m.prompting = false
+	if m.console != nil {
+		if msg.err != nil || msg.text == "" {
+			reason := "no reply"
+			if msg.err != nil {
+				reason = msg.err.Error()
+			}
+			m.console.pushAssistantLine("(copilot unavailable: " + reason + ")")
+		} else {
+			m.console.pushAssistantLine(msg.text)
+		}
+	}
+	return m.refresh(), nil
 }
 
 // updateSize handles adaptive resize: Console.SetSize + viewport resize.
@@ -232,9 +296,20 @@ func (m Model) updateInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.filter.Blur()
 			return m.refresh(), nil
 		}
-		// TUI-BT-B: CONSOLE prompt capture only — submission over the copilot
-		// socket is post-BT-B. Unfocus and clear.
-		m.dropInput()
+		// CONSOLE prompt: dispatch to the optional live copilot handler
+		// (async; never blocks the UI). With no handler this degrades to a
+		// local echo/no-op — backward compatible.
+		input := strings.TrimSpace(m.prompt.Value())
+		m.focus = focusNone
+		m.prompt.Blur()
+		m.prompt.SetValue("")
+		if m.console != nil {
+			m.console.pushUserLine(input)
+		}
+		if m.onPrompt != nil && input != "" {
+			m.prompting = true
+			return m, m.submitPrompt(input)
+		}
 		return m.refresh(), nil
 	}
 	var cmd tea.Cmd
@@ -309,9 +384,41 @@ func (m Model) bottomBar() string {
 	case focusFilter:
 		line = "corr> " + m.filter.View()
 	default:
-		line = fmt.Sprintf("1-6 tabs · Tab cycle · j/k scroll · t theme(%s) · / search · ? help · q quit", m.themeName)
+		if m.prompting {
+			line = fmt.Sprintf("copilot thinking… · t theme(%s) · ? help · q quit", m.themeName)
+		} else {
+			line = fmt.Sprintf("1-6 tabs · Tab cycle · j/k scroll · t theme(%s) · / search · ? help · q quit", m.themeName)
+		}
 	}
 	return lipgloss.NewStyle().MaxWidth(m.width).Foreground(th.Text).Render(line)
+}
+
+// pushUserLine prepends one operator prompt line to the CONSOLE conversation
+// (WIRE-B: the TUI renders locally echoed prompts; bus copilot events continue
+// to flow through the normal OnEvent path). Never blocks the audit bus.
+func (c *Console) pushUserLine(text string) {
+	if text == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.conv = append([]convLine{{at: time.Now().Format("15:04:05"), text: "you> " + text}}, c.conv...)
+	if len(c.conv) > 30 {
+		c.conv = c.conv[:30]
+	}
+}
+
+// pushAssistantLine prepends one copilot reply line to the CONSOLE conversation.
+func (c *Console) pushAssistantLine(text string) {
+	if text == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.conv = append([]convLine{{at: time.Now().Format("15:04:05"), text: "copilot> " + text}}, c.conv...)
+	if len(c.conv) > 30 {
+		c.conv = c.conv[:30]
+	}
 }
 
 // helpOverlay is the centered keybinding help box (covers the whole screen).
