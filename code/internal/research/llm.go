@@ -27,9 +27,28 @@ type Provider interface {
 	Complete(ctx context.Context, prompt string) (string, error)
 }
 
+// BatchProvider is the OPTIONAL §10.6.1 transport-batch contract: one chat
+// completion carrying a JSON array of labelled contexts, returning one output
+// per input prompt. Providers that do not implement it fall back cleanly to
+// per-prompt Complete calls (the pipeline enforces per-item validation and the
+// batch-parse circuit breaker either way).
+type BatchProvider interface {
+	CompleteBatch(ctx context.Context, prompts []string) ([]string, error)
+}
+
 // ErrAllModelsDown is returned when the whole ladder is cooling/breaker-open
 // (the pipeline degrades to publish-only instead of blocking).
 var ErrAllModelsDown = fmt.Errorf("llm: all models down")
+
+// ErrBatchUnsupported is returned by BatchComplete when no registered provider
+// implements BatchProvider — the caller falls back to per-prompt Complete.
+var ErrBatchUnsupported = fmt.Errorf("llm: no provider implements BatchProvider")
+
+// ErrModelBusy is returned when every provider in the ladder was REFUSED (a
+// sibling's cooldown / breaker-open / inflight cap) without a single provider
+// call — a transient: the caller may retry shortly. Distinct from
+// ErrAllModelsDown (every provider was CALLED and failed).
+var ErrModelBusy = fmt.Errorf("llm: all models busy (cooling/inflight), none called")
 
 // RouterConfig has the §18.7 defaults baked in (the zero value is valid).
 type RouterConfig struct {
@@ -41,6 +60,11 @@ type RouterConfig struct {
 	HalfOpenEvery time.Duration // half-open probe cadence (default 30s)
 	BaseBackoff   time.Duration // default 500ms
 	MaxBackoff    time.Duration // default 30s
+	// MaxInflight caps CONCURRENT in-flight calls PER PROVIDER (§10.6.2):
+	// model name -> provider.max_inflight. Providers absent from the map use
+	// the default of 1 (single-slot; e.g. freeinference.org). Multi-slot
+	// providers register up to 4.
+	MaxInflight map[string]int
 }
 
 func (c *RouterConfig) defaults() {
@@ -78,11 +102,13 @@ type ModelRouter struct {
 	mu        sync.Mutex
 	providers map[string]Provider
 	states    map[string]*modelState
+	inflight  map[string]chan struct{} // per-provider concurrency caps (§10.6.2)
 }
 
 func NewModelRouter(cfg RouterConfig, bus *audit.Bus) *ModelRouter {
 	cfg.defaults()
-	return &ModelRouter{cfg: cfg, bus: bus, providers: map[string]Provider{}, states: map[string]*modelState{}}
+	return &ModelRouter{cfg: cfg, bus: bus, providers: map[string]Provider{},
+		states: map[string]*modelState{}, inflight: map[string]chan struct{}{}}
 }
 
 // Register adds a provider to the route table (primary/ladder names must match).
@@ -157,6 +183,7 @@ func (r *ModelRouter) canTryLocked(name string, now time.Time) bool {
 // moves to the next model.
 func (r *ModelRouter) Complete(ctx context.Context, prompt string) (string, Provider, error) {
 	backoff := r.cfg.BaseBackoff
+	called := false
 	for _, name := range r.order() {
 		if ctx.Err() != nil {
 			return "", nil, ctx.Err()
@@ -166,9 +193,16 @@ func (r *ModelRouter) Complete(ctx context.Context, prompt string) (string, Prov
 			continue
 		}
 		if !r.claimTry(name) { // atomic claim incl. the single half-open probe slot
+			continue // busy (cooldown/breaker/inflight) — not a provider failure
+		}
+		// §10.6.2: per-provider inflight cap (default 1) — calls serialize on a
+		// 1-slot provider regardless of fan-out.
+		if !r.acquireSlot(ctx, name) {
 			continue
 		}
+		called = true
 		out, err := p.Complete(ctx, prompt)
+		r.releaseSlot(name)
 		if err == nil {
 			r.markSuccess(name)
 			return out, p, nil
@@ -181,6 +215,9 @@ func (r *ModelRouter) Complete(ctx context.Context, prompt string) (string, Prov
 		}
 		backoff = nextBackoff(backoff, r.cfg.BaseBackoff, r.cfg.MaxBackoff)
 	}
+	if !called {
+		return "", nil, ErrModelBusy // nothing was tried (transient contention)
+	}
 	return "", nil, ErrAllModelsDown
 }
 
@@ -189,6 +226,90 @@ func (r *ModelRouter) provider(name string) (Provider, bool) {
 	defer r.mu.Unlock()
 	p, ok := r.providers[name]
 	return p, ok
+}
+
+// providerCap returns the per-provider inflight cap (§10.6.2; default 1).
+func (r *ModelRouter) providerCap(name string) int {
+	if c := r.cfg.MaxInflight[name]; c > 0 {
+		return c
+	}
+	return 1
+}
+
+// semaphore lazily builds the per-provider concurrency gate.
+func (r *ModelRouter) semaphore(name string) chan struct{} {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	sem, ok := r.inflight[name]
+	if !ok {
+		sem = make(chan struct{}, r.providerCap(name))
+		r.inflight[name] = sem
+	}
+	return sem
+}
+
+// acquireSlot blocks until one in-flight slot frees on the provider or ctx
+// dies (returns false on cancellation — the caller just skips the provider).
+func (r *ModelRouter) acquireSlot(ctx context.Context, name string) bool {
+	select {
+	case r.semaphore(name) <- struct{}{}:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func (r *ModelRouter) releaseSlot(name string) {
+	<-r.semaphore(name)
+}
+
+// BatchComplete sends ONE batched completion ([]string in = per-item prompts,
+// []string out = per-item responses) through the first AVAILABLE provider that
+// implements BatchProvider — a batch claims a single provider slot and the
+// existing breaker/cooldown machinery applies. Fallback to per-prompt
+// Complete + per-item validation + the batch-parse circuit breaker live in the
+// pipeline (§10.6.1). Returns ErrBatchUnsupported when no registered provider
+// can batch.
+func (r *ModelRouter) BatchComplete(ctx context.Context, prompts []string) ([]string, Provider, error) {
+	backoff := r.cfg.BaseBackoff
+	called := false
+	for _, name := range r.order() {
+		if ctx.Err() != nil {
+			return nil, nil, ctx.Err()
+		}
+		p, ok := r.provider(name)
+		if !ok {
+			continue
+		}
+		bp, ok := p.(BatchProvider)
+		if !ok {
+			continue // provider cannot honour the batch contract; next
+		}
+		if !r.claimTry(name) {
+			continue
+		}
+		if !r.acquireSlot(ctx, name) {
+			continue
+		}
+		called = true
+		out, err := bp.CompleteBatch(ctx, prompts)
+		r.releaseSlot(name)
+		if err == nil {
+			r.markSuccess(name)
+			return out, p, nil
+		}
+		next := r.markFailure(name)
+		open := r.breakerOpen(name)
+		r.emitErr(name, err, open, next, backoff)
+		if !sleepJitter(ctx, backoff) {
+			return nil, nil, ctx.Err()
+		}
+		backoff = nextBackoff(backoff, r.cfg.BaseBackoff, r.cfg.MaxBackoff)
+	}
+	if !called {
+		return nil, nil, ErrModelBusy
+	}
+	return nil, nil, ErrBatchUnsupported
 }
 
 // claimTry decides whether THIS caller may attempt a model, atomically
