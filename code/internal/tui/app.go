@@ -51,6 +51,9 @@ type PromptHandler func(ctx context.Context, input string) (string, error)
 // ModelOptions configures the interactive model.
 type ModelOptions struct {
 	OnPrompt PromptHandler // nil = local echo/no-op (backward compatible)
+	// Playback is the optional sim playback transport (v2.10 SIM-B). nil =
+	// no playback chip/keybindings (backward compatible).
+	Playback PlaybackController
 }
 
 // Model is the Bubble Tea interactive model wrapping a *Console.
@@ -65,6 +68,9 @@ type Model struct {
 	ctx       context.Context // used by the prompt handler (NewProgram: runCtx)
 	onPrompt  PromptHandler   // optional live copilot dispatch (nil = no-op)
 	prompting bool            // a prompt reply is in flight (hint bar)
+
+	playback  PlaybackController // v2.10 SIM-B: optional sim transport handle
+	playState PlaybackState      // last Snapshot, refreshed each render/tick
 
 	themeName string // active theme name (refreshed each render; for hint bar)
 	helpOpen  bool   // centered keybinding help overlay
@@ -119,6 +125,10 @@ func NewModel(c *Console, opts ...ModelOptions) Model {
 	}
 	if len(opts) > 0 {
 		m.onPrompt = opts[0].OnPrompt
+		m.playback = opts[0].Playback
+		if m.playback != nil {
+			m.playState = m.playback.Snapshot()
+		}
 	}
 	m.prompt.Placeholder = "ask the copilot… (Enter submits, Esc cancels)"
 	m.filter.Placeholder = "corr filter"
@@ -141,6 +151,9 @@ func refreshCmd() tea.Cmd {
 func (m Model) refresh() Model {
 	if m.console == nil {
 		return m
+	}
+	if m.playback != nil {
+		m.playState = m.playback.Snapshot()
 	}
 	atBottom := m.viewport.AtBottom()
 	m.viewport.SetContent(m.console.Render())
@@ -262,6 +275,21 @@ func (m Model) updateKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, nil // "/" is a no-op outside CONSOLE/AGENTS
 		}
 		return m.refresh(), textinput.Blink
+	case "p", "[", "]", ".":
+		// v2.10 SIM-B transport keys (no-op when no Playback controller).
+		if m.playback != nil {
+			switch msg.String() {
+			case "p":
+				m.playback.TogglePause()
+			case "]":
+				m.playback.Faster()
+			case "[":
+				m.playback.Slower()
+			case ".":
+				m.playback.StepOnce()
+			}
+		}
+		return m.refresh(), nil
 	}
 	// Scroll-only keys: never refresh (the viewport content is unchanged), so
 	// the scroll offset is preserved exactly.
@@ -389,8 +417,27 @@ func (m Model) bottomBar() string {
 		} else {
 			line = fmt.Sprintf("1-6 tabs · Tab cycle · j/k scroll · t theme(%s) · / search · ? help · q quit", m.themeName)
 		}
+		if m.playback != nil && m.playState.Active {
+			line += " · " + playbackChip(m.playState)
+		}
 	}
 	return lipgloss.NewStyle().MaxWidth(m.width).Foreground(th.Text).Render(line)
+}
+
+// playbackChip renders the compact sim transport status ("⏸ SIM LIVE·LLM 2x 120/300").
+func playbackChip(s PlaybackState) string {
+	glyph := "▶"
+	if s.Paused {
+		glyph = "⏸"
+	}
+	mode := PlaybackModeOffline
+	switch s.Mode {
+	case PlaybackModeLiveLLM:
+		mode = "LIVE·LLM"
+	case PlaybackModeLiveAll:
+		mode = "LIVE·ALL"
+	}
+	return fmt.Sprintf("%s sim %s %gx %d/%d", glyph, mode, s.Speed, s.Current, s.Total)
 }
 
 // pushUserLine prepends one operator prompt line to the CONSOLE conversation
@@ -424,7 +471,7 @@ func (c *Console) pushAssistantLine(text string) {
 // helpOverlay is the centered keybinding help box (covers the whole screen).
 func (m Model) helpOverlay() string {
 	th := m.console.Theme()
-	const helpText = `KALSHI ENGINE · TUI KEYS
+	helpText := `KALSHI ENGINE · TUI KEYS
 
 1-6        jump to tab (CONSOLE MEMORY AGENTS STATUS TRADES CALIBRATION)
 Tab        next tab · Shift+Tab previous tab
@@ -434,6 +481,12 @@ t          cycle theme (foxnet → tokyo-night → catppuccin → high-contrast)
 /          CONSOLE: copilot prompt · AGENTS: corr filter (Esc clears)
 ?          toggle this help · 0 also toggles help
 q / Ctrl+C quit (restores terminal; engine shuts down cleanly)`
+	if m.playback != nil {
+		helpText += `
+
+SIM PLAYBACK (v2.10)
+p          pause / resume · [ ] slower / faster · . step one frame`
+	}
 	box := lipgloss.NewStyle().
 		Border(lipgloss.RoundedBorder()).
 		BorderForeground(th.Primary).
