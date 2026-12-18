@@ -54,6 +54,13 @@ type Console struct {
 
 	telemetryCollector *Collector
 	calibrator         calib.Calibrator
+
+	// TUI-BT-A: adaptive themed layout state.
+	theme     Theme    // active semantic theme (default foxnet)
+	themeName string   // preset name ("" = foxnet)
+	width     int      // SetSize width (0 = legacy Render path)
+	height    int      // SetSize height (0 = unbounded)
+	tabHits   []tabHit // tab-bar column bounds recorded by the last RenderAt
 }
 
 type convLine struct {
@@ -71,6 +78,8 @@ func NewConsole(runID string) *Console {
 		mem:       NewMemoryView(),
 		cop:       NewCopilotView(),
 		cal:       NewCalibrationView(),
+		theme:     foxnetTheme,
+		themeName: foxnetTheme.Name,
 	}
 }
 
@@ -147,11 +156,21 @@ func (c *Console) UpsertCalibration(m calib.LaneMetrics) {
 // SetLaneMetrics is an alias for SetCalibration.
 func (c *Console) SetLaneMetrics(metrics []calib.LaneMetrics) { c.SetCalibration(metrics) }
 
-// Render returns the full console frame (header + tab bar + active tab body).
+// Render returns the full console frame. Backward-compatible: without a
+// SetSize() the legacy fixed layout is used byte-for-byte (all existing tests
+// rely on it); once a size is set it delegates to the adaptive RenderAt path.
 func (c *Console) Render() string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	var b strings.Builder
+	if c.width > 0 {
+		return c.renderFrameLocked(c.width, c.height)
+	}
+	return c.renderLegacyLocked()
+}
+
+// mergedStatusLocked merges the attached telemetry collector + calibrator into
+// the collector Status (c.mu held).
+func (c *Console) mergedStatusLocked() (Status, TelemetrySnapshot) {
 	st := c.collector.Snapshot()
 	if c.telemetryCollector != nil {
 		ext := c.telemetryCollector.Snapshot()
@@ -179,6 +198,13 @@ func (c *Console) Render() string {
 		tele.Calibration = collectTelemetry(nil, c.calibrator).Calibration
 	}
 	st.Calibration = tele.Calibration
+	return st, tele
+}
+
+// renderLegacyLocked is the original fixed-width renderer (c.mu held).
+func (c *Console) renderLegacyLocked() string {
+	var b strings.Builder
+	st, tele := c.mergedStatusLocked()
 	head := headerStyle.Render(fmt.Sprintf("KALSHI ENGINE · run=%s · ws=%s · choke=%s · hot=%d",
 		c.run, st.WSState, st.Choke, st.Hot))
 	b.WriteString(head + "\n")
@@ -213,6 +239,7 @@ func (c *Console) Render() string {
 	return b.String()
 }
 
+// renderConsole renders the CONSOLE tab body (legacy fixed layout).
 func (c *Console) renderConsole() string {
 	var b strings.Builder
 	b.WriteString("┌─ CONSOLE · copilot ────────────────────────────────\n")

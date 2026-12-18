@@ -126,6 +126,22 @@ func classify(ev domain.Event) (AgentID, string, bool) {
 		return AgentEmbedder, string(ev.Type), true
 	case domain.EvCopilotRequest, domain.EvCopilotResponse, domain.EvCopilotAction, domain.EvDirective:
 		return AgentCopilot, classifyCopilot(ev), true
+	case domain.EvLLMBatch:
+		if p, ok := ev.Payload.(domain.LLMBatchPayload); ok {
+			return AgentResearch, fmt.Sprintf("llm.batch id=%s size=%d model=%s hash=%s", orDash(p.BatchID), p.Size, orDash(p.Model), shortHash(p.PromptHash)), true
+		}
+	case domain.EvLLMBatchDegraded:
+		if p, ok := ev.Payload.(domain.LLMBatchDegradedPayload); ok {
+			return AgentResearch, fmt.Sprintf("llm.batch.degraded provider=%s fails=%d size=%d", orDash(p.Provider), p.ConsecutiveFailures, p.BatchRequestSize), true
+		}
+	case domain.EvEmbedHeartbeat:
+		if p, ok := ev.Payload.(domain.EmbedHeartbeatPayload); ok {
+			return AgentEmbedder, fmt.Sprintf("embed.heartbeat pending=%d inflight=%d dropped=%d", p.QueueDepth, p.Inflight, p.DroppedTotal), true
+		}
+	case domain.EvEmbedDegraded:
+		if p, ok := ev.Payload.(domain.EmbedDegradedPayload); ok {
+			return AgentEmbedder, fmt.Sprintf("embed.degraded %s depth=%d", orDash(p.Reason), p.QueueDepth), true
+		}
 	}
 	return "", "", false
 }
@@ -186,6 +202,25 @@ func paneColor(aid AgentID) string {
 		return "\x1b[38;5;208m" // orange
 	}
 	return ""
+}
+
+// PaneLines returns up to max newest-first text lines for one pane's cards
+// (respecting the correlation filter) — the adaptive AGENTS grid consumer.
+func (v *AgentsView) PaneLines(aid AgentID, max int) []string {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	lines := v.ring[aid]
+	out := make([]string, 0, max)
+	for _, l := range lines {
+		if v.filterCorr != "" && l.Corr != v.filterCorr {
+			continue
+		}
+		out = append(out, fmt.Sprintf("%s %s %s| %s", l.At, l.Ticker, l.Corr, l.Text))
+		if max > 0 && len(out) >= max {
+			break
+		}
+	}
+	return out
 }
 
 // Render returns the multi-pane AGENTS block (fixed-width; pure).

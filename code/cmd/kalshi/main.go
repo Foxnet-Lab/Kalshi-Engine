@@ -59,6 +59,8 @@ func main() {
 		tierFlag        = flag.String("tier", "basic", "fallback account tier (§18.6; live discovery wins when available)")
 		m1On            = flag.Bool("m1", false, "enable M1 runtime: book hub + persistent WS + sweeper + governor levers (needs --ws-url or a derivable base)")
 		m2On            = flag.Bool("m2", false, "enable M2 research plane: context assembler + /live_data feeds + LLM pipeline + underwriter + AGENTS tab")
+		tuiOn           = flag.Bool("tui", false, "enable the Bubble Tea interactive TUI (requires --m1; off = headless/daemon soak logs)")
+		tuiTheme        = flag.String("tui-theme", "foxnet", "TUI theme preset: foxnet|tokyo-night|catppuccin|high-contrast")
 		configPath      = flag.String("config", config.DefaultPath(), "config file path (§18.1: ~/.kalshi/config.json by default)")
 		uwBudget        = flag.Int("uw-hourly-budget", 5, "approved placements per rolling hour, persisted (I4, §18.3)")
 		uwTimeout       = flag.Duration("uw-timeout", 10*time.Second, "underwriter advisory timeout -> fail-open to static caps + banner (I4, §18.3)")
@@ -422,6 +424,9 @@ func main() {
 	// shutdown signal, then tears down cleanly.
 	if *m2On && !*m1On {
 		fmt.Println("  m2: WARN --m2 requires --m1 (research books come from the M1 hub); --m2 ignored")
+	}
+	if *tuiOn && !*m1On {
+		fmt.Println("  tui: WARN --tui requires --m1 — interactive TUI ignored (headless/soak mode)")
 	}
 	if *m1On {
 		mws, _, derr := exchange.DeriveWSURLs(*base)
@@ -852,6 +857,22 @@ func main() {
 				} else {
 					fmt.Println("  copilot: dormancy (socket off — ask/confirm reach the engine via the socket only when armed)")
 				}
+			}
+			// TUI-BT-B: Bubble Tea interactive session - attached to the M1
+			// console (rt.View) and bound to runCtx. q/Ctrl+C (or a system
+			// signal) exits the program and cancels runCtx so the engine,
+			// embed worker, and risk ledger flush cleanly before shutdown.
+			if *tuiOn && rt != nil && rt.View != nil {
+				if !rt.View.SetTheme(*tuiTheme) {
+					fmt.Fprintf(os.Stderr, "  tui: unknown theme %q (foxnet|tokyo-night|catppuccin|high-contrast) - using foxnet\n", *tuiTheme)
+				}
+				prog := tui.NewProgram(runCtx, rt.View)
+				fmt.Println("  tui: interactive session - press ? for keys, q/Ctrl+C to quit")
+				if _, perr := prog.Run(); perr != nil {
+					fmt.Fprintf(os.Stderr, "  tui: %v\n", perr)
+				}
+				fmt.Println("  tui: session exited - shutting down engine")
+				stop() // cancel runCtx: engine/embed/ledger flush; the wait below returns immediately
 			}
 		}
 		fmt.Println("m1: running — waiting for SIGINT/SIGTERM to shut down")

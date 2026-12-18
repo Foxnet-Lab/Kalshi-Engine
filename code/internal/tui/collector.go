@@ -63,6 +63,22 @@ func (c *Collector) OnEvent(ev domain.Event) {
 		c.st.Hypotheses++
 	case domain.EvReflection:
 		c.st.Reflections++
+	case domain.EvEmbedHeartbeat:
+		if p, ok := ev.Payload.(domain.EmbedHeartbeatPayload); ok {
+			c.st.EmbedPending = p.QueueDepth
+			c.st.EmbedInflight = p.Inflight
+			c.st.EmbedDropped = p.DroppedTotal
+		}
+	case domain.EvEmbedDegraded:
+		c.st.EmbedDegraded = true
+	case domain.EvLLMBatch:
+		if p, ok := ev.Payload.(domain.LLMBatchPayload); ok && p.Size > 0 {
+			c.st.LLMBatchSize = p.Size
+		}
+	case domain.EvLLMBatchDegraded:
+		c.st.LLMBatchDegraded = true
+	case domain.EvKillSwitch:
+		c.st.KillSwitch = true
 	}
 	// TRADES tab consumes decision/exit/fill/order/settle events through the
 	// same non-blocking collector path.
