@@ -30,6 +30,30 @@ go run ./cmd/demo-preflight --json
 #   go run ./cmd/demo-preflight --require-trading-active
 ```
 
+**5 AI providers — env var quick reference (PROVIDERS-B, §18.2/§18.4):**
+
+Only the provider(s) you actually use need keys; every provider resolves a
+default `base_url` + `max_inflight` even without a key, and the engine skips
+unkeyed providers at boot (publish-only if none are keyed). API keys are
+env-only — they are never read from `config.json`, never serialized, and never
+appear in the redacted config dump.
+
+| Provider | Key env (primary) | Key env (fallback) | Base URL env | Default base URL | Default max_inflight |
+|---|---|---|---|---|---|
+| `openrouter` | `OPENROUTER_API_KEY` | — | `OPENROUTER_BASE_URL` | `https://openrouter.ai/api/v1` | `4` |
+| `freeinference` | `FREEINFERENCE_API_KEY` | — | `FREEINFERENCE_BASE_URL` | `https://freeinference.org/v1` | `1` |
+| `google` | `GEMINI_API_KEY` | `GOOGLE_API_KEY` | `GOOGLE_AI_BASE_URL` | `https://generativelanguage.googleapis.com/v1beta/openai` | `4` |
+| `opencode_zen` | `OPENCODE_API_KEY` | `OPENCODE_ZEN_API_KEY` | `OPENCODE_ZEN_BASE_URL` | `https://opencode.ai/inference/openai/v1` | `4` |
+| `opencode_go` | `OPENCODE_GO_API_KEY` | `OPENCODE_API_KEY` | `OPENCODE_GO_BASE_URL` | `https://opencode.ai/zen/go/v1` | `4` |
+
+Precedence for base URLs: `CLI > env > config file > default`. Example:
+
+```bash
+export OPENROUTER_API_KEY="sk-…"
+export GOOGLE_AI_BASE_URL="https://eu.generativelanguage.googleapis.com/v1beta/openai"
+export FREEINFERENCE_API_KEY="$FREEINFERENCE_API_KEY"   # same key also drives --embed-provider freeinference
+```
+
 **Pre-flight pass:** replay `verdict: PASS` with golden
 `934739fe764b7db3f01bbf56ca3e980e0bd19aa480a3c0e9ec8a1ca8aaaf3548`;
 `--no-net` exit `0`; `demo-preflight` exit `0` and reports:
