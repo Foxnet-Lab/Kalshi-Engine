@@ -318,8 +318,14 @@ func (p *FreeInferenceProvider) Embed(ctx context.Context, texts []string) ([][]
 	if parsed.Error != nil && parsed.Error.Message != "" {
 		return nil, &ProviderError{StatusCode: 400, Body: parsed.Error.Message}
 	}
+	// Strict whole-batch rejection: a partial provider response (fewer/more
+	// rows than inputs) is rejected rather than partially mapped by array
+	// position. Mapping a partial response risks silently attaching an
+	// embedding to the wrong job/text; rejecting the whole batch makes the
+	// worker retry it idempotently (job IDs/text hashes are recorded, and
+	// embed_jobs keys are UNIQUE) with no silent data loss or mislabeling.
 	if len(parsed.Data) != len(texts) {
-		return nil, &ProviderError{Err: fmt.Errorf("returned %d embeddings for %d texts", len(parsed.Data), len(texts))}
+		return nil, &ProviderError{Err: fmt.Errorf("returned %d embeddings for %d texts (strict whole-batch rejection; retry)", len(parsed.Data), len(texts))}
 	}
 	out := make([][]float32, len(texts))
 	seen := make([]bool, len(texts))

@@ -200,7 +200,13 @@ func (s *Store) EnqueueEmbedJob(job EmbedJob, queueCap int, now time.Time) (Embe
 }
 
 // RecoverInflightEmbedJobs resets crash-stranded inflight rows to pending,
-// leaving attempts unchanged so a clean restart does not consume retry budget.
+// returning the number of recovered rows. At-least-once resend semantics are
+// intentional: when a process is killed or receives SIGTERM mid-request, the
+// provider may already have accepted/computed the batch (or may not have), so
+// the job is re-sent on boot rather than lost. attempts is left unchanged so a
+// clean SIGTERM/restart does not consume retry budget; normal max-attempts
+// handling caps repeated failures, and idempotent vector/text keys make the
+// resend safe. The caller/worker logs the returned recovered row count at boot.
 func (s *Store) RecoverInflightEmbedJobs(now time.Time) (int64, error) {
 	if now.IsZero() {
 		now = time.Now().UTC()

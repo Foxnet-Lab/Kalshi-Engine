@@ -3,6 +3,7 @@ package embed
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -261,9 +262,16 @@ func TestEmbedInflightCrashRecovery(t *testing.T) {
 		t.Fatalf("precondition status = %s, want inflight", j.Status)
 	}
 
+	var logMu sync.Mutex
+	var logs []string
 	w, err := NewJobWorker(WorkerConfig{
 		Store: s, Provider: NewDeterministicProvider(),
 		FlushMS: 1, HeartbeatInterval: time.Hour,
+		Logf: func(format string, args ...any) {
+			logMu.Lock()
+			logs = append(logs, fmt.Sprintf(format, args...))
+			logMu.Unlock()
+		},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -285,6 +293,17 @@ func TestEmbedInflightCrashRecovery(t *testing.T) {
 	}
 	cancel()
 	<-doneCh
+	logMu.Lock()
+	sawRecoverLog := false
+	for _, l := range logs {
+		if strings.Contains(l, "reset 1 inflight embed_jobs") && strings.Contains(l, "at-least-once") {
+			sawRecoverLog = true
+		}
+	}
+	logMu.Unlock()
+	if !sawRecoverLog {
+		t.Fatalf("boot crash-recovery row count not logged: %v", logs)
+	}
 
 	// Direct sweep semantics: inflight -> pending, attempts unchanged.
 	r2, _ := s.EnqueueEmbedJob(memory.EmbedJob{Ticker: "KX2", Fingerprint: "fp", AsOf: now,
@@ -374,13 +393,13 @@ func TestEmbedWorkerBatchAndHeartbeat(t *testing.T) {
 		select {
 		case ev := <-sub:
 			switch ev.Type {
-			case audit.EvEmbedHeartbeat:
-				if p, ok := ev.Payload.(audit.EmbedHeartbeatPayload); ok {
+			case domain.EvEmbedHeartbeat:
+				if p, ok := ev.Payload.(domain.EmbedHeartbeatPayload); ok {
 					sawHeartbeat = true
 					_ = p
 				}
-			case audit.EvEmbedRequest:
-				if p, ok := ev.Payload.(audit.EmbedRequestPayload); ok {
+			case domain.EvEmbedRequest:
+				if p, ok := ev.Payload.(domain.EmbedRequestPayload); ok {
 					sawRequest = true
 					if len(p.JobIDs) == 0 || len(p.TextHashes) != len(p.JobIDs) ||
 						p.Model != "bge-m3" || p.VectorVersion != "2.0" {
@@ -478,7 +497,7 @@ func TestEmbedWorkerRetryBackoffAndCircuit(t *testing.T) {
 	for draining {
 		select {
 		case ev := <-sub:
-			if ev.Type == audit.EvEmbedDegraded {
+			if ev.Type == domain.EvEmbedDegraded {
 				degraded++
 			}
 		default:
@@ -552,6 +571,46 @@ func TestBuildEmbedTextPointInTimeAndCap(t *testing.T) {
 	}
 	if !strings.HasSuffix(text2, ".") {
 		t.Fatalf("long text not truncated at sentence boundary: ...%q", text2[len(text2)-40:])
+	}
+}
+
+// TestEmbedPartialProviderResponse: a partial OpenAI-compatible response
+// (fewer data rows than input texts) is rejected strictly as a whole batch
+// (retryable) — never silently mapped by array position.
+func TestEmbedPartialProviderResponse(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req freeInferenceRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "bad json", 400)
+			return
+		}
+		if len(req.Input) != 2 {
+			http.Error(w, "want 2 inputs", 400)
+			return
+		}
+		vec := make([]float32, 1024)
+		// Only one row for two inputs: partial response.
+		body, _ := json.Marshal(map[string]any{
+			"data": []map[string]any{{"index": 0, "embedding": vec}},
+		})
+		_, _ = w.Write(body)
+	}))
+	defer srv.Close()
+	p := NewFreeInferenceProvider(FreeInferenceConfig{
+		BaseURL: srv.URL + "/v1", APIKey: "k", HTTPClient: srv.Client(),
+	})
+	out, err := p.Embed(context.Background(), []string{"text-a", "text-b"})
+	if err == nil {
+		t.Fatalf("partial provider response accepted: out=%d vectors", len(out))
+	}
+	if out != nil {
+		t.Fatalf("partial response returned vectors: %d", len(out))
+	}
+	if !strings.Contains(err.Error(), "returned 1 embeddings for 2 texts") {
+		t.Fatalf("partial response error = %v", err)
+	}
+	if !IsRetryableEmbedError(err) {
+		t.Fatalf("partial response must be retryable (strict whole-batch retry): %v", err)
 	}
 }
 

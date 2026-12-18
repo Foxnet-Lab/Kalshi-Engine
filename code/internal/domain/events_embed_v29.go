@@ -1,25 +1,21 @@
-package audit
+package domain
 
 // v2.9 §14 embedding/research-queue event constants + typed payloads.
-// This file is additive: existing audit files are untouched.
+// Kept in domain (A5 parity with the rest of the §14 event schema).
 
-import (
-	"time"
-
-	"kalshi-v2/internal/domain"
-)
+import "time"
 
 const (
 	// EvEmbedJob is durable: enqueue|supersede|done|failed.
-	EvEmbedJob domain.EventType = "embed.job"
+	EvEmbedJob EventType = "embed.job"
 	// EvEmbedRequest is durable batch-send provenance. JSONL hygiene: job_ids +
 	// text_hashes + token_count + model + vector_version — NEVER duplicated raw
 	// prompt/text bytes.
-	EvEmbedRequest domain.EventType = "embed.request"
+	EvEmbedRequest EventType = "embed.request"
 	// EvEmbedHeartbeat is observability-only (lossy subscriber class).
-	EvEmbedHeartbeat domain.EventType = "embed.heartbeat"
+	EvEmbedHeartbeat EventType = "embed.heartbeat"
 	// EvEmbedDegraded is emitted once per outage window when the circuit opens.
-	EvEmbedDegraded domain.EventType = "embed.degraded"
+	EvEmbedDegraded EventType = "embed.degraded"
 )
 
 // EmbedJobPayload is the durable §15.10 job lifecycle event.

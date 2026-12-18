@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"math"
 	"math/rand"
 	"sort"
@@ -36,7 +37,8 @@ type WorkerConfig struct {
 	RetryCap          time.Duration
 	CircuitThreshold  time.Duration
 	Now               func() time.Time
-	Jitter            func() float64 // optional [0,1) jitter source (tests)
+	Jitter            func() float64                   // optional [0,1) jitter source (tests)
+	Logf              func(format string, args ...any) // optional boot/recovery logger
 }
 
 // DefaultWorkerConfig returns the §18.3 defaults.
@@ -118,15 +120,33 @@ func NewJobWorker(cfg WorkerConfig) (*JobWorker, error) {
 	if cfg.Now == nil {
 		cfg.Now = func() time.Time { return time.Now().UTC() }
 	}
+	if cfg.Logf == nil {
+		cfg.Logf = log.Printf
+	}
 	return &JobWorker{cfg: cfg, rng: rand.New(rand.NewSource(1))}, nil
+}
+
+func (w *JobWorker) logf(format string, args ...any) {
+	if w.cfg.Logf != nil {
+		w.cfg.Logf(format, args...)
+	}
 }
 
 // Provider returns the worker's provider (tests/telemetry).
 func (w *JobWorker) Provider() Provider { return w.cfg.Provider }
 
-// RecoverInflight runs the startup/SIGTERM crash-recovery sweep (attempts unchanged).
+// RecoverInflight runs the startup/SIGTERM crash-recovery sweep (inflight ->
+// pending, attempts unchanged). Intentional at-least-once semantics: the
+// previous process may or may not have reached the provider before dying, so
+// the row is re-sent on boot rather than dropped; a clean SIGTERM therefore
+// never burns retry budget. Returns the recovered row count.
 func (w *JobWorker) RecoverInflight() (int64, error) {
-	return w.cfg.Store.RecoverInflightEmbedJobs(w.cfg.Now().UTC())
+	n, err := w.cfg.Store.RecoverInflightEmbedJobs(w.cfg.Now().UTC())
+	if err != nil {
+		return n, err
+	}
+	w.logf("embed worker: crash recovery reset %d inflight embed_jobs -> pending (at-least-once resend, attempts unchanged)", n)
+	return n, nil
 }
 
 // ProcessOnce performs one poll/batch cycle (tests/manual drain helpers).
@@ -136,6 +156,7 @@ func (w *JobWorker) ProcessOnce(ctx context.Context) { w.tick(ctx) }
 // On clean shutdown it runs the recovery sweep again so no inflight row is left.
 func (w *JobWorker) Run(ctx context.Context) {
 	if _, err := w.RecoverInflight(); err != nil {
+		w.logf("embed worker: crash recovery error: %v", err)
 		// heartbeat still emits; next retry may recover
 	}
 	heartbeat := time.NewTicker(w.cfg.HeartbeatInterval)
@@ -239,7 +260,7 @@ func (w *JobWorker) tick(ctx context.Context) {
 		w.mu.Unlock()
 	}()
 
-	w.publish(audit.EvEmbedRequest, "embedder", "", "", audit.EmbedRequestPayload{
+	w.publish(domain.EvEmbedRequest, "embedder", "", "", domain.EmbedRequestPayload{
 		JobIDs: ids, TextHashes: hashes, TokenCount: tokens,
 		Model: w.cfg.Provider.ID(), VectorVersion: w.cfg.Provider.Version(),
 	})
@@ -278,7 +299,7 @@ func (w *JobWorker) tick(ctx context.Context) {
 		}
 		j.Status = memory.EmbedJobDone
 		j.LastError = ""
-		w.publish(audit.EvEmbedJob, "embedder", j.Ticker, j.CorrID, audit.EmbedJobPayload{
+		w.publish(domain.EvEmbedJob, "embedder", j.Ticker, j.CorrID, domain.EmbedJobPayload{
 			Phase: "done", JobID: j.ID, Ticker: j.Ticker, Fingerprint: j.Fingerprint,
 			TextHash: j.TextHash, Model: j.Model, VectorVersion: j.VectorVersion,
 			Status: memory.EmbedJobDone,
@@ -327,7 +348,7 @@ func (w *JobWorker) handleFailure(batch []memory.EmbedJob, now time.Time, err er
 			j.Status = memory.EmbedJobFailed
 			j.LastError = errStr
 			j.Attempts = attempts
-			w.publish(audit.EvEmbedJob, "embedder", j.Ticker, j.CorrID, audit.EmbedJobPayload{
+			w.publish(domain.EvEmbedJob, "embedder", j.Ticker, j.CorrID, domain.EmbedJobPayload{
 				Phase: "failed", JobID: j.ID, Ticker: j.Ticker, Fingerprint: j.Fingerprint,
 				TextHash: j.TextHash, Model: j.Model, VectorVersion: j.VectorVersion,
 				Status: memory.EmbedJobFailed, Attempts: attempts, LastError: errStr,
@@ -406,7 +427,7 @@ func (w *JobWorker) maybeOpenCircuit(now time.Time, reason string) {
 		depth, _ := w.cfg.Store.PendingEmbedCount()
 		age, _, _ := w.cfg.Store.OldestPendingEmbedAge(now)
 		dropped, _ := w.cfg.Store.EmbedDroppedTotal()
-		w.publish(audit.EvEmbedDegraded, "embedder", "", "", audit.EmbedDegradedPayload{
+		w.publish(domain.EvEmbedDegraded, "embedder", "", "", domain.EmbedDegradedPayload{
 			Reason: reason, Since: now, QueueDepth: depth,
 			OldestPendingAgeS: age.Seconds(), DroppedTotal: dropped,
 		})
@@ -500,7 +521,7 @@ func (w *JobWorker) emitHeartbeat() {
 	dropped, _ := w.cfg.Store.EmbedDroppedTotal()
 	// Inflight heartbeat field reports the single request slot (0/1).
 	_ = inflight
-	w.publish(audit.EvEmbedHeartbeat, "embedder", "", "", audit.EmbedHeartbeatPayload{
+	w.publish(domain.EvEmbedHeartbeat, "embedder", "", "", domain.EmbedHeartbeatPayload{
 		QueueDepth: depth, OldestPendingAgeS: age.Seconds(), Inflight: inflight,
 		RequestsPerMin: float64(len(minuteReqs)), TokensPerMin: float64(tokensMin),
 		P50MS: p50, P95MS: p95, LastSuccessTS: lastSuccess,

@@ -258,9 +258,9 @@ func (e *Embedder) publishEmbedJob(phase string, j memory.EmbedJob) {
 	if e.bus == nil {
 		return
 	}
-	_ = e.bus.Publish(domain.Event{V: 1, Type: audit.EvEmbedJob, Agent: "embedder",
+	_ = e.bus.Publish(domain.Event{V: 1, Type: domain.EvEmbedJob, Agent: "embedder",
 		Ticker: j.Ticker, CorrelationID: j.CorrID,
-		Payload: audit.EmbedJobPayload{
+		Payload: domain.EmbedJobPayload{
 			Phase: phase, JobID: j.ID, Ticker: j.Ticker, Fingerprint: j.Fingerprint,
 			TextHash: j.TextHash, Model: j.Model, VectorVersion: j.VectorVersion,
 			Status: j.Status, Attempts: j.Attempts, LastError: j.LastError,
