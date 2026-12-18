@@ -1,0 +1,202 @@
+package tui
+
+// TUI-BT-B app_test.go: unit tests for the Bubble Tea Model.Update directly
+// (no TTY required — the tea.Program is only used for real terminal I/O).
+
+import (
+	"strings"
+	"testing"
+
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+)
+
+// TestModelWindowResize: WindowSizeMsg drives Console.SetSize + an immediate
+// viewport resize at all three breakpoints, and the rendered frame never
+// overflows the requested width.
+func TestModelWindowResize(t *testing.T) {
+	c := NewConsole("test-run")
+	m := NewModel(c)
+
+	sizes := []tea.WindowSizeMsg{
+		{Width: 140, Height: 42},
+		{Width: 90, Height: 50},
+		{Width: 52, Height: 36},
+	}
+	for _, s := range sizes {
+		mm, _ := m.Update(s)
+		m = mm.(Model)
+		if !m.ready {
+			t.Fatalf("model not ready after resize %dx%d", s.Width, s.Height)
+		}
+		if m.width != s.Width || m.height != s.Height {
+			t.Fatalf("model size = %dx%d, want %dx%d", m.width, m.height, s.Width, s.Height)
+		}
+		if m.viewport.Width != s.Width || m.viewport.Height != s.Height-1 {
+			t.Fatalf("viewport = %dx%d, want %dx%d", m.viewport.Width, m.viewport.Height, s.Width, s.Height-1)
+		}
+		if c.width != s.Width || c.height != s.Height {
+			t.Fatalf("console size = %dx%d, want %dx%d", c.width, c.height, s.Width, s.Height)
+		}
+		// No horizontal overflow on any rendered line.
+		for _, line := range strings.Split(m.View(), "\n") {
+			if w := lipgloss.Width(line); w > s.Width {
+				t.Fatalf("%dx%d: rendered line width %d > %d: %q", s.Width, s.Height, w, s.Width, line)
+			}
+		}
+	}
+
+	// Tiny / zero sizes are clamped, never panic.
+	m.Update(tea.WindowSizeMsg{Width: 0, Height: 0})
+}
+
+// resized resizes a fresh model to 140x42 and returns it with the console.
+func resized(t *testing.T) (Model, *Console) {
+	t.Helper()
+	c := NewConsole("test-run")
+	m := NewModel(c)
+	mm, _ := m.Update(tea.WindowSizeMsg{Width: 140, Height: 42})
+	return mm.(Model), c
+}
+
+// TestModelDigitAndCycleKeys: 1-6 jump to tabs; tab / shift+tab cycle.
+func TestModelDigitAndCycleKeys(t *testing.T) {
+	m, c := resized(t)
+	for i := 0; i < 6; i++ {
+		mm, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(string(rune('1' + i)))})
+		m = mm.(Model)
+		if got := c.Tab(); got != TabIndex(i) {
+			t.Fatalf("digit %d -> tab %v, want %v", i+1, got, TabIndex(i))
+		}
+	}
+	// tab cycles forward (wrap), shift+tab cycles backward.
+	start := c.Tab()
+	mm, _ := m.Update(tea.KeyMsg{Type: tea.KeyTab})
+	m = mm.(Model)
+	if got := c.Tab(); got != TabIndex((int(start)+1)%6) {
+		t.Fatalf("tab from %v -> %v, want %v", start, got, TabIndex((int(start)+1)%6))
+	}
+	mm, _ = m.Update(tea.KeyMsg{Type: tea.KeyShiftTab})
+	m = mm.(Model)
+	if got := c.Tab(); got != start {
+		t.Fatalf("shift+tab should return to %v, got %v", start, got)
+	}
+}
+
+// TestModelThemeCycle: t cycles foxnet -> tokyo-night -> catppuccin ->
+// high-contrast -> foxnet.
+func TestModelThemeCycle(t *testing.T) {
+	m, c := resized(t)
+	want := []string{"tokyo-night", "catppuccin", "high-contrast", "foxnet"}
+	for _, name := range want {
+		mm, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("t")})
+		m = mm.(Model)
+		if m.themeName != name {
+			t.Fatalf("theme after t = %q, want %q", m.themeName, name)
+		}
+		if c.ThemeName() != name {
+			t.Fatalf("console theme = %q, want %q", c.ThemeName(), name)
+		}
+	}
+}
+
+// TestModelHelpAndQuit: ? toggles the centered help overlay; q / Ctrl+C
+// request a clean quit.
+func TestModelHelpAndQuit(t *testing.T) {
+	m, _ := resized(t)
+	mm, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("?")})
+	m = mm.(Model)
+	if !m.helpOpen {
+		t.Fatal("? did not open the help overlay")
+	}
+	if !strings.Contains(m.View(), "TUI KEYS") {
+		t.Fatalf("help overlay missing from View: %.120q", m.View())
+	}
+	lines := strings.Split(m.View(), "\n")
+	for _, line := range lines {
+		if lipgloss.Width(line) > m.width {
+			t.Fatalf("help line width %d > %d: %q", lipgloss.Width(line), m.width, line)
+		}
+	}
+	// ? again closes; q quits; ctrl+c quits.
+	mm, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("?")})
+	m = mm.(Model)
+	if m.helpOpen {
+		t.Fatal("second ? did not close the help overlay")
+	}
+	mm, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("q")})
+	m = mm.(Model)
+	if !m.quit || cmd == nil {
+		t.Fatal("q did not request quit")
+	}
+	mm, cmd = m.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	m = mm.(Model)
+	if !m.quit || cmd == nil {
+		t.Fatal("ctrl+c did not request quit")
+	}
+	// 0 also toggles help (legacy parity).
+	mm, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("0")})
+	m = mm.(Model)
+	if !m.helpOpen {
+		t.Fatal("0 did not toggle the help overlay")
+	}
+}
+
+// TestModelMouseTabClick: a left press on a recorded tab-bar cell switches the
+// tab; presses outside the tab bar are ignored.
+func TestModelMouseTabClick(t *testing.T) {
+	m, c := resized(t)
+	// Render once so tabHits are recorded for the current tab-bar layout.
+	m = m.refresh()
+	if len(c.tabHits) == 0 {
+		t.Fatal("no tab hits recorded after render")
+	}
+	hit := c.tabHits[1] // e.g. MEMORY
+	mm, _ := m.Update(tea.MouseMsg{
+		X: (hit.x0 + hit.x1) / 2, Y: hit.y,
+		Action: tea.MouseActionPress, Button: tea.MouseButtonLeft,
+	})
+	m = mm.(Model)
+	if c.Tab() != hit.tab {
+		t.Fatalf("click on tab %v -> active %v", hit.tab, c.Tab())
+	}
+	if m.lastTab != hit.tab {
+		t.Fatalf("lastTab = %v, want %v", m.lastTab, hit.tab)
+	}
+	// Out-of-range press changes nothing.
+	before := c.Tab()
+	mm, _ = m.Update(tea.MouseMsg{
+		X: c.width + 5, Y: c.height + 5,
+		Action: tea.MouseActionPress, Button: tea.MouseButtonLeft,
+	})
+	m = mm.(Model)
+	if c.Tab() != before {
+		t.Fatalf("out-of-range click changed tab to %v", c.Tab())
+	}
+}
+
+// TestModelMouseWheel: wheel down/up adjust the viewport offset by 3 lines per
+// tick on scrollable content.
+func TestModelMouseWheel(t *testing.T) {
+	m, _ := resized(t)
+	// Seed tall content so the viewport can actually scroll.
+	m.viewport.SetContent(strings.Repeat("line of content\n", 400))
+	if m.viewport.YOffset != 0 {
+		t.Fatalf("initial offset = %d, want 0", m.viewport.YOffset)
+	}
+	mm, _ := m.Update(tea.MouseMsg{X: 5, Y: 5, Action: tea.MouseActionPress, Button: tea.MouseButtonWheelDown})
+	m = mm.(Model)
+	if got := m.viewport.YOffset; got != wheelLines {
+		t.Fatalf("wheel down offset = %d, want %d", got, wheelLines)
+	}
+	mm, _ = m.Update(tea.MouseMsg{X: 5, Y: 5, Action: tea.MouseActionPress, Button: tea.MouseButtonWheelDown})
+	m = mm.(Model)
+	if got := m.viewport.YOffset; got != 2*wheelLines {
+		t.Fatalf("wheel down x2 offset = %d, want %d", got, 2*wheelLines)
+	}
+	mm, _ = m.Update(tea.MouseMsg{X: 5, Y: 5, Action: tea.MouseActionPress, Button: tea.MouseButtonWheelUp})
+	m = mm.(Model)
+	if got := m.viewport.YOffset; got != wheelLines {
+		t.Fatalf("wheel up offset = %d, want %d", got, wheelLines)
+	}
+}
