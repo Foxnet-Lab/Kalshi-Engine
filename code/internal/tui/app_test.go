@@ -363,3 +363,68 @@ func TestModelCorrFilterEnterPersistsEscClears(t *testing.T) {
 		t.Fatalf("esc left focus = %v, want none", m.focus)
 	}
 }
+
+// SIM-B (v2.10): TUI playback transport keys — p / [ ] / . drive the optional
+// PlaybackController; without one the keys are harmless no-ops.
+
+func TestModelPlaybackKeys(t *testing.T) {
+	ctrl := NewPlaybackController(300, PlaybackModeLiveLLM)
+	c := NewConsole("test")
+	m := NewModel(c, ModelOptions{Playback: ctrl})
+	mm, _ := m.Update(tea.WindowSizeMsg{Width: 140, Height: 42})
+	m = mm.(Model)
+
+	// Bottom bar shows the sim chip while active.
+	if out := m.View(); !strings.Contains(out, "LIVE·LLM") || !strings.Contains(out, "0/300") {
+		t.Fatalf("playback chip missing from View: %.300q", out)
+	}
+
+	press := func(key string) Model {
+		mm, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(key)})
+		return mm.(Model)
+	}
+	m = press("p")
+	if s := ctrl.Snapshot(); !s.Paused {
+		t.Fatal("p did not pause playback")
+	}
+	if out := m.View(); !strings.Contains(out, "⏸") {
+		t.Fatalf("paused glyph missing: %.200q", out)
+	}
+	m = press("]")
+	if s := ctrl.Snapshot(); s.Speed != 2 {
+		t.Fatalf("] speed = %v, want 2", s.Speed)
+	}
+	m = press("[")
+	m = press("[")
+	if s := ctrl.Snapshot(); s.Speed != 0.5 {
+		t.Fatalf("[/[/ speed = %v, want 0.5", s.Speed)
+	}
+	m = press(".")
+	if s := ctrl.Snapshot(); s.Current != 1 {
+		t.Fatalf(". current = %d, want 1", s.Current)
+	}
+	// Help overlay mentions the playback controls.
+	mm, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("?")})
+	m = mm.(Model)
+	if !strings.Contains(m.View(), "SIM PLAYBACK") {
+		t.Fatalf("help overlay missing SIM PLAYBACK section: %.200q", m.View())
+	}
+}
+
+func TestModelPlaybackNilSafe(t *testing.T) {
+	c := NewConsole("test")
+	m := NewModel(c) // no playback controller
+	mm, _ := m.Update(tea.WindowSizeMsg{Width: 140, Height: 42})
+	m = mm.(Model)
+	base := m.View()
+	for _, key := range []string{"p", "[", "]", "."} {
+		mm, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(key)})
+		m = mm.(Model)
+	}
+	if m.View() != base {
+		t.Fatal("playback keys changed the view without a controller")
+	}
+	if m.playback != nil || m.playState.Active {
+		t.Fatal("model acquired playback state without a controller")
+	}
+}
