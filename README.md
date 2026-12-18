@@ -12,6 +12,8 @@ It streams every book over WebSocket, injects real-world context from **six cano
 
 It also ships with a per-agent multitab lipgloss TUI on six tabs — **`CONSOLE`, `MEMORY`, `AGENTS`, `STATUS`, `TRADES`, `CALIBRATION`** — a dormant operator copilot on a `0600` Unix socket, and a token-budget governor that throttles the whole pit under choke.
 
+Research and embeddings run on five built-in OpenAI-compatible providers (OpenRouter, FreeInference, Google AI Studio, OpenCode Zen, OpenCode Go) with env-only API keys, batched LLM research, and pluggable hosted embeddings (`bge-m3` over a crash-safe SQLite queue, deterministic offline default).
+
 ---
 
 ## The Four Planes (all real, all in `code/`)
@@ -22,8 +24,8 @@ It also ships with a per-agent multitab lipgloss TUI on six tabs — **`CONSOLE`
 
 - **Read** — Book hub (seq-gapped stream, snapshot-first WS client, REST fallback sweeper), 6 canonical `/live_data/*` endpoints, QPU prior loader. `M1-M2 shipped`
 - **Decision** — Pure `Decide()` gates 1–10 + `DecideExit()` E1–E5, durable risk ledger, §8 calibration / §8.1 forward-only edge policy, lane freeze sentinels, sizing, exits. `M3 + M5 shipped`
-- **Research** — Context assembler → Researcher → Communicator → Verifier pipeline, deterministic rule solver, v2 budgeted underwriter (I4). `M2 shipped`
-- **Memory** — Pure-Go SQLite WAL stores (append-only, trigger-enforced), entity resolution (§15.7), analog vectors, §15.8 hypothesis/reflection loop, piece-of-the-past replay. `M2b + M5 shipped`
+- **Research** — Context assembler → Researcher → Communicator → Verifier pipeline, deterministic rule solver, v2 budgeted underwriter (I4), §10.6 transport batching + bounded fan-out, 5-provider OpenAI-compat router (zero external SDKs), research-first SlotArbiter. `M2 + v2.9 shipped`
+- **Memory** — Pure-Go SQLite WAL stores (append-only, trigger-enforced), entity resolution (§15.7), analog vectors, §15.8 hypothesis/reflection loop, piece-of-the-past replay, pluggable Embedder (deterministic 8-dim default or hosted bge-m3 1024-dim) backed by a durable embed_jobs queue. `M2b + M5 + v2.9 shipped`
 - **Operator** — Copilot (inform / inject / two-phase directives, `0600` socket) + 6-tab multitab lipgloss TUI (`CONSOLE`/`MEMORY`/`AGENTS`/`STATUS`/`TRADES`/`CALIBRATION`) with live telemetry attachment. `M2c + M5 shipped`
 - **Write** — `ExecutionGateway`: single boundary for real orders under the §18.5.1 three-key gate, V2 order lifecycle, paper fills/exits, kill switch, graduation ladder. `M4 shipped (paper-first; live canary pending)`
 
@@ -80,6 +82,7 @@ Yes, actual quantum. Kalshi-Engine doesn't punt the hard part to a hype slide �
 - **M4 write** — ExecutionGateway single boundary, V2 order lifecycle, paper fills/exits via `DecideExit`, anti-martingale blocks, exchange backstops (order groups/exit triggers). Write-plane race/acceptance tests.
 - **M5 calibration** — §8 live calibration lanes (`ECE`/`Brier`/ROI), lane freeze wildcard sentinels, add-β `Calibrate` + memory-seeded priors, §15.8 hypotheses/reflections, `TRADES`/`CALIBRATION` tabs + telemetry attachment. Deterministic `Calibrate` + sentinel tests.
 - **M6 release** — §19.1 deterministic replay harness (v1 CSV, v2 audit JSONL, synthetic control, 7 assertions, golden SHA-256), `kalshi replay` CLI, `demo-preflight` read-only probe, soak/canary runbook. 48h demo soak + 1-contract live canary pending (`docs/SOAK-CANARY-RUNBOOK.md`).
+- **v2.9 & 5-provider LLM stack** — §10.6 batched Researcher transport (`--llm-batch-request-size`) + per-item fallback + batch-parse circuit breaker, bounded per-strike fan-out (`--llm-fanout`) with deterministic phase-major emission (I3/I7), §15.9/§15.10 pluggable `bge-m3` embedder + crash-safe `embed_jobs` queue + `embed.heartbeat`, §15.10.4 research-first `SlotArbiter`, and 5 built-in OpenAI-compatible providers (`openrouter`, `freeinference`, `google`, `opencode_zen`, `opencode_go`) with env-only keys. `Merged on main; race + replay golden green.`
 
 **Build cred:** `CGO_ENABLED=0 go build ./cmd/kalshi` → a static ELF with zero C. Every handoff gate: `go vet`, `go test -race -count=1 ./...`, `go test -race -tags=replay -count=1 ./...`, `go test -race -count=20 -cpu=1,2,4`, `make test-qpu`, and the `--no-net` boot.
 
@@ -106,6 +109,21 @@ Relevant reading:
 - [`docs/CODE-M0.md`](./docs/CODE-M0.md) — status
 - [`docs/SOAK-CANARY-RUNBOOK.md`](./docs/SOAK-CANARY-RUNBOOK.md) — M6 pre-flight, 48h soak, three-key arming, canary
 - [`Foxnet-Lab/kalshi`](https://github.com/Foxnet-Lab/kalshi) — canonical wire specs (`specs/openapi.yaml` + `specs/asyncapi.yaml`)
+
+---
+
+## v2.9 Research Batching, Embeddings & 5-Provider Stack
+
+- **Five built-in AI providers (pure `net/http`, zero SDKs):**
+  - `openrouter` — `OPENROUTER_API_KEY`, default `max_inflight: 4` (supports multi-slash IDs like `openrouter/google/gemma-4-31b-it:free`)
+  - `freeinference` — `FREEINFERENCE_API_KEY`, default `max_inflight: 1` (shares `SlotArbiter` with `bge-m3`; decodes inline `usage.quota`)
+  - `google` (Google AI Studio) — `GEMINI_API_KEY` (fallback `GOOGLE_API_KEY`), default `max_inflight: 4`
+  - `opencode_zen` — `OPENCODE_API_KEY` (fallback `OPENCODE_ZEN_API_KEY`), default `max_inflight: 4`
+  - `opencode_go` — `OPENCODE_GO_API_KEY` (fallback `OPENCODE_API_KEY`), default `max_inflight: 4`
+  - Keys are **env-only** (never read from `config.json`, never logged or dumped to audit). Missing keys skip cleanly; zero keyed providers run in `publish-only` mode.
+- **§10.6 Transport Batching & Bounded Fan-Out:** batches Researcher prompts (default `8`, range `1–16`) with mandatory per-item validation, individual fallback, verbatim `llm.batch` audit records (I7), and a per-provider batch-parse circuit breaker. Strike fan-out (default `4`, max `8`) emits sequentially in phase-major input order so replay stays bit-identical.
+- **§15.9 / §15.10 Pluggable Embeddings & Durable Queue:** defaults to offline/replay-safe `deterministic` 8-dim vectors; `--embed-provider freeinference` enables hosted `bge-m3` (1024-dim, 8K per-text truncation) drained through a crash-safe SQLite `embed_jobs` queue with FIFO overflow protection and `embed.heartbeat` telemetry.
+- **§15.10.4 Shared-Slot `SlotArbiter`:** when chat and embeddings share `freeinference`, live LLM research preempts background embeds with bounded fairness so single-slot concurrency is never breached.
 
 ---
 
@@ -138,6 +156,20 @@ go run ./cmd/kalshi --rebuild-index                # rebuild the analog index fr
 go run ./cmd/kalshi \
   --qpu-feed ../artifacts/qpu_priors.json \
   --qpu-lane-mode shadow
+```
+
+```bash
+# paper full-stack with live LLM provider + hosted bge-m3 embeddings:
+export OPENROUTER_API_KEY="<key>"        # or FREEINFERENCE_API_KEY / GEMINI_API_KEY / OPENCODE_*
+export FREEINFERENCE_API_KEY="<key>"     # also drives --embed-provider freeinference
+go run ./cmd/kalshi \
+  --base https://external-api.demo.kalshi.co \
+  --key-id <KALSHI_ACCESS_KEY> \
+  --key-file <pem> \
+  --m1 --m2 \
+  --llm-batch-request-size 8 \
+  --llm-fanout 4 \
+  --embed-provider freeinference
 ```
 
 ---
