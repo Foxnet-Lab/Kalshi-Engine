@@ -17,11 +17,45 @@ import (
 	"time"
 )
 
-// Models is models.{primary,ladder,cooldown_s} (§18.4).
+// Models is models.{primary,ladder,cooldown_s} + v2.9 batching/fan-out (§18.4).
 type Models struct {
-	Primary   string   `json:"primary"`
-	Ladder    []string `json:"ladder"`
-	CooldownS int      `json:"cooldown_s"`
+	Primary          string                      `json:"primary"`
+	Ladder           []string                    `json:"ladder"`
+	CooldownS        int                         `json:"cooldown_s"`
+	BatchRequestSize int                         `json:"batch_request_size,omitempty"`
+	Fanout           int                         `json:"fanout,omitempty"`
+	Providers        map[string]ModelProviderCfg `json:"providers,omitempty"`
+}
+
+// ModelProviderCfg is one models.providers.<id> entry (v2.9 §18.4).
+type ModelProviderCfg struct {
+	MaxInflight int `json:"max_inflight,omitempty"`
+}
+
+// EmbedConfig is the v2.9 §18.4 embed.* block. APIKey is env-only (never
+// serialized or emitted into the redacted config dump).
+type EmbedConfig struct {
+	Provider    string `json:"provider,omitempty"`
+	Model       string `json:"model,omitempty"`
+	BaseURL     string `json:"base_url,omitempty"`
+	BatchMax    int    `json:"batch_max,omitempty"`
+	BatchTokens int    `json:"batch_tokens,omitempty"`
+	FlushMS     int    `json:"flush_ms,omitempty"`
+	MaxInflight int    `json:"max_inflight,omitempty"`
+	MaxAttempts int    `json:"max_attempts,omitempty"`
+	QueueCap    int    `json:"queue_cap,omitempty"`
+	HeartbeatS  int    `json:"heartbeat_s,omitempty"`
+	APIKey      string `json:"-"`
+}
+
+// DefaultEmbedConfig returns the §18.3 v2.9 defaults.
+func DefaultEmbedConfig() EmbedConfig {
+	return EmbedConfig{
+		Provider: "deterministic", Model: "bge-m3",
+		BaseURL:  "https://freeinference.org/v1",
+		BatchMax: 32, BatchTokens: 8000, FlushMS: 250, MaxInflight: 1,
+		MaxAttempts: 5, QueueCap: 1000, HeartbeatS: 15,
+	}
 }
 
 // DomainCfg is a §16 registry override: domains.<name>.{feeds,embed_features,
@@ -82,6 +116,7 @@ type File struct {
 	ConfigVersion int                  `json:"config_version"`
 	Tier          string               `json:"tier"`
 	Models        Models               `json:"models"`
+	Embed         EmbedConfig          `json:"embed"`
 	Domains       map[string]DomainCfg `json:"domains"`
 	Feeds         map[string]FeedCfg   `json:"feeds"`
 	UW            UW                   `json:"underwriter"`
@@ -93,7 +128,7 @@ type File struct {
 }
 
 var knownTop = map[string]bool{
-	"config_version": true, "tier": true, "models": true, "domains": true,
+	"config_version": true, "tier": true, "models": true, "embed": true, "domains": true,
 	"feeds": true, "underwriter": true, "risk": true, "books": true,
 	"governor": true, "memory": true, "credentials": true, "execution": true,
 }
@@ -153,6 +188,7 @@ func Load(path string) (*File, error) {
 type Resolved struct {
 	Tier           string
 	Models         Models
+	Embed          EmbedConfig
 	Domains        map[string]DomainCfg
 	Feeds          map[string]FeedCfg
 	UWHourlyBudget int
@@ -173,7 +209,11 @@ func (f *File) Resolve(env map[string]string, cli CLIOverrides) Resolved {
 		Feeds:          map[string]FeedCfg{},
 		UWHourlyBudget: 5,                // §18.3 --uw-hourly-budget default
 		UWTimeout:      10 * time.Second, // §18.3 --uw-timeout default
-		Models:         Models{CooldownS: 300},
+		Models: Models{
+			CooldownS: 300, BatchRequestSize: 8, Fanout: 4,
+			Providers: map[string]ModelProviderCfg{"freeinference": {MaxInflight: 1}},
+		},
+		Embed: DefaultEmbedConfig(),
 		Risk: Risk{
 			MaxDailyExposure: 5, MaxDailyLoss: 3, MarketCapContracts: 3,
 			MarketCapDollars: 3, SeriesCapDollars: 3, EquityFractionCap: 0.15,
@@ -193,6 +233,23 @@ func (f *File) Resolve(env map[string]string, cli CLIOverrides) Resolved {
 		if f.Models.CooldownS > 0 {
 			r.Models.CooldownS = f.Models.CooldownS
 		}
+		if f.Models.BatchRequestSize > 0 {
+			r.Models.BatchRequestSize = f.Models.BatchRequestSize
+		}
+		if f.Models.Fanout > 0 {
+			r.Models.Fanout = f.Models.Fanout
+		}
+		if len(f.Models.Providers) > 0 {
+			if r.Models.Providers == nil {
+				r.Models.Providers = map[string]ModelProviderCfg{}
+			}
+			for id, pc := range f.Models.Providers {
+				if pc.MaxInflight > 0 {
+					r.Models.Providers[id] = pc
+				}
+			}
+		}
+		applyEmbed(&r.Embed, f.Embed)
 		for k, v := range f.Domains {
 			r.Domains[k] = v
 		}
@@ -233,6 +290,19 @@ func (f *File) Resolve(env map[string]string, cli CLIOverrides) Resolved {
 			r.UWTimeout = d
 		}
 	}
+	// v2.9 embed env layer (§18.2).
+	if v := env["FREEINFERENCE_API_KEY"]; v != "" {
+		r.Embed.APIKey = v
+	}
+	if v := env["KALSHI_EMBED_MODEL"]; v != "" {
+		r.Embed.Model = v
+	}
+	if v := env["KALSHI_EMBED_BASE_URL"]; v != "" {
+		r.Embed.BaseURL = v
+	}
+	if v := env["KALSHI_EMBED_PROVIDER"]; v != "" {
+		r.Embed.Provider = v
+	}
 	// CLI layer (highest)
 	if cli.HourlyBudget > 0 {
 		r.UWHourlyBudget = cli.HourlyBudget
@@ -243,6 +313,13 @@ func (f *File) Resolve(env map[string]string, cli CLIOverrides) Resolved {
 	if cli.Tier != "" {
 		r.Tier = cli.Tier
 	}
+	applyEmbedCLI(&r, cli)
+	// §18.7: no FREEINFERENCE_API_KEY -> embedder disabled; deterministic 1.0
+	// fallback without error spam/no mixed index.
+	if strings.EqualFold(strings.TrimSpace(r.Embed.Provider), "freeinference") &&
+		strings.TrimSpace(r.Embed.APIKey) == "" {
+		r.Embed.Provider = "deterministic"
+	}
 	return r
 }
 
@@ -251,6 +328,92 @@ type CLIOverrides struct {
 	HourlyBudget int
 	UWTimeout    time.Duration
 	Tier         string
+
+	// v2.9 §18.3 embed / LLM batching flags.
+	EmbedProvider       string
+	EmbedModel          string
+	EmbedBaseURL        string
+	EmbedBatchMax       int
+	EmbedBatchTokens    int
+	EmbedFlushMS        int
+	EmbedMaxInflight    int
+	EmbedMaxAttempts    int
+	EmbedQueueCap       int
+	EmbedHeartbeatS     int
+	LLMBatchRequestSize int
+	LLMFanout           int
+}
+
+func applyEmbed(dst *EmbedConfig, src EmbedConfig) {
+	if src.Provider != "" {
+		dst.Provider = src.Provider
+	}
+	if src.Model != "" {
+		dst.Model = src.Model
+	}
+	if src.BaseURL != "" {
+		dst.BaseURL = src.BaseURL
+	}
+	if src.BatchMax > 0 {
+		dst.BatchMax = src.BatchMax
+	}
+	if src.BatchTokens > 0 {
+		dst.BatchTokens = src.BatchTokens
+	}
+	if src.FlushMS > 0 {
+		dst.FlushMS = src.FlushMS
+	}
+	if src.MaxInflight > 0 {
+		dst.MaxInflight = src.MaxInflight
+	}
+	if src.MaxAttempts > 0 {
+		dst.MaxAttempts = src.MaxAttempts
+	}
+	if src.QueueCap > 0 {
+		dst.QueueCap = src.QueueCap
+	}
+	if src.HeartbeatS > 0 {
+		dst.HeartbeatS = src.HeartbeatS
+	}
+}
+
+func applyEmbedCLI(r *Resolved, cli CLIOverrides) {
+	if cli.EmbedProvider != "" {
+		r.Embed.Provider = cli.EmbedProvider
+	}
+	if cli.EmbedModel != "" {
+		r.Embed.Model = cli.EmbedModel
+	}
+	if cli.EmbedBaseURL != "" {
+		r.Embed.BaseURL = cli.EmbedBaseURL
+	}
+	if cli.EmbedBatchMax > 0 {
+		r.Embed.BatchMax = cli.EmbedBatchMax
+	}
+	if cli.EmbedBatchTokens > 0 {
+		r.Embed.BatchTokens = cli.EmbedBatchTokens
+	}
+	if cli.EmbedFlushMS > 0 {
+		r.Embed.FlushMS = cli.EmbedFlushMS
+	}
+	if cli.EmbedMaxInflight > 0 {
+		r.Embed.MaxInflight = cli.EmbedMaxInflight
+	}
+	if cli.EmbedMaxAttempts > 0 {
+		r.Embed.MaxAttempts = cli.EmbedMaxAttempts
+	}
+	if cli.EmbedQueueCap > 0 {
+		r.Embed.QueueCap = cli.EmbedQueueCap
+	}
+	if cli.EmbedHeartbeatS > 0 {
+		r.Embed.HeartbeatS = cli.EmbedHeartbeatS
+	}
+	if cli.LLMBatchRequestSize > 0 {
+		r.Models.BatchRequestSize = cli.LLMBatchRequestSize
+	}
+	if cli.LLMFanout > 0 {
+		r.Models.Fanout = cli.LLMFanout
+	}
 }
 
 func applyRisk(dst *Risk, src Risk) {
@@ -340,6 +503,26 @@ func (r Resolved) KeyValues() map[string]string {
 	safe("models.primary", r.Models.Primary)
 	safe("models.ladder", strings.Join(r.Models.Ladder, ","))
 	safe("models.cooldown_s", fmt.Sprintf("%d", r.Models.CooldownS))
+	safe("models.batch_request_size", fmt.Sprintf("%d", r.Models.BatchRequestSize))
+	safe("models.fanout", fmt.Sprintf("%d", r.Models.Fanout))
+	provIDs := make([]string, 0, len(r.Models.Providers))
+	for id := range r.Models.Providers {
+		provIDs = append(provIDs, id)
+	}
+	sort.Strings(provIDs)
+	for _, id := range provIDs {
+		safe("models.providers."+id+".max_inflight", fmt.Sprintf("%d", r.Models.Providers[id].MaxInflight))
+	}
+	safe("embed.provider", r.Embed.Provider)
+	safe("embed.model", r.Embed.Model)
+	safe("embed.base_url", r.Embed.BaseURL)
+	safe("embed.batch_max", fmt.Sprintf("%d", r.Embed.BatchMax))
+	safe("embed.batch_tokens", fmt.Sprintf("%d", r.Embed.BatchTokens))
+	safe("embed.flush_ms", fmt.Sprintf("%d", r.Embed.FlushMS))
+	safe("embed.max_inflight", fmt.Sprintf("%d", r.Embed.MaxInflight))
+	safe("embed.max_attempts", fmt.Sprintf("%d", r.Embed.MaxAttempts))
+	safe("embed.queue_cap", fmt.Sprintf("%d", r.Embed.QueueCap))
+	safe("embed.heartbeat_s", fmt.Sprintf("%d", r.Embed.HeartbeatS))
 	safe("underwriter.hourly_budget", fmt.Sprintf("%d", r.UWHourlyBudget))
 	safe("underwriter.timeout_s", fmt.Sprintf("%d", int(r.UWTimeout.Seconds())))
 	names := make([]string, 0, len(r.Domains))

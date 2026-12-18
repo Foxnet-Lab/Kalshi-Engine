@@ -8,8 +8,11 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"math"
+	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -82,21 +85,28 @@ type pendingLabel struct {
 }
 
 // VectorIndex is the in-process brute-force analog index (rebuilt at boot).
+// dims tracks the dynamic dimension per vector_version (8 for deterministic
+// 1.0, 1024 for bge-m3 2.0, ...); fixed-size arrays are never assumed.
 type VectorIndex struct {
 	mu       sync.Mutex
 	byTicker map[string]*vecRow
+	dims     map[string]int
 }
 
 func newVectorIndex() *VectorIndex {
-	return &VectorIndex{byTicker: map[string]*vecRow{}}
+	return &VectorIndex{byTicker: map[string]*vecRow{}, dims: map[string]int{}}
 }
 
 func (ix *VectorIndex) rebuild(rows []*vecRow) {
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
 	ix.byTicker = map[string]*vecRow{}
+	ix.dims = map[string]int{}
 	for _, r := range rows {
 		ix.byTicker[r.ticker] = r
+		if _, ok := ix.dims[r.version]; !ok {
+			ix.dims[r.version] = len(r.vec)
+		}
 	}
 }
 
@@ -104,6 +114,23 @@ func (ix *VectorIndex) set(r *vecRow) {
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
 	ix.byTicker[r.ticker] = r
+	ix.dims[r.version] = len(r.vec)
+}
+
+func (ix *VectorIndex) dimFor(version string) (int, bool) {
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	d, ok := ix.dims[version]
+	return d, ok
+}
+
+// VectorDim returns the stored vector dimension for a vector_version (if any
+// row of that version is indexed).
+func (s *Store) VectorDim(version string) (int, bool) {
+	if version == "" {
+		version = VectorVersionDefault
+	}
+	return s.idx.dimFor(version)
 }
 
 func vecFromBlob(b []byte) []float32 {
@@ -136,6 +163,7 @@ func (ix *VectorIndex) reload(s *Store) error {
 	}
 	defer rows.Close()
 	var out []*vecRow
+	seenDims := map[string]int{}
 	for rows.Next() {
 		var (
 			r        vecRow
@@ -149,6 +177,14 @@ func (ix *VectorIndex) reload(s *Store) error {
 			&label, &labelTS, &labelSrc, &tied); err != nil {
 			return err
 		}
+		if len(blob)%4 != 0 || len(blob) == 0 {
+			return fmt.Errorf("memory: vector dimension mismatch on read: version %s ticker %s has %d bytes (must be a non-empty f32 blob)", r.version, r.ticker, len(blob))
+		}
+		dim := len(blob) / 4
+		if prev, ok := seenDims[r.version]; ok && prev != dim {
+			return fmt.Errorf("memory: vector dimension mismatch on read for version %s: ticker %s has dim %d, expected %d", r.version, r.ticker, dim, prev)
+		}
+		seenDims[r.version] = dim
 		r.vec = vecFromBlob(blob)
 		r.label = label
 		if labelTS != nil {
@@ -158,8 +194,11 @@ func (ix *VectorIndex) reload(s *Store) error {
 		r.tiedOut = tied != 0
 		out = append(out, &r)
 	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
 	ix.rebuild(out)
-	return rows.Err()
+	return nil
 }
 
 // UpsertVector writes/updates one vector_record and the in-process index
@@ -169,6 +208,9 @@ func (ix *VectorIndex) reload(s *Store) error {
 func (s *Store) UpsertVector(lv LabeledVector) error {
 	if len(lv.Vec) == 0 {
 		return nil
+	}
+	if lv.VectorVersion == "" {
+		lv.VectorVersion = VectorVersionDefault
 	}
 	var label *float64
 	var labelTS *string
@@ -183,6 +225,9 @@ func (s *Store) UpsertVector(lv LabeledVector) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if want, ok := s.idx.dimFor(lv.VectorVersion); ok && want != len(lv.Vec) {
+		return fmt.Errorf("memory: vector dimension mismatch on write for version %s: got dim %d, want %d", lv.VectorVersion, len(lv.Vec), want)
+	}
 	src := lv.LabelSource
 	pl, pending := s.pending[lv.Ticker]
 	if pending && pl.hasOutcome {
@@ -200,12 +245,23 @@ func (s *Store) UpsertVector(lv LabeledVector) error {
 	// the derived row (M2BC-AUD-08): coalesce against the current index row.
 	labelSrc := labelSourceIf(label, src)
 	if label == nil {
-		if cur, ok := s.idx.byTicker[lv.Ticker]; ok && cur.label != nil {
+		s.idx.mu.Lock()
+		cur, ok := s.idx.byTicker[lv.Ticker]
+		var curLabel *float64
+		var curTS time.Time
+		var curSrc string
+		if ok && cur.label != nil {
 			v := *cur.label
-			label = &v
-			ts := fmtTS(cur.labelTS)
+			curLabel = &v
+			curTS = cur.labelTS
+			curSrc = cur.labelSource
+		}
+		s.idx.mu.Unlock()
+		if curLabel != nil {
+			label = curLabel
+			ts := fmtTS(curTS)
 			labelTS = &ts
-			labelSrc = cur.labelSource
+			labelSrc = curSrc
 		}
 	}
 	_, err := s.db.Exec(`INSERT INTO vector_records(ticker, vector_version, vec_blob, domain, category, series,
@@ -262,6 +318,7 @@ func (s *Store) DeleteVector(ticker string) error {
 func (s *Store) ClearVectors() error {
 	s.idx.mu.Lock()
 	s.idx.byTicker = map[string]*vecRow{}
+	s.idx.dims = map[string]int{}
 	s.idx.mu.Unlock()
 	return s.exec(`DELETE FROM vector_records`)
 }
@@ -384,10 +441,35 @@ func (s *Store) AnalogQuery(ctx context.Context, domain string, features []float
 	res := AnalogQueryResult{Domain: domain, At: at}
 	ver := s.VectorVersion()
 	s.idx.mu.Lock()
+	// §15.9 strict version/dimension match: never silently mix vector versions
+	// or compare embedding dimensions. A mismatch is a hard error naming both
+	// sides; an empty index/unembedded fingerprint returns the no-analog path.
+	versions := map[string]bool{}
+	for _, r := range s.idx.byTicker {
+		versions[r.version] = true
+	}
+	if len(versions) > 0 {
+		names := make([]string, 0, len(versions))
+		for v := range versions {
+			names = append(names, v)
+		}
+		sort.Strings(names)
+		if len(names) > 1 || !versions[ver] {
+			s.idx.mu.Unlock()
+			return res, fmt.Errorf("memory: vector_version mismatch: query %q vs indexed [%s] (refusing silent mixing)", ver, strings.Join(names, ", "))
+		}
+		dimWant := len(features)
+		for _, r := range s.idx.byTicker {
+			if len(r.vec) != dimWant {
+				s.idx.mu.Unlock()
+				return res, fmt.Errorf("memory: vector dimension mismatch on read for version %s: query dim %d != stored dim %d", ver, dimWant, len(r.vec))
+			}
+		}
+	}
 	var sameDomain, rest []scoredAnalog
 	for _, r := range s.idx.byTicker {
 		if r.version != ver {
-			continue // §15.4: never mix vector versions
+			continue // defensive; strict check above already rejected mixing
 		}
 		if r.label == nil || (r.labelTS.After(at)) {
 			continue // I9: only settled, label_ts <= t
@@ -512,11 +594,11 @@ func (s *Store) PriorFor(domain string, width float64) ([]PriorBucket, error) {
 	if width <= 0 {
 		width = 0.1
 	}
+	ver := s.VectorVersion()
 	s.idx.mu.Lock()
 	counts := map[int]int{}
 	sums := map[int]float64{}
 	excluded := 0
-	ver := s.VectorVersion()
 	for _, r := range s.idx.byTicker {
 		if r.version != ver {
 			continue // §15.4: never mix vector versions in calibration seeds

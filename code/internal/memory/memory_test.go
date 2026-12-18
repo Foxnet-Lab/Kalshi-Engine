@@ -273,7 +273,9 @@ func TestAnalogQueryAndPriors(t *testing.T) {
 	}
 }
 
-// §15.4/M2BC-AUD-01: AnalogQuery/PriorFor never mix vector versions.
+// §15.4/M2BC-AUD-01 + v2.9 §15.9: strict vector_version matching on read —
+// a mismatch is a hard error naming both versions (never silent mixing);
+// PriorFor still filters to the active version.
 func TestVectorVersionFiltering(t *testing.T) {
 	s := openTestStore(t)
 	ctx := context.Background()
@@ -281,15 +283,16 @@ func TestVectorVersionFiltering(t *testing.T) {
 	// v1 vectors.
 	_ = s.UpsertVector(LabeledVector{Ticker: "KX1", VectorVersion: "1.0", Vec: []float32{0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8}, Domain: "d"})
 	_ = s.UpsertVector(LabeledVector{Ticker: "KX2", VectorVersion: "1.0", Vec: []float32{0.2, 0.1, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8}, Domain: "d"})
-	// v2 vector (future schema — must never mix).
-	_ = s.UpsertVector(LabeledVector{Ticker: "KX3", VectorVersion: "2.0", Vec: []float32{0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9}, Domain: "d"})
+	// v2 vector (different version + dims — mixed index must hard-error).
+	_ = s.UpsertVector(LabeledVector{Ticker: "KX3", VectorVersion: "2.0", Vec: make([]float32, 1024), Domain: "d"})
 	_, _ = s.SetSettleLabel("KX1", 0.7, labelTS, "exchange settle", true)
 	_, _ = s.SetSettleLabel("KX2", 0.3, labelTS, "exchange settle", true)
 	_, _ = s.SetSettleLabel("KX3", 0.5, labelTS, "exchange settle", true)
 
-	res, _ := s.AnalogQuery(ctx, "d", []float32{0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8}, labelTS.Add(time.Hour), 5)
-	if len(res.Hits) != 2 {
-		t.Fatalf("v1 analog hits = %d, want 2 (v2 vector mixed in?): %+v", len(res.Hits), res.Hits)
+	// Mixed v1+v2 index: hard error naming both versions, never silent mixing.
+	if _, err := s.AnalogQuery(ctx, "d", []float32{0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8}, labelTS.Add(time.Hour), 5); err == nil ||
+		!strings.Contains(err.Error(), "1.0") || !strings.Contains(err.Error(), "2.0") {
+		t.Fatalf("mixed-version AnalogQuery error = %v, want hard error naming 1.0 and 2.0", err)
 	}
 	priors, _ := s.PriorFor("d", 0.5)
 	count := 0
@@ -299,11 +302,28 @@ func TestVectorVersionFiltering(t *testing.T) {
 	if count != 2 {
 		t.Fatalf("v1 prior seeds = %d, want 2 (v2 mixed into calibration seeds): %+v", count, priors)
 	}
-	// Switching the active version changes the pool.
-	s.SetVectorVersion("2.0")
-	res2, _ := s.AnalogQuery(ctx, "d", []float32{0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8}, labelTS.Add(time.Hour), 5)
-	if len(res2.Hits) != 1 || res2.Hits[0].Ticker != "KX3" {
-		t.Fatalf("v2 analog hits = %+v, want only KX3", res2.Hits)
+
+	// Active version mismatch on a single-version store is also a hard error.
+	s2 := openTestStore(t)
+	_ = s2.UpsertVector(LabeledVector{Ticker: "KX3", VectorVersion: "2.0", Vec: make([]float32, 1024), Domain: "d"})
+	_, _ = s2.SetSettleLabel("KX3", 0.5, labelTS, "exchange settle", true)
+	if _, err := s2.AnalogQuery(ctx, "d", make([]float32, 1024), labelTS.Add(time.Hour), 5); err == nil ||
+		!strings.Contains(err.Error(), "1.0") || !strings.Contains(err.Error(), "2.0") {
+		t.Fatalf("version mismatch error = %v, want names both 1.0 and 2.0", err)
+	}
+	s2.SetVectorVersion("2.0")
+	res2, err := s2.AnalogQuery(ctx, "d", make([]float32, 1024), labelTS.Add(time.Hour), 5)
+	if err != nil || len(res2.Hits) != 1 || res2.Hits[0].Ticker != "KX3" {
+		t.Fatalf("v2 analog hit = %+v err=%v, want KX3", res2.Hits, err)
+	}
+	// Dimension mismatch on read hard-errors naming both dims.
+	if _, err := s2.AnalogQuery(ctx, "d", make([]float32, 8), labelTS.Add(time.Hour), 5); err == nil ||
+		!strings.Contains(err.Error(), "8") || !strings.Contains(err.Error(), "1024") {
+		t.Fatalf("dimension mismatch read error = %v, want both dims named", err)
+	}
+	// Dimension mismatch on write is rejected.
+	if err := s2.UpsertVector(LabeledVector{Ticker: "KX4", VectorVersion: "2.0", Vec: make([]float32, 8), Domain: "d"}); err == nil {
+		t.Fatal("write with wrong dimension for version 2.0 accepted")
 	}
 }
 
