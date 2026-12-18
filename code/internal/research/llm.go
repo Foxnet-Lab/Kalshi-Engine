@@ -44,6 +44,12 @@ var ErrAllModelsDown = fmt.Errorf("llm: all models down")
 // implements BatchProvider — the caller falls back to per-prompt Complete.
 var ErrBatchUnsupported = fmt.Errorf("llm: no provider implements BatchProvider")
 
+// ErrModelBusy is returned when every provider in the ladder was REFUSED (a
+// sibling's cooldown / breaker-open / inflight cap) without a single provider
+// call — a transient: the caller may retry shortly. Distinct from
+// ErrAllModelsDown (every provider was CALLED and failed).
+var ErrModelBusy = fmt.Errorf("llm: all models busy (cooling/inflight), none called")
+
 // RouterConfig has the §18.7 defaults baked in (the zero value is valid).
 type RouterConfig struct {
 	Primary       string
@@ -177,6 +183,7 @@ func (r *ModelRouter) canTryLocked(name string, now time.Time) bool {
 // moves to the next model.
 func (r *ModelRouter) Complete(ctx context.Context, prompt string) (string, Provider, error) {
 	backoff := r.cfg.BaseBackoff
+	called := false
 	for _, name := range r.order() {
 		if ctx.Err() != nil {
 			return "", nil, ctx.Err()
@@ -186,13 +193,14 @@ func (r *ModelRouter) Complete(ctx context.Context, prompt string) (string, Prov
 			continue
 		}
 		if !r.claimTry(name) { // atomic claim incl. the single half-open probe slot
-			continue
+			continue // busy (cooldown/breaker/inflight) — not a provider failure
 		}
 		// §10.6.2: per-provider inflight cap (default 1) — calls serialize on a
 		// 1-slot provider regardless of fan-out.
 		if !r.acquireSlot(ctx, name) {
 			continue
 		}
+		called = true
 		out, err := p.Complete(ctx, prompt)
 		r.releaseSlot(name)
 		if err == nil {
@@ -206,6 +214,9 @@ func (r *ModelRouter) Complete(ctx context.Context, prompt string) (string, Prov
 			return "", nil, ctx.Err()
 		}
 		backoff = nextBackoff(backoff, r.cfg.BaseBackoff, r.cfg.MaxBackoff)
+	}
+	if !called {
+		return "", nil, ErrModelBusy // nothing was tried (transient contention)
 	}
 	return "", nil, ErrAllModelsDown
 }
@@ -259,8 +270,9 @@ func (r *ModelRouter) releaseSlot(name string) {
 // Complete + per-item validation + the batch-parse circuit breaker live in the
 // pipeline (§10.6.1). Returns ErrBatchUnsupported when no registered provider
 // can batch.
-func (r *ModelRouter) BatchComplete(ctx context.Context, prompts []string, batchID string) ([]string, Provider, error) {
+func (r *ModelRouter) BatchComplete(ctx context.Context, prompts []string) ([]string, Provider, error) {
 	backoff := r.cfg.BaseBackoff
+	called := false
 	for _, name := range r.order() {
 		if ctx.Err() != nil {
 			return nil, nil, ctx.Err()
@@ -279,6 +291,7 @@ func (r *ModelRouter) BatchComplete(ctx context.Context, prompts []string, batch
 		if !r.acquireSlot(ctx, name) {
 			continue
 		}
+		called = true
 		out, err := bp.CompleteBatch(ctx, prompts)
 		r.releaseSlot(name)
 		if err == nil {
@@ -292,6 +305,9 @@ func (r *ModelRouter) BatchComplete(ctx context.Context, prompts []string, batch
 			return nil, nil, ctx.Err()
 		}
 		backoff = nextBackoff(backoff, r.cfg.BaseBackoff, r.cfg.MaxBackoff)
+	}
+	if !called {
+		return nil, nil, ErrModelBusy
 	}
 	return nil, nil, ErrBatchUnsupported
 }

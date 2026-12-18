@@ -7,6 +7,7 @@ package research
 
 import (
 	"context"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -44,7 +45,9 @@ func v29Pipeline(t *testing.T, size int, prov Provider) (*Pipeline, *audit.Bus) 
 	bus := mustBus(t)
 	router := NewModelRouter(RouterConfig{Primary: prov.Name(), Cooldown: time.Nanosecond}, bus)
 	router.Register(prov)
-	return NewPipeline(PipeOptions{Bus: bus, Router: router, BatchRequestSize: size, Fanout: 4}), bus
+	// Wire an underwriter so underwrite.plan events are emitted (A2 order).
+	uw := NewUnderwriter(UnderwriterOptions{Bus: bus, BudgetFile: filepath.Join(t.TempDir(), "uw.json")})
+	return NewPipeline(PipeOptions{Bus: bus, Router: router, UW: uw, BatchRequestSize: size, Fanout: 4}), bus
 }
 
 // v29Markets builds one market per (series, label) so BatchRead groups by
@@ -190,12 +193,12 @@ func TestBatchPromptRecordedVerbatim(t *testing.T) {
 	if sent == "" {
 		t.Fatal("provider did not record the batch prompt")
 	}
-	var got *audit.LLMBatchPayload
+	var got *domain.LLMBatchPayload
 	for _, ev := range drainBus(sub) {
-		if ev.Type != audit.EvLLMBatch {
+		if ev.Type != domain.EvLLMBatch {
 			continue
 		}
-		pl, _ := ev.Payload.(audit.LLMBatchPayload)
+		pl, _ := ev.Payload.(domain.LLMBatchPayload)
 		got = &pl
 	}
 	if got == nil {
@@ -247,7 +250,7 @@ func TestBatchParseCircuitBreaker(t *testing.T) {
 	}
 	degraded := 0
 	for _, ev := range drainBus(sub) {
-		if ev.Type == audit.EvLLMBatchDegraded {
+		if ev.Type == domain.EvLLMBatchDegraded {
 			degraded++
 		}
 	}
@@ -350,4 +353,121 @@ fairnessOK:
 		t.Fatal("cancelled embed acquire hung")
 	}
 	hold()
+}
+
+// V2.9-A-HOTFIX-1 A1: a MALFORMED verifier response falls back to the
+// communicator-estimate probability/confidence — never a fabricated 0.0/0.0.
+func TestVerifierFallbackMatchesCommunicatorEstimate(t *testing.T) {
+	prov := &stagingProvider{
+		name: "vfall",
+		complete: func(_ context.Context, prompt string) (string, error) {
+			switch {
+			case strings.Contains(prompt, "role=researcher"):
+				return `{"p_raw":0.6}`, nil
+			case strings.Contains(prompt, "role=communicator"):
+				return `{"probability":0.61,"confidence":0.9,"note":"ok"}`, nil
+			case strings.Contains(prompt, "role=verifier"):
+				return `this is not json`, nil // malformed -> fallback
+			}
+			return "", errStrikeDown
+		},
+	}
+	p, bus := v29Pipeline(t, 1, prov)
+	sub := bus.Subscribe(audit.Lossy, 256)
+	p.BatchRead(context.Background(), v29Markets(pair("KXS", "KXA"), pair("KXS", "KXB")))
+
+	verdicts := 0
+	for _, ev := range drainBus(sub) {
+		if ev.Type != domain.EvVerifierVerdict {
+			continue
+		}
+		v, ok := ev.Payload.(domain.VerifierVerdictPayload)
+		if !ok {
+			continue
+		}
+		verdicts++
+		if v.Level != 0.61 || v.Confidence != 0.9 {
+			t.Fatalf("verifier fallback = %v/%v, want communicator estimate 0.61/0.9", v.Level, v.Confidence)
+		}
+	}
+	if verdicts != 2 {
+		t.Fatalf("verdicts = %d, want 2 (both strikes fall back to their estimates)", verdicts)
+	}
+}
+
+// V2.9-A-HOTFIX-1 A2 (I3/I7): fan-out emissions are SEQUENTIAL in input order
+// (research.read -> communicator.estimate -> underwrite.plan -> verifier.verdict)
+// and byte-identical across repeated runs — deterministic under -cpu=1,2,4.
+func TestFanoutEmissionOrderDeterministic(t *testing.T) {
+	prov := &stagingProvider{
+		name: "order",
+		complete: func(_ context.Context, prompt string) (string, error) {
+			switch {
+			case strings.Contains(prompt, "role=researcher"):
+				return `{"p_raw":0.6}`, nil
+			case strings.Contains(prompt, "role=communicator"):
+				return `{"probability":0.61,"confidence":0.9,"note":"ok"}`, nil
+			case strings.Contains(prompt, "role=verifier"):
+				return `{"level":0.60,"confidence":0.85}`, nil
+			}
+			return "", errStrikeDown
+		},
+	}
+	p, _ := v29Pipeline(t, 1, prov)
+
+	items := v29Markets(pair("KXS", "KXA"), pair("KXS", "KXB"), pair("KXS", "KXC"))
+	type seqEv struct {
+		et domain.EventType
+		tk string
+	}
+	run := func() []seqEv {
+		bus := p.bus
+		if bus == nil {
+			t.Fatal("nil bus")
+		}
+		sub := bus.Subscribe(audit.Lossy, 256)
+		p.BatchRead(context.Background(), items)
+		var seq []seqEv
+		for _, ev := range drainBus(sub) {
+			switch ev.Type {
+			case domain.EvResearchRead, domain.EvCommunicatorEst, domain.EvUnderwritePlan, domain.EvVerifierVerdict:
+				seq = append(seq, seqEv{et: ev.Type, tk: ev.Ticker})
+			}
+		}
+		return seq
+	}
+	var first []seqEv
+	for i := 0; i < 5; i++ {
+		got := run()
+		if first == nil {
+			first = got
+			continue
+		}
+		if len(got) != len(first) {
+			t.Fatalf("run %d length %d != first %d", i, len(got), len(first))
+		}
+		for j := range got {
+			if got[j] != first[j] {
+				t.Fatalf("run %d event %d = %v, want %v (order must be deterministic)", i, j, got[j], first[j])
+			}
+		}
+	}
+	// Deterministic contract (phase-major, input order within each phase):
+	// reads KXA,KXB,KXC -> [comm KXA, plan KXA, comm KXB, plan KXB, comm KXC,
+	// plan KXC] -> verdicts KXA,KXB,KXC.
+	wantOrder := []seqEv{
+		{domain.EvResearchRead, "KXA"}, {domain.EvResearchRead, "KXB"}, {domain.EvResearchRead, "KXC"},
+		{domain.EvCommunicatorEst, "KXA"}, {domain.EvUnderwritePlan, "KXA"},
+		{domain.EvCommunicatorEst, "KXB"}, {domain.EvUnderwritePlan, "KXB"},
+		{domain.EvCommunicatorEst, "KXC"}, {domain.EvUnderwritePlan, "KXC"},
+		{domain.EvVerifierVerdict, "KXA"}, {domain.EvVerifierVerdict, "KXB"}, {domain.EvVerifierVerdict, "KXC"},
+	}
+	if len(first) != len(wantOrder) {
+		t.Fatalf("sequence length = %d, want %d", len(first), len(wantOrder))
+	}
+	for i, w := range wantOrder {
+		if first[i] != w {
+			t.Fatalf("sequence[%d] = %v, want %v", i, first[i], w)
+		}
+	}
 }

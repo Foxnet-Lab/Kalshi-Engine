@@ -14,6 +14,8 @@ package research
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -158,14 +160,13 @@ func (b *batchBreaker) fails(provider string) int {
 }
 
 // batchPrompt is one Researcher-stage item offered to the transport batch.
-// id is the GROUP id (series), hash is the individual context PromptHash of
-// the group's FIRST market (per-ticker provenance), prompt is the full
-// roleResearcher prompt for that group.
+// id is the GROUP id (series), prompt is the full roleResearcher prompt for
+// that group. (The llm.batch prompt hash covers the whole serialized batch —
+// not the per-item hash — §10.6.1/A3.)
 type batchPrompt struct {
 	id     string
 	corr   string
 	prompt string
-	hash   string
 }
 
 // researcherRaw is the outcome for one group after transport batching or the
@@ -214,6 +215,14 @@ func buildBatchPrompt(items []batchPrompt) string {
 	return sb.String()
 }
 
+// hashBatchPrompt hashes the FULL serialized batch prompt bytes (§10.6.1/A3:
+// replay identity binds to the exact request, not the first item's context).
+func hashBatchPrompt(prompt string) string {
+	sum := sha256.Sum256([]byte(prompt))
+	return hex.EncodeToString(sum[:8])
+}
+
+// splitResultItem is one {"id","p_raw"} entry.
 type splitResultItem struct {
 	ID   string  `json:"id"`
 	PRaw float64 `json:"p_raw"`
@@ -345,14 +354,14 @@ func (br *batchRunner) dispatch(ctx context.Context, chunk []batchPrompt, out ma
 	batchPrompt := buildBatchPrompt(chunk)
 	batchID := "b-" + newPassID()
 
-	raws, prov, err := br.router.BatchComplete(ctx, []string{batchPrompt}, batchID)
+	raws, prov, err := br.router.BatchComplete(ctx, []string{batchPrompt})
 	if err != nil || len(raws) == 0 {
 		return false // transport failure -> caller falls back per-item
 	}
 	model := prov.Name()
 	// Durable llm.batch record with the VERBATIM prompt bytes (I7 replay).
-	br.emit(audit.EvLLMBatch, "", "", audit.LLMBatchPayload{
-		BatchID: batchID, IDs: ids, PromptHash: chunk[0].hash,
+	br.emit(domain.EvLLMBatch, "", "", domain.LLMBatchPayload{
+		BatchID: batchID, IDs: ids, PromptHash: hashBatchPrompt(batchPrompt),
 		Model: model, Size: len(chunk), Prompt: batchPrompt,
 	})
 	items, perr := splitBatchResults(raws[0], want)
@@ -372,7 +381,7 @@ func (br *batchRunner) dispatch(ctx context.Context, chunk []batchPrompt, out ma
 			valid[id] = true
 		}
 		if tripped := br.breaker.recordFailure(provider); tripped {
-			br.emit(audit.EvLLMBatchDegraded, "", "", audit.LLMBatchDegradedPayload{
+			br.emit(domain.EvLLMBatchDegraded, "", "", domain.LLMBatchDegradedPayload{
 				Provider: provider, ConsecutiveFailures: br.breaker.fails(provider),
 				CooldownS: batchBreakerCooldown.Seconds(), BatchRequestSize: 1,
 			})

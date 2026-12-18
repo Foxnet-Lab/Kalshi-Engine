@@ -13,7 +13,9 @@ package research
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"sync"
+	"time"
 
 	"kalshi-v2/internal/domain"
 )
@@ -97,7 +99,6 @@ func (p *Pipeline) BatchRead(ctx context.Context, items []BatchItem) {
 		c0 := buildContext(first.Market, first.Book, g.dom, p.feeds, p.mem, p.now())
 		prompts = append(prompts, batchPrompt{
 			id: series, corr: first.Corr, prompt: promptFor(roleResearcher, c0.Prompt),
-			hash: c0.PromptHash,
 		})
 	}
 	var raws map[string]researcherRaw
@@ -144,28 +145,36 @@ func (p *Pipeline) BatchRead(ctx context.Context, items []BatchItem) {
 
 		// Each strike reads ITS OWN context (per-ticker PromptHash +
 		// Fingerprint) but SHARES the group's researcher raw (I7: one
-		// research.read per ticker with a unique PassID).
-		type strikeState struct {
-			it     BatchItem
-			c      Context
-			passID string
-			comm   string
+		// research.read per ticker with a unique PassID). A2 (I3/I7): fan-out
+		// goroutines only COMPUTE into an indexed results[i] slice; ALL
+		// emissions (research.read, communicator.estimate, underwrite.plan,
+		// verifier.verdict) happen SEQUENTIALLY in input order after the join —
+		// deterministic replay order under -cpu=1,2,4.
+		type strikeResult struct {
+			it        BatchItem
+			prompt    string // per-strike context prompt (communicator/verifier)
+			read      domain.ResearchReadPayload
+			readSet   bool
+			commRaw   string
+			est       domain.CommunicatorEstimatePayload
+			commOK    bool
+			verdict   domain.VerifierVerdictPayload
+			verdictOK bool
 		}
-		strikes := make([]strikeState, 0, len(g.items))
-		for _, it := range g.items {
+		results := make([]strikeResult, len(g.items))
+		for i, it := range g.items {
 			c := buildContext(it.Market, it.Book, g.dom, p.feeds, p.mem, p.now())
-			strikes = append(strikes, strikeState{it: it, c: c, passID: newPassID()})
+			results[i] = strikeResult{it: it, prompt: c.Prompt,
+				read: domain.ResearchReadPayload{PassID: newPassID(), Model: rr.model, PRaw: rp.PRaw,
+					PromptHash: c.PromptHash, ContextFingerprint: c.Fingerprint}}
 		}
 
-		// research.read + Communicator phase (fanned out concurrently, joined
-		// before the verifier phase).
-		p.fanout(ctx, len(strikes), func(i int) {
-			s := &strikes[i]
-			p.emit(domain.EvResearchRead, "research", s.it.Market.Ticker, s.it.Corr, domain.ResearchReadPayload{
-				PassID: s.passID, Model: rr.model, PRaw: rp.PRaw, PromptHash: s.c.PromptHash,
-				ContextFingerprint: s.c.Fingerprint,
-			})
-			commOut, _, err := p.router.Complete(ctx, promptFor(roleCommunicator, s.c.Prompt)+"\nResearcher raw read: "+resOut)
+		// Communicator phase (fanned out, JOINED before any emission so the
+		// output order is input order).
+		p.fanout(ctx, len(results), func(i int) {
+			r := &results[i]
+			r.readSet = true
+			commOut, _, err := p.completeResilient(ctx, promptFor(roleCommunicator, r.prompt)+"\nResearcher raw read: "+resOut)
 			if err != nil {
 				return
 			}
@@ -174,30 +183,39 @@ func (p *Pipeline) BatchRead(ctx context.Context, items []BatchItem) {
 				Confidence  float64 `json:"confidence"`
 				Note        string  `json:"note"`
 			}
-			if json.Unmarshal([]byte(commOut), &cp) != nil {
-				cp.Probability, cp.Confidence = rp.PRaw, 0.5
+			est := domain.CommunicatorEstimatePayload{PassID: r.read.PassID, Probability: rp.PRaw, Confidence: 0.5}
+			if json.Unmarshal([]byte(commOut), &cp) == nil {
+				est.Probability, est.Confidence = clamp01(cp.Probability), clamp01(cp.Confidence)
+				est.Note = cp.Note
 			}
-			est := domain.CommunicatorEstimatePayload{PassID: s.passID, Probability: clamp01(cp.Probability), Confidence: clamp01(cp.Confidence), Note: cp.Note}
-			p.emit(domain.EvCommunicatorEst, "communicator", s.it.Market.Ticker, s.it.Corr, est)
-			s.comm = commOut
-			_ = p.underwrite(s.it.Market, s.it.Book, est, s.it.Corr)
+			r.commRaw, r.est, r.commOK = commOut, est, true
 		})
 
-		// Verifier phase (fanned out concurrently, joined before the next
-		// group — never merged into the communicator call, §10.6.3).
-		type verdict struct {
-			level      float64
-			confidence float64
-			model      string
-			ok         bool
+		// Sequential emission in INPUT order, phase-major (I3/I7): all
+		// research.read, then communicator.estimate + underwrite.plan, then
+		// verifier.verdict (the underwriter publishes with the strike corr).
+		for i := range results {
+			if results[i].readSet {
+				p.emit(domain.EvResearchRead, "research", results[i].it.Market.Ticker, results[i].it.Corr, results[i].read)
+			}
 		}
-		out := make([]verdict, len(strikes))
-		p.fanout(ctx, len(strikes), func(i int) {
-			s := strikes[i]
-			if s.comm == "" {
+		for i := range results {
+			r := &results[i]
+			if !r.commOK {
+				continue // communicator failed — sibling strikes unaffected
+			}
+			p.emit(domain.EvCommunicatorEst, "communicator", r.it.Market.Ticker, r.it.Corr, r.est)
+			_ = p.underwrite(r.it.Market, r.it.Book, r.est, r.it.Corr)
+		}
+
+		// Verifier phase (fanned out, joined before the next group — never
+		// merged into the communicator call, §10.6.3).
+		p.fanout(ctx, len(results), func(i int) {
+			r := &results[i]
+			if !r.commOK {
 				return // communicator failed — sibling strikes unaffected
 			}
-			verOut, prov, err := p.router.Complete(ctx, promptFor(roleVerifier, s.c.Prompt)+"\nCommunicator estimate: "+s.comm)
+			verOut, prov, err := p.completeResilient(ctx, promptFor(roleVerifier, r.prompt)+"\nCommunicator estimate: "+r.commRaw)
 			if err != nil {
 				return
 			}
@@ -206,16 +224,19 @@ func (p *Pipeline) BatchRead(ctx context.Context, items []BatchItem) {
 				Confidence float64 `json:"confidence"`
 			}
 			if json.Unmarshal([]byte(verOut), &vp) != nil {
-				vp.Level, vp.Confidence = 0, 0
+				// A1: malformed verifier response -> the communicator-estimate
+				// fallback (never a fabricated 0.0/0.0 verdict).
+				vp.Level, vp.Confidence = r.est.Probability, r.est.Confidence
 			}
-			out[i] = verdict{level: clamp01(vp.Level), confidence: clamp01(vp.Confidence), model: prov.Name(), ok: true}
+			r.verdict = domain.VerifierVerdictPayload{Level: clamp01(vp.Level), Confidence: clamp01(vp.Confidence), Model: prov.Name()}
+			r.verdictOK = true
 		})
-		for i, s := range strikes {
-			if !out[i].ok {
+		for i := range results {
+			r := &results[i]
+			if !r.verdictOK {
 				continue
 			}
-			p.emit(domain.EvVerifierVerdict, "verifier", s.it.Market.Ticker, s.it.Corr, domain.VerifierVerdictPayload{
-				Level: out[i].level, Confidence: out[i].confidence, Model: out[i].model})
+			p.emit(domain.EvVerifierVerdict, "verifier", r.it.Market.Ticker, r.it.Corr, r.verdict)
 		}
 	}
 }
@@ -245,6 +266,29 @@ func (p *Pipeline) fanout(ctx context.Context, n int, fn func(i int)) {
 		}(i)
 	}
 	wg.Wait()
+}
+
+// completeResilient runs one Complete with a SHORT bounded retry ONLY when the
+// ladder was BUSY (ErrModelBusy: a sibling's cooldown/breaker/inflight refused
+// the call without touching the provider) — a failing strike never suppresses
+// its siblings within the same pass (§10.6.2 isolation). Genuine provider
+// failures (ErrAllModelsDown) return immediately; the §18.7 breaker/cooldown
+// semantics stay intact.
+func (p *Pipeline) completeResilient(ctx context.Context, prompt string) (string, Provider, error) {
+	for attempt := 0; ; attempt++ {
+		out, prov, err := p.router.Complete(ctx, prompt)
+		if err == nil {
+			return out, prov, nil
+		}
+		if !errors.Is(err, ErrModelBusy) || attempt >= 4 {
+			return "", nil, err
+		}
+		select {
+		case <-ctx.Done():
+			return "", nil, ctx.Err()
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
 }
 
 // completeSingleResearcher is the no-batch fallback for one researcher prompt.

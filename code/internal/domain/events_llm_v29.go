@@ -1,24 +1,21 @@
-package audit
+package domain
 
-// V2.9-A §14: durable LLM transport-batching events (ADDENDUM-PROPOSAL-v2.9
-// §10.6.1 / §14). Declared in their OWN file so the audit + research packages
-// agree on the wire strings WITHOUT editing the existing domain event table.
-// Both events are durable (Lossy-dropping a batch record would break I3/I7
-// replay of the exact LLM request).
-
-import "kalshi-v2/internal/domain"
+// V2.9-A §14 (ADDENDUM-PROPOSAL-v2.9 §10.6.1): durable LLM transport-batching
+// events. Declared with the rest of the §14 event table so the audit + research
+// packages agree on the wire strings; both events are durable (Lossy-dropping
+// a batch record would break I3/I7 replay of the exact LLM request).
 
 const (
-	// EvLLMBatch is emitted once per batched chat request: batch ids, the
-	// individual context prompt hash, the model, and the VERBATIM batch prompt
+	// EvLLMBatch is emitted once per batched chat request: batch ids, the full
+	// serialized batch prompt hash, the model, and the VERBATIM batch prompt
 	// bytes (I7 replay can reproduce the exact request without re-deriving
-	// grouping — §14.6/§10.6.1 determinism requirement).
-	EvLLMBatch domain.EventType = "llm.batch"
+	// grouping — §14/§10.6.1 determinism requirement).
+	EvLLMBatch EventType = "llm.batch"
 
 	// EvLLMBatchDegraded is emitted ONCE when a provider trips the batch-parse
 	// circuit breaker (3 consecutive malformed/validation failures) — the
 	// durable observability record; no per-failure spam (§10.6.1).
-	EvLLMBatchDegraded domain.EventType = "llm.batch.degraded"
+	EvLLMBatchDegraded EventType = "llm.batch.degraded"
 )
 
 // LLMBatchPayload is the human/JSONL record of one transport-batched request.
@@ -27,7 +24,7 @@ const (
 type LLMBatchPayload struct {
 	BatchID    string   `json:"batch_id"`
 	IDs        []string `json:"ids"`
-	PromptHash string   `json:"prompt_hash"` // individual context hash (per-ticker provenance)
+	PromptHash string   `json:"prompt_hash"` // full serialized batch prompt hash (§10.6.1/A3)
 	Model      string   `json:"model"`
 	Size       int      `json:"size"`
 	Attempt    int      `json:"attempt,omitempty"` // 1 = first, >1 = post-degradation probe/retry
