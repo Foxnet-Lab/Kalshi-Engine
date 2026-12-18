@@ -129,6 +129,9 @@ func (s *Store) init() error {
 			return fmt.Errorf("memory §15.8 trigger: %w", err)
 		}
 	}
+	if _, err := s.db.Exec(embedJobsSchema); err != nil {
+		return fmt.Errorf("memory §15.10 embed_jobs schema: %w", err)
+	}
 	return nil
 }
 

@@ -1,7 +1,7 @@
 # Kalshi Engine v2 — Ground-Up Rebuild Specification
 
 **Date:** 2026-12-14
-**Status:** v2.6 — decisions locked (Go single binary · spec lives here · paper-first sequencing). **v2.7 proposed revision** (2026-12-16): three adopted-but-unimplemented normative additions preserving I1–I11 + four-plane boundaries — **§15.8** Falsifiable Hypothesis & Settlement Reflection Loop (M2b/M5, Memory plane), **§8.1** Forward-Only Edge Policy & Sample-Floor Gate (M3/M5, Decision/calibration), **§18.5.1** Three-Key Live Arming, Kill-Switch File & Graduation Ladder (M3, **Write / `ExecutionGateway` seam**). None of the three adds a new plane or mutates an invariant; each extends an existing seam (Read/Memory groundings, Decision calibration, Write execution gate) without crossing it. **v2.8 proposed revision** (2026-12-16): **§10.4** Pluggable Web-Search Feed Seam & Point-in-Time Caching and **§10.5** Change-Gated Micro-Batching & Event-Level Sharing (both M3, Research plane) + their cross-table registrations (§18.2 key env vars, §18.3 batching flags, §18.4 `feeds.<id>` web extensions) — again plane-respecting: the web seam just adds Read-plane feeds with I9 replay, and batching never changes the pure `Decide()` inputs. **v1.9 review pass** applied 2026-12-14 (per `docs/BUILD-SPEC-V2-CRITIQUE.md`): §6.1 ExitChain (`DecideExit` E1–E5), correlated event/series caps + I6 extension (B5), risk-file ownership table (B1), underwriter budget = approved placements only (B2), immutable cap floor (G7), replay positive-control fixtures (B4), vector/analog append-only carve-out (G1), seeded-calibration weights + shrinkage (G2), unified demo/live gating (G3), fee boot-validation (G4), demo-parity + prod read-only scale validation (G5/G6), §18.6 hardening. **v2.0 correctness pass** applied 2026-12-14 (live-exchange-docs alignment + internal-consistency review): fee model corrected to per-fill `ceil(M·0.07·C·P·(1−P))` to $0.0001 with per-series multiplier and maker-pays (no maker rebate) (F1); V2 order semantics — side = YES leg only, required `time_in_force`/`self_trade_prevention_type`, `reduce_only`=IOC-only, outcome-unknown no-blind-resubmit protocol (F2); book-hub applier seq-based gap detection, no clock-discard, no new-level resnapshot churn, subscription-fixed `update_interval_ms`, conflated-cross tolerance in gate 4 (F3); balance dedicated bucket (F4); recommended `external-api.*` hosts + user-ws fill/order hosts (F5); MLB season example fixed (F6); anti-martingale unified to adverse-move only with `--reentry-min-age` (F7); `--exit-strategy` — no mode disables exits (F8); DecideExit E3 discretionary-only + `--ack-exit-loss` escape (F9); copilot reads P4 (F10); batch split rule + cancel=2/item (F11); v1 `proxySchemaReload` removed (F12); `Book.Seq` is int64 (F13); ledger example made consistent + `--max-daily-exposure` vs `--max-daily-loss` realized-stop split (F14/F15); CONSOLE reachable via `=`/`+` (F16); book-event downsample + audit-volume math (F17). Normative exchange contract (§12, re-checked 2026-12-14 against live docs: API Keys, Rate Limits, API Environments, Orderbook Updates, Create Order V2, Order Errors, Fee Rounding, kalshi.com/fee-schedule), configuration contract (§18), replay harness (§19.1), sports entity/facts schema (§15.7), resilience & degraded modes (§18.7).
+**Status:** **v2.9 — ADOPTED** (2026-12-17; decisions locked: Go single binary · spec lives here · paper-first sequencing). **v2.9 adopted additions:** **§10.6** Research Request Batching & Bounded Fan-Out, **§15.9** Pluggable Embedding Provider Seam + `vector_version 2.0`, **§15.10** Durable Embedding Queue (`embed_jobs`) + Heartbeat + Shared-Slot Arbitration (plus §14 events and §18.2/§18.3/§18.4 registrations and §18.7 degraded modes). Built behind `--embed-provider deterministic` default so v2.0.0-rc1 behavior remains bit-identical; no new plane, no invariant relaxation, no Write/risk-plane change. **v2.7 adopted revision**: three adopted normative additions preserving I1–I11 + four-plane boundaries — **§15.8** Falsifiable Hypothesis & Settlement Reflection Loop (M2b/M5, Memory plane), **§8.1** Forward-Only Edge Policy & Sample-Floor Gate (M3/M5, Decision/calibration), **§18.5.1** Three-Key Live Arming, Kill-Switch File & Graduation Ladder (M3, **Write / `ExecutionGateway` seam**). None of the three adds a new plane or mutates an invariant; each extends an existing seam (Read/Memory groundings, Decision calibration, Write execution gate) without crossing it. **v2.8 adopted revision** (2026-12-16): **§10.4** Pluggable Web-Search Feed Seam & Point-in-Time Caching and **§10.5** Change-Gated Micro-Batching & Event-Level Sharing (both M3, Research plane) + their cross-table registrations (§18.2 key env vars, §18.3 batching flags, §18.4 `feeds.<id>` web extensions) — again plane-respecting: the web seam just adds Read-plane feeds with I9 replay, and batching never changes the pure `Decide()` inputs. **v1.9 review pass** applied 2026-12-14 (per `docs/BUILD-SPEC-V2-CRITIQUE.md`): §6.1 ExitChain (`DecideExit` E1–E5), correlated event/series caps + I6 extension (B5), risk-file ownership table (B1), underwriter budget = approved placements only (B2), immutable cap floor (G7), replay positive-control fixtures (B4), vector/analog append-only carve-out (G1), seeded-calibration weights + shrinkage (G2), unified demo/live gating (G3), fee boot-validation (G4), demo-parity + prod read-only scale validation (G5/G6), §18.6 hardening. **v2.0 correctness pass** applied 2026-12-14 (live-exchange-docs alignment + internal-consistency review): fee model corrected to per-fill `ceil(M·0.07·C·P·(1−P))` to $0.0001 with per-series multiplier and maker-pays (no maker rebate) (F1); V2 order semantics — side = YES leg only, required `time_in_force`/`self_trade_prevention_type`, `reduce_only`=IOC-only, outcome-unknown no-blind-resubmit protocol (F2); book-hub applier seq-based gap detection, no clock-discard, no new-level resnapshot churn, subscription-fixed `update_interval_ms`, conflated-cross tolerance in gate 4 (F3); balance dedicated bucket (F4); recommended `external-api.*` hosts + user-ws fill/order hosts (F5); MLB season example fixed (F6); anti-martingale unified to adverse-move only with `--reentry-min-age` (F7); `--exit-strategy` — no mode disables exits (F8); DecideExit E3 discretionary-only + `--ack-exit-loss` escape (F9); copilot reads P4 (F10); batch split rule + cancel=2/item (F11); v1 `proxySchemaReload` removed (F12); `Book.Seq` is int64 (F13); ledger example made consistent + `--max-daily-exposure` vs `--max-daily-loss` realized-stop split (F14/F15); CONSOLE reachable via `=`/`+` (F16); book-event downsample + audit-volume math (F17). Normative exchange contract (§12, re-checked 2026-12-14 against live docs: API Keys, Rate Limits, API Environments, Orderbook Updates, Create Order V2, Order Errors, Fee Rounding, kalshi.com/fee-schedule), configuration contract (§18), replay harness (§19.1), sports entity/facts schema (§15.7), resilience & degraded modes (§18.7).
 
 **v2.1 fix round** (2026-12-14, follow-up review): maker fee corrected — maker multiplier **defaults to 0** on most series; 0.0175/0.035 only on the documented maker-fee list (takers always 0.07) (R1); user-ws serves `fill`/`user_orders` **only** (error 8 otherwise), `market_positions` stays on the market-data connection (R2); M1 walk cost hedged until `/account/endpoint_costs` resolves flat-vs-per-item billing (≈52 min vs ≈86 h) and the broken M1 table cell repaired (R3); stale per-contract fee formula removed from §9 (R4); gate 3 aligned to ECE/baseline with a defined net-Brier domain baseline (R5); anti-martingale unified to **AND** (`pass_ts − last_fill_at ≥ --reentry-min-age` + changed context fingerprint) across gate 7, the flag, and replay a2 (R6); replay a3 now checks `--max-daily-exposure` and `--max-daily-loss` (R7); `--base` default = `external-api.kalshi.com` (R8); §18.4 config example keys updated (R9); §12.9 diagram is seq-ordered (R10); memory + audit share one book sample → I7 book-path rebuild is exact (R11); `directive.propose`/`directive.affirm` bus events + pending-proposal store (5-min TTL) in `copilot_actions` (R12); balance class = P2, REST+**FIX** bucket note + §12.6 boot-verify list extended (R13); `realized_loss_today` = gross losses only, wins never offset (R14).
 
@@ -281,6 +281,34 @@ BUY NO is symmetric on \(1-P\). Fees are subtracted **before** the edge gate, no
 - **LLM micro-batching:** Flush `5–10` changed same-domain markets inside a `500ms–2s` window (`--llm-batch-max`, `--llm-batch-wait-ms`), preserving per-ticker `ResearchReadPayload` audit records (`I7`) and unique `ResearchPassID`s.
 - **Embedding micro-batching (`internal/embed`):** Flush on `max_batch=32` or `max_wait=250ms` (whichever hits first); skip re-embedding identical `(ticker, Context.Fingerprint)` tuples.
 
+### 10.6 Research Request Batching & Bounded Fan-Out (v2.9, adopted)
+
+Extends §10.5. The §10.5 change gate, `--llm-batch-max`, and `--llm-batch-wait-ms` remain the *selection* layer; §10.6 is the *transport* layer.
+
+#### 10.6.1 Transport batching (normative)
+
+- **Grouping prefers same-series / same-domain markets before packing mixed items**, keeping the shared context small (one series' rules + shared event facts) while mixed-series packing only fills leftover capacity.
+- `research.Provider` gains an optional transport-batch contract; providers that do not implement it fall back to per-prompt `Complete` calls:
+
+```go
+type BatchProvider interface {
+    CompleteBatch(ctx context.Context, prompts []string) ([]string, error)
+}
+```
+
+- A batch is sent as **one** chat completion whose user message contains a JSON array of labelled contexts and demands `{"results":[{"id":..,"p_raw":..}]}`. Maximum **8** items per request (`--llm-batch-request-size`, range 1–16; 1 disables transport batching).
+- **Per-item validation is mandatory.** Any id missing, duplicated, or out of `[0,1]` is retried **individually** through `Complete` before the pass may emit. A batch never degrades a single market's record.
+- **Batch-parse circuit breaker (automatic, per provider):** 3 consecutive malformed batch parses / per-item validation failures degrade the provider's effective batch size to **1** for a **10-minute** cooldown and emit ONE `llm.batch.degraded` durable audit line (`provider`, `consecutive_failures`, `cooldown_s`, `batch_request_size`). After cooldown, one probe batch of size 2 tests recovery; success restores the configured size, failure re-arms the cooldown. No per-failure retry storm.
+- **Provenance stays per-ticker:** `PromptHash` is the individual context hash (not the batch hash), `PassID` is unique per ticker, and exactly one `research.read` is emitted per ticker (I7). The batch id is recorded on the request event only.
+- **Determinism / replay:** the full batch prompt is recorded byte-for-byte on `EvLLMBatch` (`llm.batch`) so replay reproduces the exact request without re-deriving grouping. `llm.batch` is the ONLY event carrying verbatim prompt bytes (JSONL hygiene).
+
+#### 10.6.2 Bounded parallel fan-out (normative)
+
+- **Concurrency is per provider** via `models.providers.<id>.max_inflight` (default **1**; `freeinference.org` = **1** single shared slot; multi-slot providers up to 4). `--llm-fanout` (default **4**, max 8) is the outer bound; effective per-provider concurrency = `min(provider.max_inflight, --llm-fanout)`.
+- On a 1-slot provider, `--llm-fanout` gives no wall-clock speedup — calls serialize on the provider (transport batching is the throughput lever).
+- Communicator and Verifier calls for the strikes of one series group run concurrently up to the provider cap. Fan-out is per series group; a group's results are joined before the next group starts. Every fanned-out call keeps its own correlation id and emits its own events; a failure in one strike never suppresses another strike's events.
+- **Explicitly rejected:** merging Communicator + Verifier into one call, and provider-side `n>1` sampling (multiple samples of one prompt, not multiple prompts).
+
 ## 11. Lifecycle (`risk/risk.go` state machine)
 
 Every fill opens a `Position` with three exit paths, plus settle:
@@ -549,6 +577,12 @@ const (
     EvDirectivePropose EventType = "directive.propose"
     EvDirectiveAffirm  EventType = "directive.affirm"
     EvDirective       EventType = "directive"
+    EvLLMBatch        EventType = "llm.batch"          // v2.9 §10.6.1 — durable; verbatim batch prompt bytes (I7)
+    EvLLMBatchDegraded EventType = "llm.batch.degraded" // v2.9 §10.6.1 — durable; batch-parse breaker tripped
+    EvEmbedJob        EventType = "embed.job"          // v2.9 §15.10 — durable; enqueue|supersede|done|failed
+    EvEmbedRequest    EventType = "embed.request"      // v2.9 §15.10 — durable; batch ids/hashes/tokens only (no raw text)
+    EvEmbedHeartbeat  EventType = "embed.heartbeat"    // v2.9 §15.10.3 — lossy observability only
+    EvEmbedDegraded   EventType = "embed.degraded"     // v2.9 §15.10.2 — durable; once per outage window
 )
 
 type Event struct {
@@ -590,6 +624,12 @@ type CopilotRequestPayload struct { SessionID, Prompt, Channel string } // chann
 type CopilotResponsePayload struct { SessionID string; Answer string; Instruments []CopilotInstrument }
 type CopilotActionPayload struct { SessionID, Kind, Target, Detail string; Affirmed bool } // kind: query|inject|directive
 type DirectivePayload struct { Scope, Action string; Args map[string]any; RequestedBy string; Effective bool; RequestID string; Status string } // status: proposed|affirmed|expired (append-only, §17.5)
+type LLMBatchPayload struct { BatchID string; IDs []string; PromptHash, Model string; Size int; Attempt int; Prompt string } // v2.9 §10.6.1 — Prompt is the ONLY verbatim full prompt bytes in JSONL (I7 replay)
+type LLMBatchDegradedPayload struct { Provider string; ConsecutiveFailures int; CooldownS float64; BatchRequestSize int } // v2.9 §10.6.1 — effective size 1 during cooldown
+type EmbedJobPayload struct { Phase string; JobID int64; Ticker, Fingerprint, TextHash, Model, VectorVersion, Status string; Attempts int; LastError string } // v2.9 §15.10 — phase: enqueue|supersede|done|failed
+type EmbedRequestPayload struct { JobIDs []int64; TextHashes []string; TokenCount int; Model, VectorVersion string } // v2.9 §15.10 — never raw text (JSONL hygiene)
+type EmbedHeartbeatPayload struct { QueueDepth int; OldestPendingAgeS, RequestsPerMin, TokensPerMin, P50MS, P95MS float64; Inflight int; LastSuccessTS time.Time; ErrorCount24h int; DroppedTotal int64; CircuitOpen bool } // v2.9 §15.10.3 — lossy, observability only
+type EmbedDegradedPayload struct { Reason string; Since time.Time; QueueDepth int; OldestPendingAgeS float64; DroppedTotal int64 } // v2.9 §15.10.2 — once per outage window
 ```
 
 `book.record` (EvBookRecord) reuses `BookUpdatePayload` with a `{sampler: periodic|forced, correlation_id}` envelope; the linkage from a decision to its consumed book lives **only** in `DecisionPayload.BookSeq` (I3). Note: exchange `seq` is **per-subscription and resets on reconnect/resubscribe**, so it is not a day-unique key — replay resolves a decision's book by `correlation_id` and uses `BookSeq` purely as a cross-check (§19.1). `directive.propose` / `directive.affirm` carry `DirectivePayload`, whose `request_id`/`status` fields thread a proposal across TUI, socket, and `--confirm` (§17.5).
@@ -743,6 +783,102 @@ EntityHistory(ctx, entityID, kind string, from, to time.Time) []Fact
   - `ContextBundle` may retrieve at most `3` prior `reflections` for the same `series`/`domain` strictly where `resolved_at <= asOf` and `tied_out == true`.
   - Reflections are rendered inside `Context.Prompt` (covered by `PromptHash`) and appended to `Context.Fingerprint` per `AGENTS.md` Shared Feature & Prompt Parity.
 
+### 15.9 Pluggable Embedding Provider Seam (v2.9, adopted)
+
+§15.4's feature channels and §15.3 point-in-time rules are unchanged; this replaces the hard-wired deterministic encoder as the *only* option.
+
+#### 15.9.1 Provider contract
+
+```go
+type Embedder interface { // implemented as embed.Provider to avoid colliding with the durable consumer embed.Embedder
+    ID() string        // "deterministic" | "bge-m3"
+    Dim() int          // 8 | 1024
+    Version() string   // vector_version this embedder writes: "1.0" | "2.0"
+    Embed(ctx context.Context, texts []string) ([][]float32, error)
+}
+```
+
+- **Default remains deterministic:** `ID: "deterministic"`, `Dim: 8`, `Version: "1.0"` — the offline/replay-safe fallback and `--embed-provider` default.
+- **Hosted provider `freeinference`:** pure `net/http` client, `POST {base}/embeddings` (`https://freeinference.org/v1/embeddings`), model `bge-m3`, 1024-d, 8K input. Partial provider responses (row count != input texts) are rejected as a whole batch and retried idempotently — never position-mapped partially. No cgo/ONNX.
+- **`vector_version` is bound to the embedder, not to the flag:** `bge-m3` writes `2.0`; deterministic writes `1.0`. Index build and `AnalogQuery` filter on exact version — a mismatch is a hard error naming both versions, never a fallback or silent mix.
+- **BGE-M3 is not Matryoshka-trained:** truncating 1024→768 is prohibited; no dimension knob. Any future dimension change requires a new `vector_version` + full re-index. No cross-model retrieval (dual-index/rank fusion out of scope).
+- **Variable-dimension audit (normative):** `internal/embed`, `vector_records`, and index/serialization paths use dynamic `[]float32` sized by the embedder's `Dim()` — never fixed `[8]float32`. Dimension mismatches on write/read are rejected (round-trip tested).
+
+#### 15.9.2 Text construction
+
+- One text per `(ticker, context_fingerprint)`: ticker, series, domain, category, strike bucket, close horizon, normalized book state, and (if present) research summary **as of `as_of`** (I9).
+- Hard cap **8,000 tokens per text**; longer contexts truncate at a sentence boundary and mark `truncated=true` in the job row.
+- Never embed raw account identifiers, keys, or operator notes. Market text is public; FreeInference is treated as a logging provider regardless.
+
+#### 15.9.3 Cost model
+
+$0.001 per 1M input tokens, $0 output. At ~33 texts/cycle × 200 tokens × 2,880 cycles (~19M tokens/day) ≈ **$0.02/day**. Embedding every `book.record` is not adopted.
+
+### 15.10 Durable Embedding Queue (`embed_jobs`) (v2.9, adopted)
+
+New additive derived table in `memory.db` (rebuildable; §15.1 append-only carve-out applies to derived data).
+
+#### 15.10.1 Schema
+
+```sql
+CREATE TABLE embed_jobs (
+  id             INTEGER PRIMARY KEY,
+  ticker         TEXT NOT NULL,
+  fingerprint    TEXT NOT NULL,
+  as_of          TEXT NOT NULL,          -- I9: facts with at <= as_of only
+  text_hash      TEXT NOT NULL,          -- dedupe without storing full text twice
+  text           TEXT NOT NULL,
+  token_est      INTEGER NOT NULL,
+  truncated      INTEGER NOT NULL DEFAULT 0,
+  model          TEXT NOT NULL,          -- bge-m3
+  vector_version TEXT NOT NULL,          -- 2.0
+  status         TEXT NOT NULL,          -- pending|inflight|done|failed
+  attempts       INTEGER NOT NULL DEFAULT 0,
+  not_before     TEXT,                   -- backoff gate
+  last_error     TEXT,
+  corr_id        TEXT,
+  created_at     TEXT NOT NULL,
+  updated_at     TEXT NOT NULL,
+  UNIQUE(ticker, fingerprint, model, vector_version)
+);
+```
+
+- `UNIQUE(ticker, fingerprint, model, vector_version)` makes enqueue idempotent: a duplicate `book.record` cannot create a second job.
+- **Supersede:** a newer fingerprint for the same ticker marks a still-`pending` job `done` with `last_error='superseded'`, so stale context is never embedded.
+- **Boot crash recovery (normative):** on worker startup (and clean `SIGTERM` shutdown), reset stranded rows:
+
+```sql
+UPDATE embed_jobs SET status = 'pending', updated_at = ? WHERE status = 'inflight';
+```
+
+`attempts` is left unchanged so a clean restart never consumes retry budget. Resend is intentionally at-least-once: the interrupted attempt may or may not have reached the provider; normal `--embed-max-attempts` caps repeated failures and idempotent keys make resend safe. The worker logs the recovered row count at boot.
+
+#### 15.10.2 Worker
+
+- **One worker, one in-flight request** (`--embed-max-inflight 1`); no unbounded concurrency against a free slot.
+- **Token-budgeted batching:** fill until `--embed-batch-tokens 8000`, `--embed-batch-max 32`, or `--embed-flush-ms 250` since the first pending job (whichever first). Per-text cap is 8K tokens; an oversized text is its own request.
+- **Retry:** `429`/`5xx`/timeout → exponential backoff with jitter (500ms base, ×2, cap 30s), honoring `Retry-After`, max `--embed-max-attempts 5`, then `failed` + durable audit event. Other `4xx` fail immediately (no retry storm).
+- **Backpressure:** `--embed-queue-cap 1000` pending rows. On overflow evict the oldest `pending` row (FIFO tail-drop), mark it `failed` with `last_error='queue_overflow'`, and increment `dropped_total`. Superseded/done rows are not candidates. Never blocks the audit bus or sweep.
+- **Circuit breaker:** provider down > 5 minutes opens the circuit and emits ONE `embed.degraded` audit line per outage window (no spam); heartbeat exposes `inflight=0` and rising `oldest_pending_age_s`.
+- **No hot-path blocking:** `AnalogQuery` for an unembedded fingerprint returns the documented no-analog path; research never waits on the embedder.
+
+#### 15.10.3 Heartbeat
+
+Every `--embed-heartbeat-s 15`, emit lossy `embed.heartbeat` with: `queue_depth`, `oldest_pending_age_s`, `inflight`, `requests_per_min`, `tokens_per_min`, `p50_ms`, `p95_ms`, `last_success_ts`, `error_count_24h`, `dropped_total` (plus `circuit_open`). Heartbeat is observability only — never a decision input.
+
+#### 15.10.4 Shared-slot arbitration — research first, bounded fairness
+
+When chat and embeddings share one provider slot (e.g. `freeinference.org`, `max_inflight=1`):
+
+- One provider-wide semaphore is authoritative; the research `ModelRouter` and embed worker both acquire it via `research.SlotArbiter`.
+- **Live LLM research/exit passes acquire ahead of background embed batches.** A delayed research pass misses live mispricings; delayed embedding only degrades `AnalogQuery` gracefully.
+- **Bounded fairness (no starvation):** guarantee at most **1 embed batch every N research grants** (N default 5) **or immediately whenever research is idle**, so `oldest_pending_age_s` stays bounded without delaying live cycles.
+- Main wires the shared `SlotArbiter` into `PlaneOptions.Arbiter` and the embed worker's `AcquireSlot` hook whenever both chat and embeddings resolve to `freeinference`; heartbeat exposes queue delay and contention.
+
+#### 15.10.5 Replay
+
+Replay **never** calls the embedder. `embed_jobs` rows replay as recorded and vectors are read from `vector_records`. If a decision depends on a vector, that vector (`model`, `vector_version`, `text_hash`) is persisted before the decision event so the golden hash stays stable across provider outages.
+
 ## 16. Market domains — the full taxonomy (weather → politics)
 
 Kalshi's board spans far more than sports. The memory plane and calibration lanes are keyed by this registry. **The registry is data-driven** (a config table, not hardcoded): each domain defines context feeds, embed feature schema, calibration lane key, and authoritative label source. New domains are added by config, not by code changes.
@@ -843,6 +979,10 @@ One config file: `~/.kalshi/config.json` (path overridable with `--config`). Sch
 | `LINKUP_API_KEY` | enables the `web.linkup` feed adapter (§10.4) | absent ⇒ adapter strictly disabled, zero fallback spam |
 | `EXA_API_KEY` | enables the `web.exa` feed adapter (§10.4) | absent ⇒ adapter strictly disabled |
 | `TINYFISH_API_KEY` | enables the `web.tinyfish` feed adapter (§10.4) | absent ⇒ adapter strictly disabled |
+| `FREEINFERENCE_API_KEY` | hosted embedding provider key (v2.9 §15.9) | absent ⇒ embedder disabled, deterministic `1.0` fallback (no mixed index) |
+| `KALSHI_EMBED_PROVIDER` | embedding provider (v2.9 §15.9) | `deterministic` (default) \| `freeinference` |
+| `KALSHI_EMBED_MODEL` | embedding model id (v2.9 §15.9) | default `bge-m3` |
+| `KALSHI_EMBED_BASE_URL` | hosted embedding provider base (v2.9 §15.9) | default `https://freeinference.org/v1` |
 
 Credentials are read only from these vars / `--key-*` flags / config `credentials` block — **never from a deploy script**, never echoed. No key-looking string may appear in any default or template.
 
@@ -884,6 +1024,8 @@ Credentials are read only from these vars / `--key-*` flags / config `credential
 | `--research-min-move-cents` | `2` | skip LLM passes when the fingerprint is unchanged and mid moved `< 2¢` (§10.5) |
 | `--llm-batch-max` | `8` | flush `5–10` changed same-domain markets per batch (§10.5) |
 | `--llm-batch-wait-ms` | `1000` | LLM micro-batch flush window `500ms–2s` (§10.5) |
+| `--llm-batch-request-size` | `8` | items per batched LLM transport request; range `1–16`, `1` disables transport batching (v2.9 §10.6.1) |
+| `--llm-fanout` | `4` | bounded concurrent per-strike LLM calls, outer bound `1–8`; effective = `min(provider.max_inflight, --llm-fanout)` (v2.9 §10.6.2) |
 | `--min-calibration-n` | `20` | min samples before a lane may trade (gate 3) |
 | `--ece-freeze` | `0.15` | lane freeze threshold on ECE — the calibration measure (I2/G22) |
 | `--brier-freeze` | `0.25` | lane freeze threshold on Brier **relative to the domain baseline** (never freezes honest 50/50 lanes, G22) |
@@ -945,6 +1087,20 @@ Credentials are read only from these vars / `--key-*` flags / config `credential
 | `--read-only-stores` | off | boot read planes + stores without the trading path (for `--ask`/observers); reconcile runs read-only — never triggers placement machinery |
 | `--sweep-interval` | `60` s | sweeper base cadence (governor-scaled, §12.10) |
 
+**Embedding provider & durable queue (v2.9 §15.9–§15.10)**
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--embed-provider` | `deterministic` | `deterministic` \| `freeinference`; default is offline/replay-safe and bit-identical to `v2.0.0-rc1` |
+| `--embed-model` | `bge-m3` | hosted embedding model id |
+| `--embed-batch-max` | `32` | max texts per embed request |
+| `--embed-batch-tokens` | `8000` | token budget per embed request |
+| `--embed-flush-ms` | `250` | first-job flush window (ms) |
+| `--embed-max-inflight` | `1` | embed worker concurrency (fixed single in-flight = 1) |
+| `--embed-max-attempts` | `5` | max embed retry attempts before `failed` |
+| `--embed-queue-cap` | `1000` | pending `embed_jobs` backpressure cap (FIFO tail-drop beyond cap) |
+| `--embed-heartbeat-s` | `15` | `embed.heartbeat` cadence (s), lossy observability only |
+
 ### 18.4 Config file — data-driven registries
 
 Everything domain-shaped lives in the config file, not code (§16). Shape (abridged; full JSON Schema ships with M0):
@@ -960,7 +1116,12 @@ Everything domain-shaped lives in the config file, not code (§16). Shape (abrid
                "rest_poll_ms": 5000, "record_move_cents": 2 },
   "governor": { "reserve_p0": 0.25, "reserve_p1": 0.15, "eval_interval_s": 30,
                   "sweep_steps_s": [60, 120, 300] },
-  "models": { "primary": "…", "ladder": ["…"], "cooldown_s": 300 },
+  "models": { "primary": "…", "ladder": ["…"], "cooldown_s": 300,
+              "batch_request_size": 8, "fanout": 4,
+              "providers": { "freeinference": { "max_inflight": 1 } } },
+  "embed": { "provider": "deterministic", "model": "bge-m3", "base_url": "https://freeinference.org/v1",
+             "batch_max": 32, "batch_tokens": 8000, "flush_ms": 250, "max_inflight": 1,
+             "max_attempts": 5, "queue_cap": 1000, "heartbeat_s": 15 },
   "execution": { "live": false },           // §18.5.1 three-key arming — key 2 (with KALSHI_LIVE + dry_run == false)
   "domains": {                           // §16 registry — entries override/extend built-ins
     "sports.nfl": {
@@ -1070,6 +1231,13 @@ Rule zero: **fail safe on the write path, degrade gracefully on the read path, n
 | Ledger write fail | **locked immediately** | yes | yes | buffer + queue | yes |
 | Memory db fail | yes | yes (no analogs) | yes | buffer to audit (I7 backstop) | degraded answers, says so |
 | TUI crash | yes | yes | yes | yes | yes (headless channels) |
+| No `FREEINFERENCE_API_KEY` (v2.9) | yes | yes | yes | embedder disabled; deterministic `1.0` vectors only; no mixed index; boot logs active version | yes |
+| Embed provider 429/timeout (v2.9) | yes | yes (analogs may lag) | yes | queue backs off with jitter; `AnalogQuery` returns no-analog for unembedded fingerprints; research continues | yes |
+| Embed provider down > 5 min (v2.9) | yes | yes | yes | circuit opens; heartbeat shows `inflight=0` and rising `oldest_pending_age_s`; ONE `embed.degraded` per outage window | yes |
+| Chat models down (v2.9) | **no attempts** | publish-only | yes | embedder keeps draining independently | inform-only |
+| Embed vector version mismatch (v2.9) | yes | degraded no-analog | yes | hard error naming both versions; never silent mixing | yes |
+
+**v2.9 degraded-mode details:** the embedder is read-plane only and never blocks the audit bus or sweep. `embed.jobs` evicts the oldest `pending` row (FIFO tail-drop) to `failed`/`queue_overflow` at `--embed-queue-cap`; superseded pending jobs are marked `done`/`superseded`. On worker boot and clean `SIGTERM`, stranded `inflight` rows reset to `pending` with `attempts` unchanged (intentional at-least-once resend). A partial provider embedding response (row count ≠ input texts) is rejected as a whole batch and retried idempotently — never position-mapped partially. Replay never calls the embedder.
 
 **Hard-lock conditions (trading refuses until resolved; operator-informable, never auto-recovered by a blind retry):** ledger unreconciled or unwritable · auth invalid · runtime contract-validation failure · exchange breaker open · governor STARVED (§12.10) · boot safety fail (§18.5) · `disk.full` on the ledger.
 

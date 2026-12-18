@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -28,6 +29,10 @@ import (
 )
 
 var bootBin string
+
+// embeddingRequests counts accidental calls to the hosted embeddings endpoint.
+// The default deterministic provider must make ZERO requests.
+var embeddingRequests atomic.Int64
 
 func TestMain(m *testing.M) {
 	tmp, err := os.MkdirTemp("", "kalshi-boot-test")
@@ -99,6 +104,11 @@ func api(t *testing.T) *httptest.Server {
 	})
 	mux.HandleFunc("/trade-api/v2/account/limits", func(w http.ResponseWriter, r *http.Request) {
 		respond(w, `{"usage_tier":"basic"}`)
+	})
+	// v2.9 §15.9: must NEVER be reached under --embed-provider deterministic.
+	mux.HandleFunc("/v1/embeddings", func(w http.ResponseWriter, r *http.Request) {
+		embeddingRequests.Add(1)
+		http.Error(w, "unexpected embeddings call under deterministic provider", http.StatusInternalServerError)
 	})
 	mux.HandleFunc("/trade-api/ws/v2", func(w http.ResponseWriter, r *http.Request) {
 		conn, err := up.Upgrade(w, r, nil)
@@ -236,12 +246,116 @@ func TestM2BootReachesOnline(t *testing.T) {
 	}
 }
 
+// TestDefaultDeterministicBootAndSIGTERM (v2.9 §15.9/§15.10, -race): the
+// default --embed-provider deterministic boots the M1/M2/M2b engine with
+// vector_version 1.0 and NO embed worker/network calls, even when a
+// FREEINFERENCE_API_KEY is present, then exits 0 on SIGTERM.
+func TestDefaultDeterministicBootAndSIGTERM(t *testing.T) {
+	srv := api(t)
+	embeddingRequests.Store(0)
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/trade-api/ws/v2"
+
+	dir := t.TempDir()
+	key := writeKey(t, dir)
+	memDB := filepath.Join(dir, "memory.db")
+	auditDir := filepath.Join(dir, "audit")
+	riskFile := filepath.Join(dir, "risk_state.json")
+
+	cmd := exec.Command(bootBin,
+		"--m1", "--m2",
+		"--base", srv.URL,
+		"--key-id", "deterministic-boot-test",
+		"--key-file", key,
+		"--ws-url", wsURL,
+		"--ws-probe=false",
+		"--memory-db", memDB,
+		"--audit-dir", auditDir,
+		"--risk-file", riskFile,
+	)
+	// A key/base URL are present but --embed-provider was not set: the default
+	// must still be deterministic. If the worker wrongly starts, calls would
+	// hit the /v1/embeddings handler (or external host) instead of staying 0.
+	cmd.Env = append(os.Environ(),
+		"FREEINFERENCE_API_KEY=test-key-must-not-be-used",
+		"KALSHI_EMBED_BASE_URL="+srv.URL+"/v1",
+		"KALSHI_EMBED_PROVIDER=",
+	)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cmd.Process.Kill() }()
+
+	var outMu sync.Mutex
+	var outBuf strings.Builder
+	drain := func(r io.Reader) {
+		buf := make([]byte, 4096)
+		for {
+			n, err := r.Read(buf)
+			if n > 0 {
+				outMu.Lock()
+				outBuf.Write(buf[:n])
+				outMu.Unlock()
+			}
+			if err != nil {
+				return
+			}
+		}
+	}
+	go drain(stdout)
+	go drain(stderr)
+	output := func() string {
+		outMu.Lock()
+		defer outMu.Unlock()
+		return outBuf.String()
+	}
+
+	deadline := time.Now().Add(90 * time.Second)
+	for time.Now().Before(deadline) {
+		saw := output()
+		if strings.Contains(saw, "m2b: memory plane online") &&
+			strings.Contains(saw, "embed: provider=deterministic vector_version=1.0 worker=disabled") {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	saw := output()
+	if !strings.Contains(saw, "m2b: memory plane online") ||
+		!strings.Contains(saw, "embed: provider=deterministic vector_version=1.0 worker=disabled") {
+		t.Fatalf("deterministic boot markers missing; output:\n%s", saw)
+	}
+
+	_ = cmd.Process.Signal(syscall.SIGTERM)
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case werr := <-done:
+		if werr != nil {
+			t.Fatalf("clean deterministic SIGTERM shutdown failed: %v (output:\n%s)", werr, output())
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatalf("process did not exit after SIGTERM (output:\n%s)", output())
+	}
+	if n := embeddingRequests.Load(); n != 0 {
+		t.Fatalf("deterministic default made %d embeddings network calls, want 0", n)
+	}
+}
+
 func TestReplaySubcommandVerifyGolden(t *testing.T) {
 	out, err := exec.Command(bootBin, "replay", "--verify-golden").CombinedOutput()
 	if err != nil {
 		t.Fatalf("kalshi replay --verify-golden failed: %v\n%s", err, string(out))
 	}
-	if !strings.Contains(string(out), "verdict") || !strings.Contains(string(out), "PASS") {
-		t.Fatalf("unexpected replay output:\n%s", string(out))
+	const wantGolden = "934739fe764b7db3f01bbf56ca3e980e0bd19aa480a3c0e9ec8a1ca8aaaf3548"
+	if !strings.Contains(string(out), "verdict") || !strings.Contains(string(out), "PASS") ||
+		!strings.Contains(string(out), wantGolden) {
+		t.Fatalf("unexpected replay output (want verdict PASS + golden %s):\n%s", wantGolden, string(out))
 	}
 }

@@ -62,6 +62,9 @@ type PlaneOptions struct {
 	BatchRequestSize    int            // §10.6.1 batch size (default 8, 1–16)
 	LLMFanout           int            // §10.6.2 outer fan-out bound (default 4, max 8)
 	ProviderMaxInflight map[string]int // provider.name -> max_inflight (default 1)
+	// V2.9 §15.10.4 shared-slot arbitration with the embed worker.
+	Arbiter        *SlotArbiter // nil = router-private per-provider semaphores only
+	SharedProvider string       // provider name sharing the arbiter slot (e.g. freeinference)
 }
 
 // NewPlane assembles the research runtime.
@@ -85,10 +88,12 @@ func NewPlane(o PlaneOptions) *Plane {
 	feeds.ApplyConfig(o.Conf.Feeds) // config.json feeds.* overrides apply (M2-AUD-04)
 
 	router := NewModelRouter(RouterConfig{
-		Primary:     o.Conf.Models.Primary,
-		Ladder:      o.Conf.Models.Ladder,
-		MaxInflight: o.ProviderMaxInflight,
-		Cooldown:    time.Duration(o.Conf.Models.CooldownS) * time.Second,
+		Primary:        o.Conf.Models.Primary,
+		Ladder:         o.Conf.Models.Ladder,
+		MaxInflight:    o.ProviderMaxInflight,
+		Cooldown:       time.Duration(o.Conf.Models.CooldownS) * time.Second,
+		Arbiter:        o.Arbiter,
+		SharedProvider: o.SharedProvider,
 	}, bus)
 	for _, m := range o.Models {
 		router.Register(m)

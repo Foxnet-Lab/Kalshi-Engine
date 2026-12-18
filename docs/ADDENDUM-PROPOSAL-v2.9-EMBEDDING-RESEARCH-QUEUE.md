@@ -1,7 +1,7 @@
 # Addendum Proposal — v2.9: Embedding Provider, Research Batching & Durable Embed Queue
 
-**Status:** PROPOSAL — not yet normative. Do not implement under the running `v2.0.0-rc1` soak.
-**Target spec:** `BUILD-SPEC-V2.md` (v2.8), proposed as **v2.9**.
+**Status:** ADOPTED in BUILD-SPEC-V2.md v2.9.
+**Target spec:** `BUILD-SPEC-V2.md` (v2.9).
 **Planes touched:** Research (Read), Memory (embed), Config/Ops. **No** Write-plane or risk change.
 **Author:** build session, 2026-12-17. **Prerequisite:** 48h Demo soak green + `v2.0.0-rc1` tagged.
 

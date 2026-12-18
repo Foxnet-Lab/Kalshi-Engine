@@ -65,6 +65,14 @@ type RouterConfig struct {
 	// the default of 1 (single-slot; e.g. freeinference.org). Multi-slot
 	// providers register up to 4.
 	MaxInflight map[string]int
+	// Arbiter (§15.10.4): when non-nil, calls to SharedProvider acquire the
+	// shared single slot via Arbiter.AcquireResearch (research-first,
+	// bounded-fair embed progress) instead of the router's private semaphore.
+	Arbiter *SlotArbiter
+	// SharedProvider names the provider whose slot is shared with background
+	// embed batches (e.g. "freeinference"). Empty means all providers when
+	// Arbiter is set.
+	SharedProvider string
 }
 
 func (c *RouterConfig) defaults() {
@@ -197,12 +205,13 @@ func (r *ModelRouter) Complete(ctx context.Context, prompt string) (string, Prov
 		}
 		// §10.6.2: per-provider inflight cap (default 1) — calls serialize on a
 		// 1-slot provider regardless of fan-out.
-		if !r.acquireSlot(ctx, name) {
+		release, ok := r.acquireSlot(ctx, name)
+		if !ok {
 			continue
 		}
 		called = true
 		out, err := p.Complete(ctx, prompt)
-		r.releaseSlot(name)
+		release()
 		if err == nil {
 			r.markSuccess(name)
 			return out, p, nil
@@ -249,18 +258,26 @@ func (r *ModelRouter) semaphore(name string) chan struct{} {
 }
 
 // acquireSlot blocks until one in-flight slot frees on the provider or ctx
-// dies (returns false on cancellation — the caller just skips the provider).
-func (r *ModelRouter) acquireSlot(ctx context.Context, name string) bool {
-	select {
-	case r.semaphore(name) <- struct{}{}:
-		return true
-	case <-ctx.Done():
-		return false
+// dies. It returns a release func and ok=false on cancellation — the caller
+// just skips the provider. When a shared SlotArbiter is configured for this
+// provider (§15.10.4), research claims the shared slot with priority over
+// queued embed batches; otherwise the router's per-provider semaphore is used.
+func (r *ModelRouter) acquireSlot(ctx context.Context, name string) (func(), bool) {
+	if r.cfg.Arbiter != nil &&
+		(r.cfg.SharedProvider == "" || r.cfg.SharedProvider == name) {
+		rel, err := r.cfg.Arbiter.AcquireResearch(ctx)
+		if err != nil {
+			return nil, false
+		}
+		return rel, true
 	}
-}
-
-func (r *ModelRouter) releaseSlot(name string) {
-	<-r.semaphore(name)
+	sem := r.semaphore(name)
+	select {
+	case sem <- struct{}{}:
+		return func() { <-sem }, true
+	case <-ctx.Done():
+		return nil, false
+	}
 }
 
 // BatchComplete sends ONE batched completion ([]string in = per-item prompts,
@@ -288,12 +305,13 @@ func (r *ModelRouter) BatchComplete(ctx context.Context, prompts []string) ([]st
 		if !r.claimTry(name) {
 			continue
 		}
-		if !r.acquireSlot(ctx, name) {
+		release, ok := r.acquireSlot(ctx, name)
+		if !ok {
 			continue
 		}
 		called = true
 		out, err := bp.CompleteBatch(ctx, prompts)
-		r.releaseSlot(name)
+		release()
 		if err == nil {
 			r.markSuccess(name)
 			return out, p, nil

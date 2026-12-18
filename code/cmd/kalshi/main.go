@@ -104,6 +104,18 @@ func main() {
 		researchMinMove = flag.Float64("research-min-move-cents", 2, "skip LLM passes when fingerprint unchanged and mid moved < this (Gate/§10.5)")
 		llmBatchMax     = flag.Int("llm-batch-max", 8, "LLM micro-batch max changed markets (§10.5)")
 		llmBatchWaitMS  = flag.Int("llm-batch-wait-ms", 1000, "LLM micro-batch flush window ms (500ms-2s, §10.5)")
+		// ---- v2.9 §18.3 embed provider/queue + research batching flags ----
+		embedProvider    = flag.String("embed-provider", config.DefaultEmbedConfig().Provider, "embedding provider: deterministic|freeinference (§15.9; default deterministic = offline/replay-safe)")
+		embedModel       = flag.String("embed-model", config.DefaultEmbedConfig().Model, "hosted embedding model id (§15.9; default bge-m3)")
+		embedBatchMax    = flag.Int("embed-batch-max", config.DefaultEmbedConfig().BatchMax, "max texts per embed batch (§15.10.2; default 32)")
+		embedBatchTokens = flag.Int("embed-batch-tokens", config.DefaultEmbedConfig().BatchTokens, "token budget per embed batch (§15.10.2; default 8000)")
+		embedFlushMS     = flag.Int("embed-flush-ms", config.DefaultEmbedConfig().FlushMS, "first-job embed flush window ms (§15.10.2; default 250)")
+		embedMaxInflight = flag.Int("embed-max-inflight", config.DefaultEmbedConfig().MaxInflight, "embed worker concurrency (§15.10.2; fixed single in-flight = 1)")
+		embedMaxAttempts = flag.Int("embed-max-attempts", config.DefaultEmbedConfig().MaxAttempts, "max embed retry attempts (§15.10.2; default 5)")
+		embedQueueCap    = flag.Int("embed-queue-cap", config.DefaultEmbedConfig().QueueCap, "pending embed_jobs backpressure cap (§15.10.2; default 1000)")
+		embedHeartbeatS  = flag.Int("embed-heartbeat-s", config.DefaultEmbedConfig().HeartbeatS, "embed.heartbeat cadence seconds (§15.10.3; default 15)")
+		llmBatchSize     = flag.Int("llm-batch-request-size", 8, "items per batched LLM transport request (§10.6.1; 1 disables, 1-16)")
+		llmFanout        = flag.Int("llm-fanout", 4, "bounded concurrent per-strike LLM calls, outer bound (§10.6.2; 1-8)")
 	)
 	flag.Parse()
 
@@ -160,6 +172,28 @@ func main() {
 			cli.UWTimeout = *uwTimeout
 		case "tier":
 			cli.Tier = *tierFlag
+		case "embed-provider":
+			cli.EmbedProvider = *embedProvider
+		case "embed-model":
+			cli.EmbedModel = *embedModel
+		case "embed-batch-max":
+			cli.EmbedBatchMax = *embedBatchMax
+		case "embed-batch-tokens":
+			cli.EmbedBatchTokens = *embedBatchTokens
+		case "embed-flush-ms":
+			cli.EmbedFlushMS = *embedFlushMS
+		case "embed-max-inflight":
+			cli.EmbedMaxInflight = *embedMaxInflight
+		case "embed-max-attempts":
+			cli.EmbedMaxAttempts = *embedMaxAttempts
+		case "embed-queue-cap":
+			cli.EmbedQueueCap = *embedQueueCap
+		case "embed-heartbeat-s":
+			cli.EmbedHeartbeatS = *embedHeartbeatS
+		case "llm-batch-request-size":
+			cli.LLMBatchRequestSize = *llmBatchSize
+		case "llm-fanout":
+			cli.LLMFanout = *llmFanout
 		}
 	})
 	cfg := cfgFile.Resolve(environMap(), cli)
@@ -453,6 +487,19 @@ func main() {
 			researchPl *research.Plane
 			hubPtr     atomic.Pointer[read.BookHub] // late-bound by StartM1 (M4 signal loop books; race-free)
 		)
+		providerInflight := map[string]int{}
+		for id, pc := range cfg.Models.Providers {
+			if pc.MaxInflight > 0 {
+				providerInflight[id] = pc.MaxInflight
+			}
+		}
+		// v2.9 §15.10.4: chat and embeddings share ONE freeinference slot ->
+		// one SlotArbiter (research-first, bounded embed fairness) is passed to
+		// the research router and the embed worker's AcquireSlot hook.
+		var sharedArbiter *research.SlotArbiter
+		if cfg.Embed.Provider == "freeinference" && modelsUseProvider(cfg.Models, "freeinference") {
+			sharedArbiter = research.NewSlotArbiter(5)
+		}
 		if *m2On {
 			bd = newBoard(cl)
 			// M2BC §3: memory plane injects point-in-time facts + analogs into
@@ -477,17 +524,22 @@ func main() {
 			// would clobber the router (M3H2-AUD-03).
 			fc := research.NewKalshiFeedClient(cl, bd.Resolve)
 			researchPl = research.NewPlane(research.PlaneOptions{
-				Bus:          bus,
-				Conf:         cfg,
-				HTTPClient:   cl,
-				Fetcher:      fc,
-				BudgetFile:   "",
-				Mem:          memProv,
-				MinMoveCents: *researchMinMove,
-				BatchMax:     *llmBatchMax,
-				BatchWaitMS:  *llmBatchWaitMS,
-				WebStore:     memStore,
-				Web:          buildWebProviders(),
+				Bus:                 bus,
+				Conf:                cfg,
+				HTTPClient:          cl,
+				Fetcher:             fc,
+				BudgetFile:          "",
+				Mem:                 memProv,
+				MinMoveCents:        *researchMinMove,
+				BatchMax:            *llmBatchMax,
+				BatchWaitMS:         *llmBatchWaitMS,
+				WebStore:            memStore,
+				Web:                 buildWebProviders(),
+				BatchRequestSize:    cfg.Models.BatchRequestSize,
+				LLMFanout:           cfg.Models.Fanout,
+				ProviderMaxInflight: providerInflight,
+				Arbiter:             sharedArbiter,
+				SharedProvider:      "freeinference",
 			})
 			bd.walk(runCtx) // immediate first board
 		}
@@ -670,7 +722,56 @@ func main() {
 					}
 					return "", "", ""
 				}
+				// Default is deterministic 1.0 (sync M0-M6 path, zero network,
+				// no worker). v2.9 provider != deterministic uses the durable
+				// embed_jobs producer + worker + 15s embed.heartbeat, draining
+				// cleanly on runCtx cancel.
 				emb := embed.NewEmbedder(bus, memStore, meta)
+				var embWorker *embed.JobWorker
+				var embWorkerDone chan struct{}
+				activeVersion := embed.VectorVersion
+				if cfg.Embed.Provider != "deterministic" {
+					provider, fallback, perr := embed.NewProviderWithInfo(embed.ProviderConfig{
+						Provider: cfg.Embed.Provider, Model: cfg.Embed.Model,
+						BaseURL: cfg.Embed.BaseURL, APIKey: cfg.Embed.APIKey,
+						Timeout: 30 * time.Second,
+					})
+					if perr != nil {
+						fmt.Fprintf(os.Stderr, "  embed: %v — deterministic 1.0 fallback\n", perr)
+						provider = embed.NewDeterministicProvider()
+					} else if fallback {
+						fmt.Println("  embed: FREEINFERENCE_API_KEY absent — deterministic 1.0 fallback (no mixed index)")
+						provider = embed.NewDeterministicProvider()
+					}
+					if provider != nil && provider.Version() != embed.VectorVersion {
+						activeVersion = provider.Version()
+						emb = embed.NewQueuedEmbedder(bus, memStore, meta, provider, cfg.Embed.QueueCap)
+						wcfg := embed.DefaultWorkerConfig()
+						wcfg.Bus = bus
+						wcfg.Store = memStore
+						wcfg.Provider = provider
+						wcfg.Meta = meta
+						wcfg.BatchMax = cfg.Embed.BatchMax
+						wcfg.BatchTokens = cfg.Embed.BatchTokens
+						wcfg.FlushMS = cfg.Embed.FlushMS
+						wcfg.MaxInflight = cfg.Embed.MaxInflight
+						wcfg.MaxAttempts = cfg.Embed.MaxAttempts
+						wcfg.QueueCap = cfg.Embed.QueueCap
+						wcfg.HeartbeatInterval = time.Duration(cfg.Embed.HeartbeatS) * time.Second
+						if sharedArbiter != nil {
+							wcfg.AcquireSlot = sharedArbiter.AcquireEmbed
+						}
+						w, werr := embed.NewJobWorker(wcfg)
+						if werr != nil {
+							fmt.Fprintf(os.Stderr, "  embed: worker disabled: %v — deterministic 1.0 fallback\n", werr)
+							emb = embed.NewEmbedder(bus, memStore, meta)
+							activeVersion = embed.VectorVersion
+						} else {
+							embWorker = w
+							embWorkerDone = make(chan struct{})
+						}
+					}
+				}
 				if *rebuildIndex {
 					if err := emb.RebuildIndex(runCtx); err != nil {
 						fmt.Fprintf(os.Stderr, "  memory: index rebuild: %v\n", err)
@@ -679,6 +780,20 @@ func main() {
 					}
 				}
 				app.StartMemory(runCtx, bus, memStore, emb)
+				if embWorker != nil {
+					go func() {
+						defer close(embWorkerDone)
+						embWorker.Run(runCtx)
+					}()
+					defer func() { <-embWorkerDone }()
+					fmt.Printf("  embed: provider=%s model=%s vector_version=%s worker=online batch_max=%d batch_tokens=%d flush_ms=%d max_inflight=%d queue_cap=%d heartbeat_s=%d shared_slot=%v\n",
+						cfg.Embed.Provider, cfg.Embed.Model, activeVersion,
+						cfg.Embed.BatchMax, cfg.Embed.BatchTokens, cfg.Embed.FlushMS,
+						cfg.Embed.MaxInflight, cfg.Embed.QueueCap, cfg.Embed.HeartbeatS,
+						sharedArbiter != nil)
+				} else {
+					fmt.Printf("  embed: provider=deterministic vector_version=%s worker=disabled (zero network)\n", activeVersion)
+				}
 				fmt.Printf("  m2b: memory plane online (vectors=%d)\n", memStore.VectorCount())
 			}
 			if memStore != nil {
@@ -1014,6 +1129,21 @@ func (b *board) Resolve(spec research.FeedSpec) (string, url.Values, bool) {
 		return spec.Path, url.Values{"milestone_ids": append([]string(nil), ids...)}, true
 	}
 	return "", nil, false
+}
+
+// modelsUseProvider reports whether the configured chat route (primary or
+// fallback ladder) uses the named provider — the §15.10.4 trigger for sharing
+// one SlotArbiter with background embedding batches.
+func modelsUseProvider(m config.Models, name string) bool {
+	if strings.EqualFold(strings.TrimSpace(m.Primary), name) {
+		return true
+	}
+	for _, n := range m.Ladder {
+		if strings.EqualFold(strings.TrimSpace(n), name) {
+			return true
+		}
+	}
+	return false
 }
 
 // buildWebProviders constructs the §10.4 web-search adapters from the env keys

@@ -10,6 +10,7 @@ package embed
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -34,6 +35,10 @@ type Embedder struct {
 	quiet bool                                                  // replay mode: suppress ALL bus publishes (offline JSONL recovery
 	//            must never append new lines back into --audit-dir, M2BC-AUD-09)
 
+	provider Provider
+	queued   bool
+	queueCap int
+
 	mu     sync.Mutex
 	states map[string]*tickerState // per-ticker research/context cache
 }
@@ -44,10 +49,48 @@ type tickerState struct {
 	hasResearch bool
 }
 
-// NewEmbedder wires the embedder. meta resolves market metadata for vectors
-// (nil = unknown — domain falls back to whole-store analog search).
+// NewEmbedder wires the synchronous deterministic embedder (M0–M6 behavior is
+// bit-identical). meta resolves market metadata for vectors (nil = unknown —
+// domain falls back to whole-store analog search).
 func NewEmbedder(bus *audit.Bus, store *memory.Store, meta func(ticker string) (string, string, string)) *Embedder {
-	return &Embedder{bus: bus, store: store, meta: meta, states: map[string]*tickerState{}}
+	return &Embedder{
+		bus: bus, store: store, meta: meta, states: map[string]*tickerState{},
+		provider: NewDeterministicProvider(), queueCap: 1000,
+	}
+}
+
+// NewQueuedEmbedder wires the v2.9 durable embed_jobs producer path: book
+// records construct point-in-time text and enqueue jobs instead of embedding
+// synchronously. The worker drains the queue via JobWorker.
+func NewQueuedEmbedder(bus *audit.Bus, store *memory.Store,
+	meta func(ticker string) (string, string, string), provider Provider, queueCap int) *Embedder {
+	if provider == nil {
+		provider = NewDeterministicProvider()
+	}
+	if queueCap <= 0 {
+		queueCap = 1000
+	}
+	return &Embedder{
+		bus: bus, store: store, meta: meta, states: map[string]*tickerState{},
+		provider: provider, queued: true, queueCap: queueCap,
+	}
+}
+
+// Provider returns the active embedding provider (diagnostics/tests).
+func (e *Embedder) Provider() Provider {
+	if e.provider == nil {
+		return NewDeterministicProvider()
+	}
+	return e.provider
+}
+
+// Provider-contract methods let the runtime Embedder act as a Provider view
+// over its configured provider (default deterministic 1.0/8).
+func (e *Embedder) ID() string      { return e.Provider().ID() }
+func (e *Embedder) Dim() int        { return e.Provider().Dim() }
+func (e *Embedder) Version() string { return e.Provider().Version() }
+func (e *Embedder) Embed(ctx context.Context, texts []string) ([][]float32, error) {
+	return e.Provider().Embed(ctx, texts)
 }
 
 // Run consumes one durable subscription until ctx is done (the memory plane
@@ -152,7 +195,54 @@ func (e *Embedder) embedFromBook(ev domain.Event) {
 	}
 	e.mu.Lock()
 	st := e.states[ev.Ticker]
+	provider := e.provider
+	queued := e.queued
+	queueCap := e.queueCap
 	e.mu.Unlock()
+	if provider == nil {
+		provider = NewDeterministicProvider()
+	}
+	if queued {
+		fp := "none"
+		pRaw, conf, hasResearch := 0.0, 0.0, false
+		if st != nil {
+			if st.fp != "" {
+				fp = st.fp
+			}
+			pRaw, conf, hasResearch = st.pRaw, st.conf, st.hasResearch
+		}
+		bridgedBook := domain.Book{YesBid: p.YesBid, YesAsk: p.YesAsk, NoBid: p.NoBid, NoAsk: p.NoAsk, YesSize: p.Depth, NoSize: p.Depth}
+		summary := ""
+		if hasResearch {
+			summary = fmt.Sprintf("p_raw=%.4f confidence=%.4f", pRaw, conf)
+		}
+		text, tokens, truncated := BuildEmbedText(EmbedTextInput{
+			Ticker: ev.Ticker, ContextFingerprint: fp, Series: series,
+			Domain: dm, Category: cat, AsOf: ev.TS, Book: bridgedBook,
+			ResearchSummary: summary, MaxTokens: 8000,
+		})
+		job := memory.EmbedJob{
+			Ticker: ev.Ticker, Fingerprint: fp, AsOf: ev.TS,
+			TextHash: contentHash(text), Text: text, TokenEst: tokens, Truncated: truncated,
+			Model: provider.ID(), VectorVersion: provider.Version(),
+			Status: memory.EmbedJobPending, CorrID: ev.CorrelationID,
+			CreatedAt: ev.TS, UpdatedAt: ev.TS,
+		}
+		if res, err := e.store.EnqueueEmbedJob(job, queueCap, ev.TS); err == nil {
+			if !e.quiet && e.bus != nil {
+				if res.Created {
+					e.publishEmbedJob("enqueue", res.Job)
+				}
+				for _, s := range res.Superseded {
+					e.publishEmbedJob("supersede", s)
+				}
+				for _, d := range res.Dropped {
+					e.publishEmbedJob("failed", d)
+				}
+			}
+		}
+		return
+	}
 	in := VectorInput{Domain: dm, Category: cat, Series: series, Book: domain.Book{YesBid: p.YesBid, YesAsk: p.YesAsk, YesSize: p.Depth, NoSize: p.Depth}}
 	if st != nil {
 		in.Fingerprint, in.PRaw, in.Conf, in.HasResearch = st.fp, st.pRaw, st.conf, st.hasResearch
@@ -162,6 +252,19 @@ func (e *Embedder) embedFromBook(ev domain.Event) {
 		Ticker: ev.Ticker, VectorVersion: VectorVersion, Vec: vec,
 		Domain: dm, Category: cat, Series: series,
 	})
+}
+
+func (e *Embedder) publishEmbedJob(phase string, j memory.EmbedJob) {
+	if e.bus == nil {
+		return
+	}
+	_ = e.bus.Publish(domain.Event{V: 1, Type: domain.EvEmbedJob, Agent: "embedder",
+		Ticker: j.Ticker, CorrelationID: j.CorrID,
+		Payload: domain.EmbedJobPayload{
+			Phase: phase, JobID: j.ID, Ticker: j.Ticker, Fingerprint: j.Fingerprint,
+			TextHash: j.TextHash, Model: j.Model, VectorVersion: j.VectorVersion,
+			Status: j.Status, Attempts: j.Attempts, LastError: j.LastError,
+		}})
 }
 
 // labelSettle stamps a settled outcome (I9: labels only from settled outcomes

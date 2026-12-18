@@ -10,7 +10,7 @@ package research
 // after 3 consecutive malformed/validation failures, emitting ONE
 // llm.batch.degraded record. Provenance stays per-ticker (per-item PromptHash,
 // unique PassID, one research.read per ticker — I7); the batch prompt is
-// recorded byte-for-byte on audit.EvLLMBatch for replay.
+// recorded byte-for-byte on domain.EvLLMBatch for replay.
 
 import (
 	"context"
