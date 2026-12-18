@@ -237,22 +237,47 @@ func (r *ModelRouter) provider(name string) (Provider, bool) {
 	return p, ok
 }
 
-// providerCap returns the per-provider inflight cap (§10.6.2; default 1).
+// providerIDOf returns the provider id prefix of a modelRef (the substring
+// before the FIRST "/"), or name itself when there is no "/" — e.g.
+// "openrouter/google/gemma-4-31b-it:free" -> "openrouter" (PROVIDERS-MERGE S2:
+// MaxInflight / semaphore / SharedProvider all match by provider prefix so
+// multiple models on one provider share its cap and slot).
+func providerIDOf(name string) string {
+	if i := strings.Index(name, "/"); i > 0 {
+		return name[:i]
+	}
+	return name
+}
+
+// providerCap returns the per-provider inflight cap (§10.6.2; default 1):
+// exact-model override first, then the provider-id prefix (e.g. the
+// MaxInflight{"freeinference": 1} entry applies to
+// "freeinference/deepseek-v4-flash"), then 1.
 func (r *ModelRouter) providerCap(name string) int {
 	if c := r.cfg.MaxInflight[name]; c > 0 {
+		return c
+	}
+	if c := r.cfg.MaxInflight[providerIDOf(name)]; c > 0 {
 		return c
 	}
 	return 1
 }
 
-// semaphore lazily builds the per-provider concurrency gate.
+// semaphore lazily builds the per-provider concurrency gate. The map is keyed
+// by providerIDOf(name) so all models of one provider share ONE semaphore;
+// an exact-model override (MaxInflight[fullName] > 0) falls back to keying by
+// the full name (PROVIDERS-MERGE S2).
 func (r *ModelRouter) semaphore(name string) chan struct{} {
+	key := providerIDOf(name)
+	if r.cfg.MaxInflight[name] > 0 {
+		key = name // exact-model override keeps its own gate
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	sem, ok := r.inflight[name]
+	sem, ok := r.inflight[key]
 	if !ok {
 		sem = make(chan struct{}, r.providerCap(name))
-		r.inflight[name] = sem
+		r.inflight[key] = sem
 	}
 	return sem
 }
@@ -264,7 +289,8 @@ func (r *ModelRouter) semaphore(name string) chan struct{} {
 // queued embed batches; otherwise the router's per-provider semaphore is used.
 func (r *ModelRouter) acquireSlot(ctx context.Context, name string) (func(), bool) {
 	if r.cfg.Arbiter != nil &&
-		(r.cfg.SharedProvider == "" || r.cfg.SharedProvider == name) {
+		(r.cfg.SharedProvider == "" || r.cfg.SharedProvider == name ||
+			r.cfg.SharedProvider == providerIDOf(name)) { // S2: prefix match
 		rel, err := r.cfg.Arbiter.AcquireResearch(ctx)
 		if err != nil {
 			return nil, false

@@ -523,12 +523,17 @@ func main() {
 			// RoutingFetcher (web seam) wraps it — SetFetcher after the plane
 			// would clobber the router (M3H2-AUD-03).
 			fc := research.NewKalshiFeedClient(cl, bd.Resolve)
+			// PROVIDERS-MERGE: build the chat providers for models.primary +
+			// models.ladder (skip missing-key / unknown refs; names only in the
+			// log — NEVER API keys). Zero providers keeps publish-only=true.
+			llmProviders, llmSkipped := buildLLMProviders(cfg)
 			researchPl = research.NewPlane(research.PlaneOptions{
 				Bus:                 bus,
 				Conf:                cfg,
 				HTTPClient:          cl,
 				Fetcher:             fc,
 				BudgetFile:          "",
+				Models:              llmProviders,
 				Mem:                 memProv,
 				MinMoveCents:        *researchMinMove,
 				BatchMax:            *llmBatchMax,
@@ -542,6 +547,18 @@ func main() {
 				SharedProvider:      "freeinference",
 			})
 			bd.walk(runCtx) // immediate first board
+			if len(llmProviders) > 0 {
+				names := make([]string, 0, len(llmProviders))
+				for _, p := range llmProviders {
+					names = append(names, p.Name())
+				}
+				fmt.Printf("  llm: providers active=%v\n", names)
+			} else {
+				fmt.Println("  llm: no API keys configured — research publish-only (§18.7)")
+			}
+			if len(llmSkipped) > 0 {
+				fmt.Printf("  llm: skipped (no API key / unknown provider): %v\n", llmSkipped)
+			}
 		}
 		// M4 write plane: wire the 6 M3 single-writer boundaries into ONE
 		// ExecutionGateway + the risk ledger (BUILDER-A-SPEC §3). Requires a
@@ -1135,15 +1152,55 @@ func (b *board) Resolve(spec research.FeedSpec) (string, url.Values, bool) {
 // fallback ladder) uses the named provider — the §15.10.4 trigger for sharing
 // one SlotArbiter with background embedding batches.
 func modelsUseProvider(m config.Models, name string) bool {
-	if strings.EqualFold(strings.TrimSpace(m.Primary), name) {
+	name = strings.ToLower(strings.TrimSpace(name))
+	if name == "" {
+		return false
+	}
+	// PROVIDERS-MERGE S1: modelRefs are "<providerID>/<remoteModel>" — match
+	// the bare provider id as a PREFIX ("freeinference" matches
+	// "freeinference/deepseek-v4-flash") OR an exact ref.
+	match := func(ref string) bool {
+		r := strings.ToLower(strings.TrimSpace(ref))
+		return r == name || strings.HasPrefix(r, name+"/")
+	}
+	if match(m.Primary) {
 		return true
 	}
 	for _, n := range m.Ladder {
-		if strings.EqualFold(strings.TrimSpace(n), name) {
+		if match(n) {
 			return true
 		}
 	}
 	return false
+}
+
+// buildLLMProviders builds the OpenAI-compatible chat providers for the
+// configured models.primary + models.ladder (deduplicated, order-preserving
+// modelRefs) using the resolved per-provider endpoints (APIKey env-only).
+// Returns the providers plus the skipped refs (missing key / unknown provider)
+// — names only, NEVER keys.
+func buildLLMProviders(cfg config.Resolved) ([]research.Provider, []string) {
+	modelRefs := make([]string, 0, 1+len(cfg.Models.Ladder))
+	seen := map[string]bool{}
+	add := func(ref string) {
+		ref = strings.TrimSpace(ref)
+		if ref == "" || seen[ref] {
+			return
+		}
+		seen[ref] = true
+		modelRefs = append(modelRefs, ref)
+	}
+	add(cfg.Models.Primary)
+	for _, ref := range cfg.Models.Ladder {
+		add(ref)
+	}
+	endpoints := make(map[string]research.ProviderEndpoint, len(cfg.Models.Providers))
+	for id, pc := range cfg.Models.Providers {
+		endpoints[id] = research.ProviderEndpoint{
+			ID: id, BaseURL: pc.BaseURL, APIKey: pc.APIKey,
+		}
+	}
+	return research.BuildProviders(modelRefs, endpoints)
 }
 
 // buildWebProviders constructs the §10.4 web-search adapters from the env keys

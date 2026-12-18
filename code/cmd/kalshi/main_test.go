@@ -26,6 +26,8 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+
+	"kalshi-v2/internal/config"
 )
 
 var bootBin string
@@ -357,5 +359,90 @@ func TestReplaySubcommandVerifyGolden(t *testing.T) {
 	if !strings.Contains(string(out), "verdict") || !strings.Contains(string(out), "PASS") ||
 		!strings.Contains(string(out), wantGolden) {
 		t.Fatalf("unexpected replay output (want verdict PASS + golden %s):\n%s", wantGolden, string(out))
+	}
+}
+
+// PROVIDERS-MERGE S1: modelsUseProvider matches a bare provider id against
+// "<providerID>/<remoteModel>" modelRefs (prefix), plus exact refs.
+func TestModelsUseProviderPrefix(t *testing.T) {
+	m := config.Models{
+		Primary: "freeinference/deepseek-v4-flash",
+		Ladder:  []string{"openrouter/google/gemma-4-31b-it:free"},
+	}
+	if !modelsUseProvider(m, "freeinference") {
+		t.Fatal("freeinference/deepseek-v4-flash must match provider freeinference")
+	}
+	if !modelsUseProvider(m, "openrouter") {
+		t.Fatal("openrouter/google/gemma-4-31b-it:free must match provider openrouter")
+	}
+	if modelsUseProvider(m, "google") {
+		t.Fatal("google provider must not match")
+	}
+	if !modelsUseProvider(m, "freeinference/deepseek-v4-flash") {
+		t.Fatal("exact model ref must still match")
+	}
+	// An openrouter ref does NOT match the freeinference provider (no false
+	// prefix: "openrouter/..." is not "freeinference/...").
+	m2 := config.Models{Primary: "openrouter/google/gemma-4-31b-it:free"}
+	if modelsUseProvider(m2, "freeinference") {
+		t.Fatal("openrouter ref must NOT match freeinference")
+	}
+	if !modelsUseProvider(m2, "openrouter") {
+		t.Fatal("openrouter ref must match openrouter")
+	}
+	if modelsUseProvider(m2, "openrouter/google/gemma-4-31b-it") {
+		t.Fatal("a longer model name must not prefix-match a shorter ref")
+	}
+}
+
+// PROVIDERS-MERGE: buildLLMProviders builds only keyed providers (full
+// modelRef names), lists unkeyed refs as skipped, and never leaks keys into
+// KeyValues().
+func TestBuildLLMProvidersPartialKeys(t *testing.T) {
+	const keyOR = "sk-or-SECRET-111"
+	const keyFI = "sk-fi-SECRET-222"
+	cfg := config.Resolved{
+		Models: config.Models{
+			Primary: "openrouter/google/gemma-4-31b-it:free",
+			Ladder: []string{
+				"freeinference/deepseek-v4-flash",
+				"google/gemini-2.5-pro",
+				"opencode_go/gpt-5-mini",
+			},
+			Providers: map[string]config.ModelProviderCfg{
+				"openrouter":    {BaseURL: "https://openrouter.ai/api/v1", APIKey: keyOR, MaxInflight: 4},
+				"freeinference": {BaseURL: "https://freeinference.org/v1", APIKey: keyFI, MaxInflight: 1},
+				"google":        {BaseURL: "https://generativelanguage.googleapis.com/v1beta/openai", APIKey: "", MaxInflight: 4},
+				"opencode_zen":  {BaseURL: "https://opencode.ai/inference/openai/v1", APIKey: "", MaxInflight: 4},
+				"opencode_go":   {BaseURL: "https://opencode.ai/zen/go/v1", APIKey: "", MaxInflight: 4},
+			},
+		},
+	}
+	provs, skipped := buildLLMProviders(cfg)
+	if len(provs) != 2 {
+		t.Fatalf("providers = %d, want 2 (only keyed providers)", len(provs))
+	}
+	if provs[0].Name() != "openrouter/google/gemma-4-31b-it:free" {
+		t.Fatalf("provider[0].Name() = %q", provs[0].Name())
+	}
+	if provs[1].Name() != "freeinference/deepseek-v4-flash" {
+		t.Fatalf("provider[1].Name() = %q", provs[1].Name())
+	}
+	if len(skipped) != 2 {
+		t.Fatalf("skipped = %v, want the 2 unkeyed refs", skipped)
+	}
+	skipSet := map[string]bool{}
+	for _, s := range skipped {
+		skipSet[s] = true
+	}
+	if !skipSet["google/gemini-2.5-pro"] || !skipSet["opencode_go/gpt-5-mini"] {
+		t.Fatalf("skipped = %v", skipped)
+	}
+	// Zero keys leak into the boot key=value dump.
+	for k, v := range cfg.KeyValues() {
+		if strings.Contains(v, keyOR) || strings.Contains(v, keyFI) ||
+			strings.Contains(v, "SECRET-111") || strings.Contains(v, "SECRET-222") {
+			t.Fatalf("API key leaked into KeyValues()[%q] = %q", k, v)
+		}
 	}
 }
