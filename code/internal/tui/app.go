@@ -225,8 +225,15 @@ func (m Model) updateInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.dropInput()
 		return m.refresh(), nil
 	case "enter":
-		// TUI-BT-B: input capture only — submission over the copilot socket is
-		// post-BT-B. Unfocus and clear.
+		if m.focus == focusFilter {
+			// Commit the corr filter: unfocus but keep the typed filter active
+			// on the AGENTS pane. Esc (below) is the only way to clear it.
+			m.focus = focusNone
+			m.filter.Blur()
+			return m.refresh(), nil
+		}
+		// TUI-BT-B: CONSOLE prompt capture only — submission over the copilot
+		// socket is post-BT-B. Unfocus and clear.
 		m.dropInput()
 		return m.refresh(), nil
 	}
@@ -294,7 +301,7 @@ func (m Model) View() string {
 // bottomBar renders the reserved bottom row: the active input overlay or the
 // keybinding/theme hint bar. Never wider than m.width (ANSI-aware clamp).
 func (m Model) bottomBar() string {
-	th := m.console.themeLocked()
+	th := m.console.Theme()
 	var line string
 	switch m.focus {
 	case focusPrompt:
@@ -309,7 +316,7 @@ func (m Model) bottomBar() string {
 
 // helpOverlay is the centered keybinding help box (covers the whole screen).
 func (m Model) helpOverlay() string {
-	th := m.console.themeLocked()
+	th := m.console.Theme()
 	const helpText = `KALSHI ENGINE · TUI KEYS
 
 1-6        jump to tab (CONSOLE MEMORY AGENTS STATUS TRADES CALIBRATION)

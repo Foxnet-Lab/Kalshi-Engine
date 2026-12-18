@@ -189,6 +189,13 @@ func (c *Console) ThemeName() string {
 	return c.themeName
 }
 
+// Theme returns the active semantic theme (thread-safe).
+func (c *Console) Theme() Theme {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.themeLocked()
+}
+
 // themeLocked returns the active theme (c.mu held).
 func (c *Console) themeLocked() Theme {
 	if c.theme.Name == "" {

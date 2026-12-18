@@ -200,3 +200,47 @@ func TestModelMouseWheel(t *testing.T) {
 		t.Fatalf("wheel up offset = %d, want %d", got, wheelLines)
 	}
 }
+
+// TestModelCorrFilterEnterPersistsEscClears: Enter commits the AGENTS corr
+// filter (focus drops, filter stays); Esc clears it.
+func TestModelCorrFilterEnterPersistsEscClears(t *testing.T) {
+	m, c := resized(t)
+	// AGENTS tab (index 2 -> digit "3") then open the corr filter with "/".
+	mm, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("3")})
+	m = mm.(Model)
+	if c.Tab() != TabAgents {
+		t.Fatalf("tab = %v, want AGENTS", c.Tab())
+	}
+	mm, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("/")})
+	m = mm.(Model)
+	if m.focus != focusFilter {
+		t.Fatal("/ on AGENTS did not focus the corr filter")
+	}
+	for _, r := range "c-123" {
+		mm, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(string(r))})
+		m = mm.(Model)
+	}
+	if got := c.agents.filterCorr; got != "c-123" {
+		t.Fatalf("filter while typing = %q, want c-123", got)
+	}
+	// Enter: unfocus but keep the filter active.
+	mm, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = mm.(Model)
+	if m.focus != focusNone {
+		t.Fatalf("enter left focus = %v, want none", m.focus)
+	}
+	if got := c.agents.filterCorr; got != "c-123" {
+		t.Fatalf("enter cleared the corr filter: %q", got)
+	}
+	// Reopen and Esc: clears the filter.
+	mm, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("/")})
+	m = mm.(Model)
+	mm, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	m = mm.(Model)
+	if got := c.agents.filterCorr; got != "" {
+		t.Fatalf("esc did not clear the corr filter: %q", got)
+	}
+	if m.focus != focusNone {
+		t.Fatalf("esc left focus = %v, want none", m.focus)
+	}
+}
