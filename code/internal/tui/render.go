@@ -27,6 +27,15 @@ type Status struct {
 	Hypotheses    int
 	Reflections   int
 	Calibration   []LaneTelemetry // optional live per-lane calibration status
+
+	// v2.9 event-fed observability fields (TUI-BT-A §3; zero = idle/healthy).
+	EmbedPending     int   // embed.heartbeat queue_depth
+	EmbedInflight    int   // embed.heartbeat inflight
+	EmbedDropped     int64 // embed.heartbeat dropped_total
+	EmbedDegraded    bool  // embed.degraded seen
+	LLMBatchSize     int   // llm.batch size (items in the last transport batch)
+	LLMBatchDegraded bool  // llm.batch.degraded seen
+	KillSwitch       bool  // system.kill_switch active
 }
 
 // Render returns the ANSI status pane (single fixed-width block).
