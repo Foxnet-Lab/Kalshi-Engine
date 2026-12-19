@@ -10,9 +10,9 @@ Kalshi-Engine is a ground-up, paper-first autonomous trading engine for Kalshi p
 
 It streams every book over WebSocket, injects real-world context from **six canonical Kalshi `/live_data/*` endpoints** (weather index + calibrations, milestone game stats, event live data, batch, forecast percentiles), routes research through a three-stage LLM ladder with per-model circuit breakers, sizes and vets each bet under a budgeted underwriter, and remembers **everything** — every trade, every claim, every settled outcome — in a WAL-backed memory plane it can replay at any point in time (I7/I9).
 
-It also ships with a per-agent multitab lipgloss TUI on six tabs — **`CONSOLE`, `MEMORY`, `AGENTS`, `STATUS`, `TRADES`, `CALIBRATION`** — a dormant operator copilot on a `0600` Unix socket, and a token-budget governor that throttles the whole pit under choke.
+It also ships with an interactive **Bubble Tea TUI** (`--tui`, `--tui-theme`) on six tabs — **`CONSOLE`, `MEMORY`, `AGENTS`, `STATUS`, `TRADES`, `CALIBRATION`** — with four themes (`foxnet`, `tokyo-night`, `catppuccin`, `high-contrast`), responsive breakpoints, mouse/touch support, and an inline `/` copilot prompt — alongside the dormant operator copilot on a `0600` Unix socket and a token-budget governor that throttles the whole pit under choke.
 
-Research and embeddings run on five built-in OpenAI-compatible providers (OpenRouter, FreeInference, Google AI Studio, OpenCode Zen, OpenCode Go) with env-only API keys, batched LLM research, and pluggable hosted embeddings (`bge-m3` over a crash-safe SQLite queue, deterministic offline default).
+Research and embeddings run on five built-in OpenAI-compatible LLM providers (OpenRouter, FreeInference, Google AI Studio, OpenCode Zen, OpenCode Go) with env-only API keys, six built-in web search APIs (`web.exa`, `web.linkup`, `web.brave`, `web.tavily`, `web.serper`, `web.tinyfish`) with priority failover, batched LLM research, and pluggable hosted embeddings (`bge-m3` over a crash-safe SQLite queue, deterministic offline default).
 
 ---
 
@@ -24,9 +24,9 @@ Research and embeddings run on five built-in OpenAI-compatible providers (OpenRo
 
 - **Read** — Book hub (seq-gapped stream, snapshot-first WS client, REST fallback sweeper), 6 canonical `/live_data/*` endpoints, QPU prior loader. `M1-M2 shipped`
 - **Decision** — Pure `Decide()` gates 1–10 + `DecideExit()` E1–E5, durable risk ledger, §8 calibration / §8.1 forward-only edge policy, lane freeze sentinels, sizing, exits. `M3 + M5 shipped`
-- **Research** — Context assembler → Researcher → Communicator → Verifier pipeline, deterministic rule solver, v2 budgeted underwriter (I4), §10.6 transport batching + bounded fan-out, 5-provider OpenAI-compat router (zero external SDKs), research-first SlotArbiter. `M2 + v2.9 shipped`
+- **Research** — Context assembler → Researcher → Communicator → Verifier pipeline, deterministic rule solver, v2 budgeted underwriter (I4), opt-in LLM underwriter advisor, 6-provider web search failover (`exa → linkup → brave → tavily → serper → tinyfish`), §10.6 transport batching + bounded fan-out, 5-provider OpenAI-compat router (zero external SDKs), research-first SlotArbiter. `M2 + v2.9 + WIRE-MERGE shipped`
 - **Memory** — Pure-Go SQLite WAL stores (append-only, trigger-enforced), entity resolution (§15.7), analog vectors, §15.8 hypothesis/reflection loop, piece-of-the-past replay, pluggable Embedder (deterministic 8-dim default or hosted bge-m3 1024-dim) backed by a durable embed_jobs queue. `M2b + M5 + v2.9 shipped`
-- **Operator** — Copilot (inform / inject / two-phase directives, `0600` socket) + 6-tab multitab lipgloss TUI (`CONSOLE`/`MEMORY`/`AGENTS`/`STATUS`/`TRADES`/`CALIBRATION`) with live telemetry attachment. `M2c + M5 shipped`
+- **Operator** — Interactive Bubble Tea TUI (`--tui`, 4 themes, responsive landscape/portrait/mobile layout, mouse/touch tabs + wheel scroll, inline `/` copilot prompt, sim playback controls) + LLM/search-grounded copilot (inform / inject / two-phase directives, `0600` socket). `M2c + M5 + v2.10 shipped`
 - **Write** — `ExecutionGateway`: single boundary for real orders under the §18.5.1 three-key gate, V2 order lifecycle, paper fills/exits, kill switch, graduation ladder. `M4 shipped (paper-first; live canary pending)`
 
 <p align="center">
@@ -83,6 +83,8 @@ Yes, actual quantum. Kalshi-Engine doesn't punt the hard part to a hype slide �
 - **M5 calibration** — §8 live calibration lanes (`ECE`/`Brier`/ROI), lane freeze wildcard sentinels, add-β `Calibrate` + memory-seeded priors, §15.8 hypotheses/reflections, `TRADES`/`CALIBRATION` tabs + telemetry attachment. Deterministic `Calibrate` + sentinel tests.
 - **M6 release** — §19.1 deterministic replay harness (v1 CSV, v2 audit JSONL, synthetic control, 7 assertions, golden SHA-256), `kalshi replay` CLI, `demo-preflight` read-only probe, soak/canary runbook. 48h demo soak + 1-contract live canary pending (`docs/SOAK-CANARY-RUNBOOK.md`).
 - **v2.9 & 5-provider LLM stack** — §10.6 batched Researcher transport (`--llm-batch-request-size`) + per-item fallback + batch-parse circuit breaker, bounded per-strike fan-out (`--llm-fanout`) with deterministic phase-major emission (I3/I7), §15.9/§15.10 pluggable `bge-m3` embedder + crash-safe `embed_jobs` queue + `embed.heartbeat`, §15.10.4 research-first `SlotArbiter`, and 5 built-in OpenAI-compatible providers (`openrouter`, `freeinference`, `google`, `opencode_zen`, `opencode_go`) with env-only keys. `Merged on main; race + replay golden green.`
+- **Bubble Tea TUI & 6-provider web search** — Full Bubble Tea (`v1.3.11`) + Bubbles (`v0.21.1`) TUI (`--tui`, `--tui-theme`), 4 semantic themes (`foxnet`, `tokyo-night`, `catppuccin`, `high-contrast`), 3 responsive breakpoints (`≥120` / `72–119` / `<72`), mouse/touch tab clicks + wheel scroll, inline `/` copilot prompt (`inform:`/`inject:`/`directive:`/`confirm:`), 6 env-only web search APIs with failover (`exa → linkup → brave → tavily → serper → tinyfish`), and opt-in I4-compliant LLM underwriter advisor.
+- **v2.10 soak-replay sim & TUI playback** — WAL-safe `kalshi sim snapshot` (`VACUUM INTO` + `PRAGMA integrity_check` + path-overlap refusal + `demo_only: true` manifest), `kalshi replay --audit-dir ...` (`offline` / `live-llm` / `live-all`, depth-bounded `PaperBookSim`, deterministic `SimHash`), and interactive `--tui` playback (`Space` pause/resume, `[`/`]` speed `0.5×–50×`, `.` single-step).
 
 **Build cred:** `CGO_ENABLED=0 go build ./cmd/kalshi` → a static ELF with zero C. Every handoff gate: `go vet`, `go test -race -count=1 ./...`, `go test -race -tags=replay -count=1 ./...`, `go test -race -count=20 -cpu=1,2,4`, `make test-qpu`, and the `--no-net` boot.
 
@@ -108,6 +110,7 @@ Relevant reading:
 - [`contracts/qpu_priors.schema.json`](./contracts/qpu_priors.schema.json) — the shared quantum-artifact contract
 - [`docs/CODE-M0.md`](./docs/CODE-M0.md) — status
 - [`docs/SOAK-CANARY-RUNBOOK.md`](./docs/SOAK-CANARY-RUNBOOK.md) — M6 pre-flight, 48h soak, three-key arming, canary
+- [`docs/ADDENDUM-PROPOSAL-v2.10-SOAK-REPLAY-SIM.md`](./docs/ADDENDUM-PROPOSAL-v2.10-SOAK-REPLAY-SIM.md) — v2.10 soak-replay simulator & TUI playback addendum (adopted)
 - [`Foxnet-Lab/kalshi`](https://github.com/Foxnet-Lab/kalshi) — canonical wire specs (`specs/openapi.yaml` + `specs/asyncapi.yaml`)
 
 ---
@@ -121,9 +124,18 @@ Relevant reading:
   - `opencode_zen` — `OPENCODE_API_KEY` (fallback `OPENCODE_ZEN_API_KEY`), default `max_inflight: 4`
   - `opencode_go` — `OPENCODE_GO_API_KEY` (fallback `OPENCODE_API_KEY`), default `max_inflight: 4`
   - Keys are **env-only** (never read from `config.json`, never logged or dumped to audit). Missing keys skip cleanly; zero keyed providers run in `publish-only` mode.
+- **6 Web Search APIs (env-only, priority failover):** `EXA_API_KEY` (`web.exa`) → `LINKUP_API_KEY` (`web.linkup`) → `BRAVE_API_KEY` (`web.brave`) → `TAVILY_API_KEY` (`web.tavily`) → `SERPER_API_KEY` (`web.serper`) → `TINYFISH_API_KEY` (`web.tinyfish`). Keys are env-only, missing keys skip cleanly, and the failover searcher also powers `inform:` copilot grounding and the opt-in LLM underwriter advisor.
 - **§10.6 Transport Batching & Bounded Fan-Out:** batches Researcher prompts (default `8`, range `1–16`) with mandatory per-item validation, individual fallback, verbatim `llm.batch` audit records (I7), and a per-provider batch-parse circuit breaker. Strike fan-out (default `4`, max `8`) emits sequentially in phase-major input order so replay stays bit-identical.
 - **§15.9 / §15.10 Pluggable Embeddings & Durable Queue:** defaults to offline/replay-safe `deterministic` 8-dim vectors; `--embed-provider freeinference` enables hosted `bge-m3` (1024-dim, 8K per-text truncation) drained through a crash-safe SQLite `embed_jobs` queue with FIFO overflow protection and `embed.heartbeat` telemetry.
 - **§15.10.4 Shared-Slot `SlotArbiter`:** when chat and embeddings share `freeinference`, live LLM research preempts background embeds with bounded fairness so single-slot concurrency is never breached.
+
+---
+
+## v2.10 Soak-Replay Sim & Bubble Tea TUI
+
+- **Snapshot (`kalshi sim snapshot`):** takes a read-only WAL-safe copy (`VACUUM INTO` + `PRAGMA integrity_check`) of an audit dir and `memory.db` into an isolated `--out` directory (`demo_only: true` manifest, refuses path overlap with live dirs).
+- **Replay & Sim (`kalshi replay --audit-dir ...`):** replays captured v2 audit streams through `Decide()`/`DecideExit()` and a depth-bounded `PaperBookSim` in `offline` (bit-deterministic `SimHash`), `live-llm` (budget-capped via `--sim-budget-usd`), or `live-all` (`--sim-enable-web`, prints I9 lookahead warning) modes. Isolated from live §8.1 calibration.
+- **Interactive TUI (`--tui`, `--tui-theme`):** works on live `--m1` runs and `--audit-dir` sim playback (`Space` pause/resume, `[`/`]` speed `0.5×–50×`, `.` single-step, `/` copilot prompt, `t` theme cycle, `1`–`6` or click/tap tabs).
 
 ---
 
@@ -162,14 +174,28 @@ go run ./cmd/kalshi \
 # paper full-stack with live LLM provider + hosted bge-m3 embeddings:
 export OPENROUTER_API_KEY="<key>"        # or FREEINFERENCE_API_KEY / GEMINI_API_KEY / OPENCODE_*
 export FREEINFERENCE_API_KEY="<key>"     # also drives --embed-provider freeinference
+# optional web-search keys (priority failover) — any of:
+# BRAVE_API_KEY / EXA_API_KEY / TAVILY_API_KEY / SERPER_API_KEY / LINKUP_API_KEY / TINYFISH_API_KEY
+export BRAVE_API_KEY="<key>"             # optional
+# --tui opens the interactive Bubble Tea console; omit --tui for headless daemon logs
 go run ./cmd/kalshi \
   --base https://external-api.demo.kalshi.co \
   --key-id <KALSHI_ACCESS_KEY> \
   --key-file <pem> \
   --m1 --m2 \
+  --tui --tui-theme foxnet \
   --llm-batch-request-size 8 \
   --llm-fanout 4 \
   --embed-provider freeinference
+```
+
+```bash
+# v2.10 soak-replay sim: WAL-safe snapshot + interactive TUI playback
+go run ./cmd/kalshi sim snapshot \
+  --out ~/.kalshi/sim-snap/soak1
+go run ./cmd/kalshi replay \
+  --audit-dir ~/.kalshi/sim-snap/soak1/audit \
+  --tui --speed 10 --tui-theme foxnet
 ```
 
 ---
@@ -179,8 +205,8 @@ go run ./cmd/kalshi \
 - **`BUILD-SPEC-V2.md`** — the v2 ground-up rebuild spec:
   - Invariants I1–I11, pure `Decide()` gate chain, risk ledger
   - Calibration (§8), memory plane (§15), token-budget governor (§12.10)
-  - Dormant copilot (§17), replay harness (§19.1)
-  - v2.6 decisions locked; **v2.7+v2.8** adopts §8.1 / §15.8 / §18.5.1 / §10.4 / §10.5
+  - Dormant copilot (§17), replay harness (§19.1), v2.10 soak-replay sim + playback (§19.2–§19.4)
+  - v2.6 decisions locked; **v2.7+v2.8** adopts §8.1 / §15.8 / §18.5.1 / §10.4 / §10.5; **v2.9** adopts §10.6 / §15.9–§15.10; **v2.10** adopts §19.2–§19.4 soak-replay sim
 
 - **`docs/QPU-ENHANCEMENT-SPEC.md`** — the full quantum-prior seam: mandates, invariant matrix, worker isolation.
 
