@@ -5,21 +5,26 @@ package replay
 // internals. Default fixture is bundled here (and prefers docs/ when present).
 
 import (
+	"context"
 	"encoding/csv"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"math"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"text/tabwriter"
 	"time"
 
 	"kalshi-v2/internal/calib"
+	"kalshi-v2/internal/tui"
 )
 
 // V1GoldenHash is the committed SHA-256 golden hash of the v1 historical
@@ -67,11 +72,44 @@ func RunCLI(args []string, stdout, stderr io.Writer) int {
 	csvPath := fs.String("csv", "", "path to v1 24h orders CSV (default: bundled v1 fixture)")
 	jsonOut := fs.Bool("json", false, "emit structured JSON report")
 	verifyGolden := fs.Bool("verify-golden", false, "exit 0 iff all 7 §19.1 assertions pass and golden SHA-256 matches")
+	// v2.10 SIM-MERGE §3: v2 audit-tape simulation flags. The v1 CSV path
+	// (--csv / --verify-golden / --json) is untouched and bit-identical when
+	// --audit-dir is empty.
+	auditDir := fs.String("audit-dir", "", "v2 audit JSONL dir to simulate (when set, runs the v2.10 sim driver instead of the v1 CSV replay)")
+	simMode := fs.String("sim-mode", string(SimModeOffline), "sim mode: offline|live-llm|live-all")
+	simAuditDir := fs.String("sim-audit-dir", "", "isolated sim audit JSONL dir (optional; refused if it overlaps --audit-dir or live dirs)")
+	simBudget := fs.Float64("sim-budget-usd", DefaultSimBudgetUSD, "paid-eval budget ceiling in USD (live-llm/live-all)")
+	simSlippage := fs.Float64("sim-slippage-cents", DefaultSimSlippageCents, "conservative per-contract slippage in cents")
+	simEnableWeb := fs.Bool("sim-enable-web", false, "allow live web lookups in live-all sim mode (prints an I9 lookahead warning)")
+	speed := fs.Float64("speed", 0, "playback speed multiplier (0 = max; default 0 headless, 10.0 with --tui)")
+	fromStr := fs.String("from", "", "inclusive replay window start (RFC3339)")
+	toStr := fs.String("to", "", "inclusive replay window end (RFC3339)")
+	maxEvents := fs.Int("max-events", 0, "max events to replay (0 = all)")
+	tuiOn := fs.Bool("tui", false, "interactive Bubble Tea playback over the sim (requires --audit-dir)")
+	tuiTheme := fs.String("tui-theme", "foxnet", "TUI theme preset: foxnet|tokyo-night|catppuccin|high-contrast")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 	if fs.NArg() > 0 {
 		fmt.Fprintf(stderr, "replay: unexpected argument(s): %s\n", strings.Join(fs.Args(), " "))
+		return 2
+	}
+	if strings.TrimSpace(*auditDir) != "" {
+		speedSet := false
+		fs.Visit(func(f *flag.Flag) {
+			if f.Name == "speed" {
+				speedSet = true
+			}
+		})
+		return runSimReplayCLI(simReplayCLIOptions{
+			auditDir: *auditDir, simMode: *simMode, simAuditDir: *simAuditDir,
+			budgetUSD: *simBudget, slippageCents: *simSlippage, enableWeb: *simEnableWeb,
+			speed: *speed, speedSet: speedSet, from: *fromStr, to: *toStr,
+			maxEvents: *maxEvents, tui: *tuiOn, theme: *tuiTheme, json: *jsonOut,
+		}, stdout, stderr)
+	}
+	if *tuiOn {
+		fmt.Fprintln(stderr, "replay: --tui requires --audit-dir")
 		return 2
 	}
 
@@ -163,6 +201,151 @@ func RunCLI(args []string, stdout, stderr io.Writer) int {
 	if !allPass {
 		return 1
 	}
+	return 0
+}
+
+// simReplayCLIOptions carries the v2.10 audit-tape simulation CLI flags.
+type simReplayCLIOptions struct {
+	auditDir      string
+	simMode       string
+	simAuditDir   string
+	budgetUSD     float64
+	slippageCents float64
+	enableWeb     bool
+	speed         float64
+	speedSet      bool
+	from          string
+	to            string
+	maxEvents     int
+	tui           bool
+	theme         string
+	json          bool
+}
+
+// runSimReplayCLI executes `kalshi replay --audit-dir ...` (SIM-MERGE §3):
+// headless by default (replay.RunSim), or interactive with --tui (Bubble Tea
+// console wired to the simulator's WaitStep playback seam).
+func runSimReplayCLI(o simReplayCLIOptions, stdout, stderr io.Writer) int {
+	var from, to time.Time
+	if s := strings.TrimSpace(o.from); s != "" {
+		t, err := time.Parse(time.RFC3339Nano, s)
+		if err != nil {
+			fmt.Fprintf(stderr, "replay: --from: %v (want RFC3339)\n", err)
+			return 2
+		}
+		from = t
+	}
+	if s := strings.TrimSpace(o.to); s != "" {
+		t, err := time.Parse(time.RFC3339Nano, s)
+		if err != nil {
+			fmt.Fprintf(stderr, "replay: --to: %v (want RFC3339)\n", err)
+			return 2
+		}
+		to = t
+	}
+	mode := SimMode(strings.ToLower(strings.TrimSpace(o.simMode)))
+	if mode == "" {
+		mode = SimModeOffline
+	}
+	speed := o.speed
+	if o.tui && !o.speedSet {
+		speed = 10.0
+	}
+	if o.enableWeb {
+		fmt.Fprintln(stderr, "replay: WARNING --sim-enable-web enables live web lookups during replay (I9 lookahead risk: results may use information recorded after the decision)")
+	}
+	cfg := SimConfig{
+		Mode:          mode,
+		AuditDir:      o.auditDir,
+		SimAuditDir:   o.simAuditDir,
+		BudgetUSD:     o.budgetUSD,
+		SlippageCents: o.slippageCents,
+		EnableWeb:     o.enableWeb,
+		Speed:         speed,
+		From:          from,
+		To:            to,
+		MaxEvents:     o.maxEvents,
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	if !o.tui {
+		rep, err := RunSim(ctx, cfg)
+		if err != nil {
+			fmt.Fprintf(stderr, "replay: sim: %v\n", err)
+			return 1
+		}
+		return emitSimReport(stdout, stderr, rep, o.json)
+	}
+
+	// Interactive TUI playback (SIM-MERGE §3): the console consumes events,
+	// the playback controller pauses/steps/speeds the sim loop through the
+	// WaitStep seam, and the sim runs on simCtx cancelled on TUI exit.
+	console := tui.NewConsole("sim")
+	if strings.TrimSpace(o.theme) != "" {
+		if !console.SetTheme(o.theme) {
+			fmt.Fprintf(stderr, "replay: unknown --tui-theme %q (using default foxnet)\n", o.theme)
+		}
+	}
+	ctrl := tui.NewPlaybackController(0, string(cfg.Mode))
+	ctrl.SetSpeed(speed)
+	cfg.OnEvent = console.OnEvent
+	cfg.WaitStep = func(stepCtx context.Context, idx, total int) error {
+		return ctrl.WaitStep(stepCtx, idx, total, 50*time.Millisecond)
+	}
+	simCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	type simResult struct {
+		rep SimReport
+		err error
+	}
+	resCh := make(chan simResult, 1)
+	go func() {
+		rep, err := RunSim(simCtx, cfg)
+		resCh <- simResult{rep: rep, err: err}
+	}()
+	prog := tui.NewProgram(simCtx, console, tui.ModelOptions{Playback: ctrl})
+	_, tuiErr := prog.Run()
+	cancel() // TUI exited: stop the sim loop cleanly, then wait for it.
+	res := <-resCh
+	if tuiErr != nil {
+		fmt.Fprintf(stderr, "replay: tui: %v\n", tuiErr)
+		return 1
+	}
+	if res.err != nil && !errors.Is(res.err, context.Canceled) {
+		fmt.Fprintf(stderr, "replay: sim: %v\n", res.err)
+		return 1
+	}
+	// On early TUI exit the sim loop was cancelled; still print the partial
+	// final SimReport summary.
+	return emitSimReport(stdout, stderr, res.rep, o.json)
+}
+
+// emitSimReport prints a SimReport as JSON or a clean human summary.
+func emitSimReport(stdout, stderr io.Writer, rep SimReport, asJSON bool) int {
+	if asJSON {
+		raw, err := json.MarshalIndent(rep, "", "  ")
+		if err != nil {
+			fmt.Fprintf(stderr, "replay: encode sim json: %v\n", err)
+			return 2
+		}
+		fmt.Fprintln(stdout, string(raw))
+		return 0
+	}
+	fmt.Fprintf(stdout, "KALSHI SIM REPLAY · %s\n", rep.Mode)
+	tw := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "metric\tvalue")
+	fmt.Fprintf(tw, "events replayed\t%d\n", rep.EventsReplayed)
+	fmt.Fprintf(tw, "buys\t%d\n", rep.Buys)
+	fmt.Fprintf(tw, "fills\t%d\n", rep.Fills)
+	fmt.Fprintf(tw, "sim PnL\t%.4f\n", rep.SimPnLUSD)
+	fmt.Fprintf(tw, "sim fees\t%.4f\n", rep.SimFeesUSD)
+	fmt.Fprintf(tw, "max drawdown\t%.4f\n", rep.MaxDrawdownUSD)
+	fmt.Fprintf(tw, "peak exposure\t%.4f\n", rep.PeakExposureUSD)
+	fmt.Fprintf(tw, "budget spent\t%.4f\n", rep.BudgetSpentUSD)
+	fmt.Fprintf(tw, "budget reached\t%v\n", rep.BudgetReached)
+	fmt.Fprintf(tw, "sim hash\t%s\n", rep.SimHash)
+	_ = tw.Flush()
 	return 0
 }
 

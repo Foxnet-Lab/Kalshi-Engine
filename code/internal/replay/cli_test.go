@@ -142,3 +142,98 @@ func TestEmbeddedV1FixtureMatchesGolden(t *testing.T) {
 		t.Fatalf("embedded golden = %s, want %s", rep.GoldenHash, V1GoldenHash)
 	}
 }
+
+// SIM-MERGE §3: `kalshi replay --audit-dir ...` headless JSON report +
+// SimHash determinism + slicing, while the v1 --verify-golden path stays
+// bit-identical at 934739fe… / PASS.
+func TestRunCLISimAuditDirHeadlessJSON(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("testdata", "v2_audit_day.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	auditDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(auditDir, "2026-12-18.jsonl"), raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	code, out, errB := runCLIForTest(t, "--audit-dir", auditDir, "--json")
+	if code != 0 {
+		t.Fatalf("sim replay exit=%d stderr=%s\n%s", code, errB, out)
+	}
+	var rep SimReport
+	if err := json.Unmarshal([]byte(out), &rep); err != nil {
+		t.Fatalf("invalid SimReport JSON: %v\n%s", err, out)
+	}
+	if len(rep.SimHash) != 64 {
+		t.Fatalf("SimHash = %q, want 64 hex chars", rep.SimHash)
+	}
+	if rep.Mode != SimModeOffline || rep.EventsReplayed != 7 {
+		t.Fatalf("sim report mode=%q events=%d, want offline/7", rep.Mode, rep.EventsReplayed)
+	}
+	if rep.Fills == 0 || rep.Buys == 0 {
+		t.Fatalf("expected simulated buys/fills: buys=%d fills=%d", rep.Buys, rep.Fills)
+	}
+	for _, key := range []string{`"sim_hash"`, `"events_replayed"`, `"sim_pnl_usd"`, `"sim_fees_usd"`} {
+		if !strings.Contains(out, key) {
+			t.Fatalf("sim JSON missing key %s:\n%s", key, out)
+		}
+	}
+
+	// Determinism: two runs over the same tape produce the same SimHash.
+	code2, out2, errB2 := runCLIForTest(t, "--audit-dir", auditDir, "--json")
+	if code2 != 0 {
+		t.Fatalf("second sim replay exit=%d stderr=%s", code2, errB2)
+	}
+	var rep2 SimReport
+	if err := json.Unmarshal([]byte(out2), &rep2); err != nil {
+		t.Fatal(err)
+	}
+	if rep.SimHash != rep2.SimHash {
+		t.Fatalf("SimHash not deterministic: %s vs %s", rep.SimHash, rep2.SimHash)
+	}
+	if rep.SimPnLUSD != rep2.SimPnLUSD || rep.SimFeesUSD != rep2.SimFeesUSD || rep.Fills != rep2.Fills {
+		t.Fatalf("sim accounting not deterministic: %+v vs %+v", rep, rep2)
+	}
+
+	// Human summary output.
+	codeH, outH, errH := runCLIForTest(t, "--audit-dir", auditDir)
+	if codeH != 0 {
+		t.Fatalf("human sim replay exit=%d stderr=%s", codeH, errH)
+	}
+	for _, want := range []string{"KALSHI SIM REPLAY", "offline", "events replayed", "sim PnL", "sim fees", "sim hash", rep.SimHash} {
+		if !strings.Contains(outH, want) {
+			t.Fatalf("human sim output missing %q:\n%s", want, outH)
+		}
+	}
+
+	// --max-events slices the tape and changes the hash.
+	codeM, outM, errM := runCLIForTest(t, "--audit-dir", auditDir, "--max-events", "2", "--json")
+	if codeM != 0 {
+		t.Fatalf("max-events exit=%d stderr=%s", codeM, errM)
+	}
+	var repM SimReport
+	if err := json.Unmarshal([]byte(outM), &repM); err != nil {
+		t.Fatal(err)
+	}
+	if repM.EventsReplayed != 2 || repM.SimHash == rep.SimHash {
+		t.Fatalf("max-events=2: events=%d sameHash=%v", repM.EventsReplayed, repM.SimHash == rep.SimHash)
+	}
+
+	// Bad --from is a flag/parse error (exit 2).
+	if c, _, _ := runCLIForTest(t, "--audit-dir", auditDir, "--from", "not-a-time"); c != 2 {
+		t.Fatalf("bad --from exit=%d, want 2", c)
+	}
+	// Missing audit dir is non-zero.
+	if c, _, _ := runCLIForTest(t, "--audit-dir", filepath.Join(t.TempDir(), "missing")); c == 0 {
+		t.Fatal("missing audit dir must fail non-zero")
+	}
+
+	// The v1 golden path remains 934739fe… / PASS.
+	cg, og, eg := runCLIForTest(t, "--verify-golden")
+	if cg != 0 {
+		t.Fatalf("--verify-golden exit=%d stderr=%s", cg, eg)
+	}
+	if !strings.Contains(og, "934739fe764b7db3f01bbf56ca3e980e0bd19aa480a3c0e9ec8a1ca8aaaf3548") || !strings.Contains(og, "PASS") {
+		t.Fatalf("--verify-golden regressed:\n%s", og)
+	}
+}

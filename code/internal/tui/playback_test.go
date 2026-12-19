@@ -4,9 +4,12 @@ package tui
 // clamping, state isolation, and concurrency safety under -race.
 
 import (
+	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestNewPlaybackControllerDefaults(t *testing.T) {
@@ -165,5 +168,91 @@ func TestPlaybackConcurrentSafety(t *testing.T) {
 	}
 	if steps.Load() == 0 {
 		t.Fatal("no steps executed")
+	}
+}
+
+// SIM-MERGE §1: WaitStep blocks while paused, StepOnce releases exactly ONE
+// step, TogglePause resumes, and ctx cancel unblocks cleanly.
+func TestWaitStepPauseStepAndCancel(t *testing.T) {
+	p := NewPlaybackController(10, PlaybackModeOffline)
+
+	// Running: progress updates + baseDelay/speed sleep; no blocking.
+	p.SetSpeed(10)
+	if err := p.WaitStep(context.Background(), 1, 10, 5*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	if st := p.Snapshot(); st.Current != 1 || st.Total != 10 || !st.Active {
+		t.Fatalf("progress after WaitStep = %+v", st)
+	}
+	// SetSpeed clamps to [0.5, 50].
+	p.SetSpeed(0.01)
+	if got := p.Snapshot().Speed; got != 0.5 {
+		t.Fatalf("SetSpeed(0.01) = %v, want clamp 0.5", got)
+	}
+	p.SetSpeed(999)
+	if got := p.Snapshot().Speed; got != 50 {
+		t.Fatalf("SetSpeed(999) = %v, want clamp 50", got)
+	}
+	p.SetSpeed(2)
+
+	// Paused: WaitStep blocks.
+	if got := p.TogglePause(); !got {
+		t.Fatal("expected paused")
+	}
+	done := make(chan error, 1)
+	go func() { done <- p.WaitStep(context.Background(), 2, 10, time.Millisecond) }()
+	select {
+	case <-done:
+		t.Fatal("WaitStep returned while paused")
+	case <-time.After(40 * time.Millisecond):
+	}
+	// StepOnce releases exactly one step.
+	p.StepOnce()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("WaitStep after StepOnce: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("StepOnce did not release the paused WaitStep")
+	}
+
+	// Still paused: the next WaitStep blocks again until ctx cancel.
+	ctx, cancel := context.WithCancel(context.Background())
+	done2 := make(chan error, 1)
+	go func() { done2 <- p.WaitStep(ctx, 3, 10, time.Millisecond) }()
+	select {
+	case <-done2:
+		t.Fatal("second WaitStep returned while still paused")
+	case <-time.After(40 * time.Millisecond):
+	}
+	cancel()
+	select {
+	case err := <-done2:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancelled WaitStep err = %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ctx cancel did not unblock WaitStep")
+	}
+
+	// Resuming via TogglePause wakes a paused WaitStep.
+	done3 := make(chan error, 1)
+	go func() { done3 <- p.WaitStep(context.Background(), 4, 10, 0) }()
+	select {
+	case <-done3:
+		t.Fatal("paused WaitStep must block before resume")
+	case <-time.After(30 * time.Millisecond):
+	}
+	if p.TogglePause() { // now unpaused (false = not paused)
+		t.Fatal("expected unpause")
+	}
+	select {
+	case err := <-done3:
+		if err != nil {
+			t.Fatalf("WaitStep after resume: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("TogglePause resume did not wake WaitStep")
 	}
 }

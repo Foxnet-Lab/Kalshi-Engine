@@ -11,6 +11,8 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/x509"
+	"database/sql"
+	"encoding/json"
 	"encoding/pem"
 	"fmt"
 	"io"
@@ -27,6 +29,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	_ "modernc.org/sqlite"
 
 	"kalshi-v2/internal/audit"
 	"kalshi-v2/internal/config"
@@ -533,5 +536,79 @@ func TestPlaneEnableLLMAdvisor(t *testing.T) {
 	}
 	if run(false) {
 		t.Fatal("EnableLLMAdvisor=false called the router — advisor must stay deterministic")
+	}
+}
+
+// SIM-MERGE §2: `kalshi sim snapshot` captures a WAL SQLite memory.db + audit
+// JSONL into an isolated dir, emits the manifest, and hard-fails on overlap.
+func TestSimSnapshotSubcommand(t *testing.T) {
+	base := t.TempDir()
+	auditDir := filepath.Join(base, "audit")
+	dataDir := filepath.Join(base, "data")
+	if err := os.MkdirAll(auditDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	line := `{"v":1,"ts":"2026-12-18T10:00:00Z","run_id":"run-soak","correlation_id":"c-1","agent":"bookhub","type":"book.record","ticker":"KXA","payload":{"seq":1,"yes_ask":0.5,"depth":10,"sampler":"forced","correlation_id":"c-1"}}` + "\n"
+	if err := os.WriteFile(filepath.Join(auditDir, "2026-12-18.jsonl"), []byte(line), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	memPath := filepath.Join(dataDir, "memory.db")
+	db, err := sql.Open("sqlite", memPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.SetMaxOpenConns(1)
+	for _, q := range []string{
+		"PRAGMA journal_mode=WAL",
+		"CREATE TABLE vector_records(id INTEGER PRIMARY KEY AUTOINCREMENT, domain TEXT)",
+		"INSERT INTO vector_records(domain) VALUES ('sports.nfl')",
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatalf("%q: %v", q, err)
+		}
+	}
+	_ = db.Close()
+	baseline := filepath.Join(base, "baseline.json")
+	if err := os.WriteFile(baseline, []byte(`{"source_run_id":"run-soak","source_commit":"deadbeef"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	outDir := filepath.Join(base, "snap")
+	cmd := exec.Command(bootBin, "sim", "snapshot",
+		"--from-audit-dir", auditDir,
+		"--from-memory-db", memPath,
+		"--from-baseline", baseline,
+		"--out", outDir, "--json")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("sim snapshot failed: %v\n%s", err, out)
+	}
+	var man struct {
+		SchemaVersion  string `json:"schema_version"`
+		DemoOnly       bool   `json:"demo_only"`
+		EventCount     int    `json:"event_count"`
+		VectorCount    int    `json:"vector_count"`
+		AuditSHA256    string `json:"audit_sha256"`
+		MemoryDBSHA256 string `json:"memory_db_sha256"`
+	}
+	if err := json.Unmarshal(out, &man); err != nil {
+		t.Fatalf("manifest JSON: %v\n%s", err, out)
+	}
+	if man.SchemaVersion != "v2.10" || !man.DemoOnly || man.EventCount != 1 || man.VectorCount != 1 ||
+		len(man.AuditSHA256) != 64 || len(man.MemoryDBSHA256) != 64 {
+		t.Fatalf("manifest = %+v", man)
+	}
+
+	// Path overlap (--out inside --from-audit-dir) must hard-fail non-zero.
+	bad := exec.Command(bootBin, "sim", "snapshot",
+		"--from-audit-dir", auditDir,
+		"--from-memory-db", memPath,
+		"--from-baseline", baseline,
+		"--out", filepath.Join(auditDir, "snap"))
+	if bout, err := bad.CombinedOutput(); err == nil {
+		t.Fatalf("overlap snapshot should fail, got:\n%s", bout)
 	}
 }

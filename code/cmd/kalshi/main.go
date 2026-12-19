@@ -13,14 +13,17 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"text/tabwriter"
 	"time"
 
 	"kalshi-v2/internal/app"
@@ -41,8 +44,13 @@ import (
 )
 
 func main() {
-	if len(os.Args) > 1 && os.Args[1] == "replay" {
-		os.Exit(replay.RunCLI(os.Args[2:], os.Stdout, os.Stderr))
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "replay":
+			os.Exit(replay.RunCLI(os.Args[2:], os.Stdout, os.Stderr))
+		case "sim":
+			os.Exit(runSimCLI(os.Args[2:], os.Stdout, os.Stderr))
+		}
 	}
 	var (
 		base            = flag.String("base", "https://external-api.demo.kalshi.co", "REST base — scheme+host only, empty path (§12.1/§18.3); the client owns the /trade-api/v2 prefix")
@@ -1460,4 +1468,87 @@ func defaultHome() string {
 		return h
 	}
 	return "."
+}
+
+// runSimCLI dispatches `kalshi sim <subcommand>` (v2.10 SIM-MERGE §2). The only
+// subcommand today is `sim snapshot`, which atomically captures the soak audit
+// JSONL + memory.db with a WAL-safe SQLite copy (replay.CaptureSnapshot).
+func runSimCLI(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 || args[0] != "snapshot" {
+		fmt.Fprintln(stderr, "usage: kalshi sim snapshot --out <dir> [--from-audit-dir <dir>] [--from-memory-db <path>] [--from-baseline <path>] [--json]")
+		return 2
+	}
+	fs := flag.NewFlagSet("sim snapshot", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	home := defaultHome()
+	defaultAudit := filepath.Join(home, ".kalshi", "logs", "audit")
+	defaultMem := filepath.Join(home, ".kalshi", "data", "memory.db")
+	defaultBaseline := filepath.Join(home, ".kalshi", "soak-v2.baseline.json")
+	fromAudit := fs.String("from-audit-dir", defaultAudit, "source soak audit JSONL dir (read-only)")
+	fromMem := fs.String("from-memory-db", defaultMem, "source memory.db SQLite path (WAL-safe read-only copy)")
+	fromBaseline := fs.String("from-baseline", defaultBaseline, "optional source baseline manifest (run_id/commit metadata)")
+	out := fs.String("out", "", "output snapshot dir (required; must not overlap any source or live dir)")
+	jsonOut := fs.Bool("json", false, "emit the manifest as JSON")
+	if err := fs.Parse(args[1:]); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "sim snapshot: unexpected argument(s): %s\n", strings.Join(fs.Args(), " "))
+		return 2
+	}
+	if strings.TrimSpace(*out) == "" {
+		fmt.Fprintln(stderr, "sim snapshot: --out is required")
+		return 2
+	}
+	// The default baseline is optional: if the operator did not pass it
+	// explicitly and the file does not exist, omit it rather than failing on
+	// a fresh install. An explicitly-passed missing baseline still errors.
+	baseline := *fromBaseline
+	baselineExplicit := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "from-baseline" {
+			baselineExplicit = true
+		}
+	})
+	if baseline != "" && !baselineExplicit {
+		if _, err := os.Stat(baseline); err != nil {
+			baseline = ""
+		}
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	man, err := replay.CaptureSnapshot(ctx, replay.SnapshotOptions{
+		FromAuditDir: *fromAudit,
+		FromMemoryDB: *fromMem,
+		FromBaseline: baseline,
+		OutDir:       *out,
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "sim snapshot: %v\n", err)
+		return 1
+	}
+	if *jsonOut {
+		raw, err := json.MarshalIndent(man, "", "  ")
+		if err != nil {
+			fmt.Fprintf(stderr, "sim snapshot: encode json: %v\n", err)
+			return 2
+		}
+		fmt.Fprintln(stdout, string(raw))
+		return 0
+	}
+	fmt.Fprintf(stdout, "KALSHI SIM SNAPSHOT · %s\n", man.SchemaVersion)
+	tw := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "field\tvalue")
+	fmt.Fprintf(tw, "captured_at\t%s\n", man.CapturedAt.Format(time.RFC3339))
+	fmt.Fprintf(tw, "source_run_id\t%s\n", man.SourceRunID)
+	fmt.Fprintf(tw, "source_commit\t%s\n", man.SourceCommit)
+	fmt.Fprintf(tw, "demo_only\t%v\n", man.DemoOnly)
+	fmt.Fprintf(tw, "event_count\t%d\n", man.EventCount)
+	fmt.Fprintf(tw, "vector_count\t%d\n", man.VectorCount)
+	fmt.Fprintf(tw, "audit_sha256\t%s\n", man.AuditSHA256)
+	fmt.Fprintf(tw, "memory_db_sha256\t%s\n", man.MemoryDBSHA256)
+	fmt.Fprintf(tw, "out_dir\t%s\n", *out)
+	_ = tw.Flush()
+	return 0
 }

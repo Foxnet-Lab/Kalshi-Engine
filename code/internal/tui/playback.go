@@ -9,8 +9,16 @@ package tui
 // here blocks or sleeps.
 
 import (
+	"context"
 	"math"
 	"sync"
+	"time"
+)
+
+// Wait-seam speed bounds (SIM-MERGE §1: SetSpeed clamps to [0.5, 50]).
+const (
+	playbackWaitMinSpeed = 0.5
+	playbackWaitMaxSpeed = 50.0
 )
 
 // Playback modes (display/transport labels).
@@ -59,6 +67,12 @@ type PlaybackController interface {
 type SimPlaybackController struct {
 	mu    sync.Mutex
 	state PlaybackState
+
+	// WaitStep seam channels (buffered 1; never block the signaler):
+	//   stepCh  — StepOnce releases exactly ONE paused WaitStep.
+	//   stateCh — TogglePause wakes WaitStep so it re-reads the paused flag.
+	stepCh  chan struct{}
+	stateCh chan struct{}
 }
 
 // NewPlaybackController builds a controller over total sim frames in the
@@ -80,6 +94,16 @@ func NewPlaybackController(total int, mode string) *SimPlaybackController {
 			Total:  total,
 			Mode:   mode,
 		},
+		stepCh:  make(chan struct{}, 1),
+		stateCh: make(chan struct{}, 1),
+	}
+}
+
+// signalLocked performs a non-blocking send (never blocks under the mutex).
+func signalLocked(ch chan struct{}) {
+	select {
+	case ch <- struct{}{}:
+	default:
 	}
 }
 
@@ -92,6 +116,7 @@ func (p *SimPlaybackController) TogglePause() bool {
 		return false
 	}
 	p.state.Paused = !p.state.Paused
+	signalLocked(p.stateCh) // wake a paused WaitStep to re-read the flag
 	return p.state.Paused
 }
 
@@ -112,7 +137,8 @@ func (p *SimPlaybackController) Slower() float64 {
 }
 
 // StepOnce advances by one frame, clamped to [0, Total]; no-op when inactive
-// or already at the end.
+// or already at the end. While paused it also releases exactly ONE paused
+// WaitStep via stepCh (SIM-MERGE §1).
 func (p *SimPlaybackController) StepOnce() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -120,6 +146,84 @@ func (p *SimPlaybackController) StepOnce() {
 		return
 	}
 	p.state.Current++
+	if p.state.Paused {
+		signalLocked(p.stepCh)
+	}
+}
+
+// SetSpeed sets the playback speed, clamped to [0.5, 50] (SIM-MERGE §1).
+func (p *SimPlaybackController) SetSpeed(v float64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if math.IsNaN(v) || v < playbackWaitMinSpeed {
+		v = playbackWaitMinSpeed
+	}
+	if v > playbackWaitMaxSpeed {
+		v = playbackWaitMaxSpeed
+	}
+	p.state.Speed = v
+}
+
+// SetProgress updates the displayed progress and active flag (SIM-MERGE §1):
+// Current = current, Total = total, Active = total > 0.
+func (p *SimPlaybackController) SetProgress(current, total int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if total < 0 {
+		total = 0
+	}
+	if current < 0 {
+		current = 0
+	}
+	if total > 0 && current > total {
+		current = total
+	}
+	p.state.Current = current
+	p.state.Total = total
+	p.state.Active = total > 0
+}
+
+// WaitStep is the replay.SimConfig.WaitStep seam (SIM-MERGE §1):
+//   - updates progress (SetProgress(idx, total));
+//   - while PAUSED, blocks until unpaused, StepOnce() releases exactly ONE
+//     step, or ctx is cancelled;
+//   - while RUNNING, sleeps baseDelay/speed (ctx-cancellable) when baseDelay
+//     and speed are positive.
+func (p *SimPlaybackController) WaitStep(ctx context.Context, idx, total int, baseDelay time.Duration) error {
+	p.SetProgress(idx, total)
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		p.mu.Lock()
+		paused := p.state.Paused
+		speed := p.state.Speed
+		p.mu.Unlock()
+		if !paused {
+			if baseDelay > 0 && speed > 0 {
+				d := time.Duration(float64(baseDelay) / speed)
+				if d > 0 {
+					tm := time.NewTimer(d)
+					select {
+					case <-ctx.Done():
+						tm.Stop()
+						return ctx.Err()
+					case <-tm.C:
+					}
+				}
+			}
+			return nil
+		}
+		// Paused: wait for one step, an unpause signal, or cancellation.
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-p.stepCh:
+			return nil // exactly one step released
+		case <-p.stateCh:
+			// Re-read the paused flag (resumed -> proceed, still paused -> wait).
+		}
+	}
 }
 
 // Snapshot returns a consistent copy of the transport state.
