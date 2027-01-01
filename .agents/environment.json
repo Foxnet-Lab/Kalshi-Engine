@@ -1,0 +1,3 @@
+{
+  "install": "set -euo pipefail; (cd code && go mod download) && (cd qpu-worker && uv venv --allow-existing --seed --python 3.12 .venv && uv pip install --python .venv/bin/python -e '.[dev]')"
+}
